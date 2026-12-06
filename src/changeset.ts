@@ -36,6 +36,8 @@ export interface BuildOptions {
   headLabel: string;
   /** Only keep these paths (used by the per-edit hook). */
   only?: (path: string) => boolean;
+  /** Where the config and shared accepts are read from, when not the base tree. */
+  policyTree?: string;
 }
 
 export function buildChangeSet(opts: BuildOptions): ChangeSet {
@@ -93,6 +95,7 @@ export function buildChangeSet(opts: BuildOptions): ChangeSet {
     files,
     readBase,
     readHead,
+    readPolicy: opts.policyTree && opts.policyTree !== baseTree ? (p: string) => readBlob(root, opts.policyTree!, p).text : readBase,
   };
 }
 

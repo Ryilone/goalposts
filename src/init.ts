@@ -227,6 +227,10 @@ export function workflowFor(version: string): string {
 # the pull request's code (npm install, its scripts, its tests) to this workflow.
 on:
   pull_request_target:
+    # edited covers a pull request moved to another base branch. A required check belongs to the
+    # commit, so without it a pass earned against a looser branch would carry over. Don't add a
+    # job-level if: to skip other edits; a skipped job counts as passing.
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read

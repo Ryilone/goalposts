@@ -147,7 +147,7 @@ export async function checkStop(ref: SessionRef, mode: string): Promise<StopResu
   if (head === session.baseTree) return done();
   const cs = buildChangeSet({ root, baseTree: session.baseTree, headTree: head, baseLabel: `session start (${session.startedAt.slice(0, 16).replace('T', ' ')})`, headLabel: 'working tree' });
   if (!cs.files.length) return done();
-  const { report, config } = await runChecks(cs, { task: loadTask(root), accepted: loadAccepted(root, cs.readBase) });
+  const { report, config } = await runChecks(cs, { task: loadTask(root), accepted: loadAccepted(root, cs.readPolicy) });
   saveLastReport(root, report);
   const blockers = blocking(report, config);
   // Sent back and changed nothing: the agent has made its case, so sending it back again only
@@ -194,7 +194,7 @@ export async function checkEdit(ref: SessionRef, filePath: string, cwd?: string)
   const change = singleFileChange(root, rel, baseBlob, headBlob, before, after);
   if (!change) return null;
   const readBase = (p: string) => readBlob(root, baseTree, p).text;
-  const cs: ChangeSet = { root, baseLabel: 'session start', headLabel: 'working tree', baseTree, headTree: '', files: [change], readBase, readHead: (p) => (p === rel ? change.after : null) };
+  const cs: ChangeSet = { root, baseLabel: 'session start', headLabel: 'working tree', baseTree, headTree: '', files: [change], readBase, readHead: (p) => (p === rel ? change.after : null), readPolicy: readBase };
   const { config } = loadConfig(readBase, () => null);
   const m = new Matchers(config);
   if (m.isIgnored(rel)) return null;

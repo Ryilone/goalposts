@@ -142,7 +142,7 @@ async function checkReport(v: Parsed['values'], root: string): Promise<{ report:
     scope: (v.scope as string[] | undefined) ?? [],
     task: loadTask(root),
     online: v.online as boolean | undefined,
-    accepted: loadAccepted(root, resolved.cs.readBase),
+    accepted: loadAccepted(root, resolved.cs.readPolicy),
   });
   for (const p of configProblems) process.stderr.write(`${pc.yellow('goalposts:')} ${p}\n`);
   return { report, blockOn: config.blockOn, mode: resolved.mode, session: resolved.session?.id, files: resolved.cs.files };

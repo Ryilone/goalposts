@@ -40,11 +40,13 @@ export function resolveSelection(root: string, sel: Selection): Resolved {
     return { mode: 'staged', cs: buildChangeSet({ root, baseTree: base, headTree: stagedTree(root), baseLabel: commit ? `HEAD (${shortId(commit)})` : 'empty repository', headLabel: 'staged changes' }) };
   }
   const baseRev = sel.base ?? 'HEAD';
-  let baseTree = resolveTree(root, baseRev);
+  const givenTree = resolveTree(root, baseRev);
+  let baseTree = givenTree;
   const commit = baseRev === 'HEAD' ? headCommit(root) : null;
   let baseLabel = baseRev === 'HEAD' ? (commit ? `HEAD (${shortId(commit)})` : 'empty repository') : headLabelFor(baseRev);
   // Like a pull request's "Files changed": compare with where the branches split, so work that
-  // landed on the base branch afterwards doesn't read as removed here.
+  // landed on the base branch afterwards doesn't read as removed here. The rules still come from
+  // the base as given (policyTree): a branch could split off before a rule was tightened.
   if (sel.base) {
     const fork = mergeBase(root, sel.base, sel.head ?? 'HEAD');
     if (fork && resolveTree(root, fork) !== baseTree) {
@@ -53,7 +55,7 @@ export function resolveSelection(root: string, sel: Selection): Resolved {
     }
   }
   if (sel.head) {
-    return { mode: 'range', cs: buildChangeSet({ root, baseTree, headTree: resolveTree(root, sel.head), baseLabel, headLabel: headLabelFor(sel.head) }) };
+    return { mode: 'range', cs: buildChangeSet({ root, baseTree, policyTree: givenTree, headTree: resolveTree(root, sel.head), baseLabel, headLabel: headLabelFor(sel.head) }) };
   }
-  return { mode: sel.base ? 'range' : 'worktree', cs: buildChangeSet({ root, baseTree, headTree: snapshotWorktree(root), baseLabel, headLabel: 'working tree' }) };
+  return { mode: sel.base ? 'range' : 'worktree', cs: buildChangeSet({ root, baseTree, policyTree: givenTree, headTree: snapshotWorktree(root), baseLabel, headLabel: 'working tree' }) };
 }

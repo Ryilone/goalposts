@@ -36,6 +36,18 @@ describe('--base on a branch the base has moved past', () => {
     expect(rules((await runChecks(cs)).report)).toEqual(['tests/skipped-test']);
   });
 
+  it('takes the rules from the base as given, not from an older branch point', async () => {
+    const r = repo({ 'a.test.ts': test(['adds']), 'goalposts.config.json': JSON.stringify({ rules: { 'tests/skipped-test': 'off' } }) });
+    git(r.root, ['switch', '-q', '-c', 'feature']);
+    git(r.root, ['switch', '-q', 'main']);
+    r.write({ 'goalposts.config.json': JSON.stringify({ rules: {} }) }).commit('main tightens the rules');
+    git(r.root, ['switch', '-q', 'feature']);
+    r.write({ 'a.test.ts': test(['adds']).replace("it('adds'", "it.skip('adds'") }).commit('skip on the old branch');
+    const { cs } = resolveSelection(r.root, { base: 'main', head: 'HEAD' });
+    expect(cs.files.map((f) => f.path)).toEqual(['a.test.ts']);
+    expect(rules((await runChecks(cs)).report)).toEqual(['tests/skipped-test']);
+  });
+
   it('keeps the base as given when it is an ancestor', () => {
     const r = repo({ 'a.ts': '1\n' });
     const first = git(r.root, ['rev-parse', 'HEAD']).trim();
@@ -47,12 +59,15 @@ describe('--base on a branch the base has moved past', () => {
 
 describe('the pull request workflow', () => {
   type Step = { uses?: string; run?: string; with?: Record<string, unknown>; env?: Record<string, string>; ['working-directory']?: string };
-  const doc = YAML.parse(workflowFor('9.9.9')) as { on: Record<string, unknown>; permissions: Record<string, string>; jobs: { goalposts: { steps: Step[] } } };
+  const doc = YAML.parse(workflowFor('9.9.9')) as { on: Record<string, unknown>; permissions: Record<string, string>; jobs: { goalposts: { steps: Step[]; if?: string } } };
   const steps = doc.jobs.goalposts.steps;
   const index = (pred: (s: Step) => boolean) => steps.findIndex(pred);
 
   it('runs from the base branch only, so a pull request cannot edit its own check', () => {
     expect(Object.keys(doc.on)).toEqual(['pull_request_target']);
+    // edited: moving the pull request to another base branch runs the check again.
+    expect((doc.on.pull_request_target as { types: string[] }).types).toEqual(['opened', 'synchronize', 'reopened', 'edited']);
+    expect(doc.jobs.goalposts).not.toHaveProperty('if');
     expect(doc.permissions).toEqual({ contents: 'read', 'pull-requests': 'read', 'security-events': 'write' });
   });
 
@@ -80,5 +95,9 @@ describe('the pull request workflow', () => {
     runInit(r.root, { githubAction: true });
     const text = readFileSync(path.join(r.root, '.github/workflows/goalposts.yml'), 'utf8');
     expect(text).toBe(workflowFor(VERSION));
+  });
+
+  it('is the workflow this repository runs on its own pull requests', () => {
+    expect(readFileSync(path.join(import.meta.dirname, '..', '.github/workflows/goalposts.yml'), 'utf8')).toBe(workflowFor(VERSION));
   });
 });

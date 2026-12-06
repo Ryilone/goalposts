@@ -49,7 +49,7 @@ export function findingId(rule: string, file: string, key: string): string {
 }
 
 export async function runChecks(cs: ChangeSet, opts: CheckOptions = {}): Promise<CheckResult> {
-  const loaded = opts.config ? { config: opts.config, problems: [] as string[], source: 'base' as const } : loadConfig(cs.readBase, cs.readHead);
+  const loaded = opts.config ? { config: opts.config, problems: [] as string[], source: 'base' as const } : loadConfig(cs.readPolicy, cs.readHead);
   const cfg = loaded.config;
   const scope = [...(opts.task?.scope ?? []), ...(opts.scope ?? [])];
   const m = new Matchers(cfg, scope);

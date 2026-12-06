@@ -49,6 +49,11 @@ export interface ChangeSet {
   readBase(path: string): string | null;
   /** Reads a file from the head tree (null when absent). */
   readHead(path: string): string | null;
+  /**
+   * Reads the config and shared accepts. Usually the base tree; for `--base` on a branch that split
+   * off earlier, the base as given, since an old branch point could carry looser rules.
+   */
+  readPolicy(path: string): string | null;
 }
 
 export interface Evidence {
