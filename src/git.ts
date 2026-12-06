@@ -66,7 +66,7 @@ export type Store = 'own' | 'shared';
 
 interface GitOptions {
   env?: NodeJS.ProcessEnv;
-  input?: string;
+  input?: string | Buffer;
   allowFail?: boolean;
   /** Runs against this index file (goalposts' own) instead of the repository's. */
   index?: string;
@@ -113,7 +113,7 @@ export function git(cwd: string, args: string[], opts: GitOptions = {}): string 
 
 function gitBuffer(cwd: string, args: string[], opts: GitOptions = {}): Buffer | null {
   const { argv, env } = spawnArgs(cwd, args, opts);
-  const r = spawnSync('git', argv, { cwd, env, maxBuffer: MAX_BUFFER });
+  const r = spawnSync('git', argv, { cwd, env, input: opts.input, maxBuffer: MAX_BUFFER });
   if (r.error || r.status !== 0) return null;
   return r.stdout;
 }
@@ -194,17 +194,47 @@ const isTrue = (v: string | null) => v === null || /^(true|yes|on|-?[1-9]\d*)$/i
 
 /**
  * Settings from the repository's own config that change what a file hashes to, so a snapshot
- * matches what git itself would record: line endings, symlinks, the executable bit, case and
- * Unicode folding. Only these, and only well-formed values; none can name a command.
+ * matches what git itself would record: line endings and the executable bit. Only these, and only
+ * well-formed values; none can name a command, and none can make git skip or misread a file.
+ * Symlinks count only on Windows, where git may not be able to create them; elsewhere
+ * core.symlinks=false would let a link swapped for a regular file keep reading as a link.
  */
 const FAITHFUL: Record<string, RegExp> = {
   'core.autocrlf': /^(true|false|input)$/i,
   'core.eol': /^(lf|crlf|native)$/i,
-  'core.symlinks': BOOLEAN,
   'core.filemode': BOOLEAN,
-  'core.ignorecase': BOOLEAN,
-  'core.precomposeunicode': BOOLEAN,
+  ...(process.platform === 'win32' ? { 'core.symlinks': BOOLEAN } : {}),
 };
+
+const flipCase = (s: string) => s.replace(/[a-z]/gi, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase()));
+
+/**
+ * Whether the working tree's file system folds case, found on disk rather than taken from
+ * core.ignorecase, which the agent can set: true on a case-sensitive disk makes git add skip a new
+ * file named like a tracked one but for case. A folder looked up under its name with the case
+ * flipped is the same folder only when case is folded; folders can't be hard-linked to fake that.
+ * Nothing is written.
+ */
+function foldsCase(root: string): boolean {
+  for (const p of [path.join(root, '.git'), root]) {
+    const flipped = path.join(path.dirname(p), flipCase(path.basename(p)));
+    if (flipped === p) continue;
+    let real;
+    try {
+      real = lstatSync(p, { bigint: true });
+    } catch {
+      continue;
+    }
+    if (!real.isDirectory()) continue;
+    try {
+      const other = lstatSync(flipped, { bigint: true });
+      return other.isDirectory() && other.ino === real.ino && other.dev === real.dev;
+    } catch {
+      return false;
+    }
+  }
+  return process.platform === 'win32' || process.platform === 'darwin';
+}
 
 interface Shadow {
   dir: string;
@@ -264,6 +294,10 @@ function refreshShadow(root: string, s: Shadow): void {
     const value = e.value === null ? 'true' : e.value.trim();
     if (valid?.test(value)) settings.set(e.key, value);
   }
+  settings.set('core.ignorecase', String(foldsCase(root)));
+  // What git init sets on macOS, whose file names may come back decomposed.
+  settings.set('core.precomposeunicode', String(process.platform === 'darwin'));
+  if (process.platform !== 'win32') settings.set('core.symlinks', 'true');
   s.settings = [...settings].flatMap(([k, v]) => ['-c', `${k}=${v}`]);
   s.sparseCheckout = sparse;
   const from = git(root, ['rev-parse', ...COPIED.flatMap((p) => ['--git-path', p])]).split('\n').map((l) => l.trim());
@@ -302,6 +336,82 @@ function ownHas(root: string, id: string): boolean {
  */
 export function storeFor(root: string, ...ids: string[]): Store {
   return ids.every((id) => ownHas(root, id)) ? 'own' : 'shared';
+}
+
+/** Of these ids, those goalposts' store lacks. */
+function ownMissing(root: string, ids: string[]): string[] {
+  const unknown = [...new Set(ids)].filter((id) => !ownObjects.has(`${root}\0${id}`));
+  if (!unknown.length) return [];
+  const out = git(root, ['cat-file', '--batch-check'], { store: 'own', input: unknown.map((id) => `${id}\n`).join('') });
+  const missing: string[] = [];
+  for (const line of out.split('\n')) {
+    const [id, kind] = line.split(' ');
+    if (!id) continue;
+    if (kind === 'missing') missing.push(id);
+    else ownObjects.add(`${root}\0${id}`);
+  }
+  return missing;
+}
+
+/**
+ * Copies objects from the repository's store into goalposts' own. git unpack-objects names each
+ * object by hashing what it receives, so one whose contents don't match its id never arrives under
+ * that id, and the copy is refused.
+ */
+function importObjects(root: string, ids: string[]): void {
+  const missing = ownMissing(root, ids);
+  if (!missing.length) return;
+  const pack = gitBuffer(root, ['pack-objects', '--stdout', '-q'], { store: 'shared', input: missing.map((id) => `${id}\n`).join('') });
+  if (!pack) throw new GitError(`can't read ${missing.length} object${missing.length === 1 ? '' : 's'} from the repository, such as ${missing[0]}`);
+  const r = run(root, ['unpack-objects', '-q'], { store: 'own', input: pack });
+  wroteObjects();
+  if (r.status !== 0) throw new GitError(`git unpack-objects failed: ${r.stderr.trim()}`);
+  const still = ownMissing(root, missing);
+  if (still.length) {
+    throw new GitError(
+      `The repository's object store holds ${still.length === 1 ? 'an object' : `${still.length} objects`} whose contents don't match ${still.length === 1 ? 'its id' : 'their ids'} (${still[0]}). ` +
+        "goalposts won't compare with it. Run git fsck to find out more.",
+    );
+  }
+}
+
+const completeTrees = new Set<string>();
+
+/** Makes a tree, and every tree under it, readable from goalposts' own store. Blobs are copied separately, as needed. */
+function importTree(root: string, tree: string): void {
+  const key = `${root}\0${tree}`;
+  if (completeTrees.has(key)) return;
+  const list = ['ls-tree', '-r', '-t', '-z', '--full-tree', tree];
+  if (run(root, list, { store: 'own' }).status !== 0) {
+    const subtrees = git(root, list, { store: 'shared' })
+      .split('\0')
+      .map((rec) => /^\d+ tree ([0-9a-f]+)\t/.exec(rec)?.[1])
+      .filter((id): id is string => id !== undefined);
+    importObjects(root, [tree, ...subtrees]);
+    if (run(root, list, { store: 'own' }).status !== 0) throw new GitError(`can't copy tree ${tree} from the repository's object store`);
+  }
+  completeTrees.add(key);
+}
+
+/**
+ * The store to compare these trees in. Commits alone are read from the repository's store, which
+ * the agent controls anyway. With a snapshot on either side, everything is read from goalposts'
+ * own, after copying the other trees there: through the repository's store, a pack planted in
+ * .git/objects/pack could stand in for a snapshot's objects, since git before 2.50 or so looks in
+ * every pack before any loose object.
+ */
+export function comparable(root: string, ...trees: string[]): Store {
+  if (!trees.some((t) => ownHas(root, t))) return 'shared';
+  for (const t of trees) importTree(root, t);
+  return 'own';
+}
+
+/** Copies the blobs of these changes that goalposts' store lacks (from the commit side), so own-store diffs can read them. */
+function importChangedBlobs(root: string, changes: RawChange[]): void {
+  importObjects(
+    root,
+    changes.flatMap((e) => [e.oldMode !== GITLINK_MODE ? e.oldId : undefined, e.newMode !== GITLINK_MODE ? e.newId : undefined]).filter((id): id is string => id !== undefined),
+  );
 }
 
 /** A tree-ish as an object id: names (HEAD, main) are resolved in the repository, which holds the refs. */
@@ -439,6 +549,7 @@ export function snapshotWorktree(root: string, opts: SnapshotOptions = {}): stri
     // Entries taken from a sparse checkout point at objects only the repository's store holds.
     const tree = git(root, ['write-tree', ...(away.length ? ['--missing-ok'] : [])], at).trim();
     wroteObjects();
+    completeTrees.add(`${root}\0${tree}`);
     try {
       renameSync(index, cache);
     } catch {
@@ -456,10 +567,13 @@ export function stagedTree(root: string): string {
   if (!entries) throw new GitError("can't read the repository's index");
   const index = path.join(shadowGit(root).dir, `staged-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
   try {
-    const at: GitOptions = { store: 'shared', index };
+    // Every tree is written to goalposts' store; the staged blobs stay in the repository's and are
+    // copied when a diff needs them.
+    const at: GitOptions = { store: 'own', index };
     git(root, ['update-index', '-z', '--index-info'], { ...at, input: entries.map((e) => `${e.mode} ${e.id} ${e.stage}\t${e.path}\0`).join('') });
-    const tree = git(root, ['write-tree'], at).trim();
+    const tree = git(root, ['write-tree', '--missing-ok'], at).trim();
     wroteObjects();
+    completeTrees.add(`${root}\0${tree}`);
     return tree;
   } finally {
     rmSync(index, { force: true });
@@ -490,9 +604,25 @@ export interface RawChange {
 const ABSENT_MODE = '000000';
 const ABSENT_ID = /^0+$/;
 
-/** Every changed path between two trees, with its modes and object ids on each side. */
-export function diffRaw(root: string, a: string, b: string, store: Store = storeFor(root, a, b)): RawChange[] {
-  const out = git(root, ['diff-tree', '-r', '-z', '-M', '--raw', '--no-abbrev', '--no-commit-id', a, b], { store });
+/** Tree pairs whose changed blobs are all in goalposts' store. */
+const blobsCopied = new Set<string>();
+
+/**
+ * Every changed path between two trees, with its modes and object ids on each side. In goalposts'
+ * store, the changed blobs a commit side brings are copied there first: rename detection reads
+ * them, and so do patches.
+ */
+export function diffRaw(root: string, a: string, b: string, store: Store = comparable(root, a, b)): RawChange[] {
+  if (store === 'shared') return parseRaw(git(root, ['diff-tree', '-r', '-z', '-M', '--raw', '--no-abbrev', '--no-commit-id', a, b], { store }));
+  const plain = parseRaw(git(root, ['diff-tree', '-r', '-z', '--raw', '--no-abbrev', '--no-commit-id', a, b], { store }));
+  importChangedBlobs(root, plain);
+  blobsCopied.add(`${root}\0${a}\0${b}`);
+  // A rename needs a deletion and an addition to pair.
+  if (!plain.some((e) => e.status === 'A') || !plain.some((e) => e.status === 'D')) return plain;
+  return parseRaw(git(root, ['diff-tree', '-r', '-z', '-M', '--raw', '--no-abbrev', '--no-commit-id', a, b], { store }));
+}
+
+function parseRaw(out: string): RawChange[] {
   const parts = out.split('\0');
   const result: RawChange[] = [];
   let i = 0;
@@ -529,13 +659,16 @@ export function diffRaw(root: string, a: string, b: string, store: Store = store
 const PATCH = ['--text', '--no-textconv', '--no-ext-diff', '--no-color', '-U3'];
 
 /** Unified diff between two trees, for exactly these paths (old and new on a rename), or all when paths is omitted. */
-export function diffPatch(root: string, a: string, b: string, paths?: string[], store: Store = storeFor(root, a, b)): string {
+export function diffPatch(root: string, a: string, b: string, paths?: string[], store: Store = comparable(root, a, b)): string {
+  if (store === 'own' && !blobsCopied.has(`${root}\0${a}\0${b}`)) diffRaw(root, a, b, store);
   return git(root, ['diff-tree', '-r', '-p', '-M', ...PATCH, a, b, ...(paths ? ['--', ...paths] : [])], { store });
 }
 
-/** Unified diff between two blob ids. */
+/** Unified diff between two blob ids; read from goalposts' store when it holds either. */
 export function diffBlobs(root: string, a: string, b: string): string {
-  return git(root, ['diff', ...PATCH, a, b], { store: storeFor(root, a, b) });
+  if (!ownHas(root, a) && !ownHas(root, b)) return git(root, ['diff', ...PATCH, a, b], { store: 'shared' });
+  importObjects(root, [a, b]);
+  return git(root, ['diff', ...PATCH, a, b], { store: 'own' });
 }
 
 export function blobId(root: string, tree: string, filePath: string): string | null {
@@ -630,21 +763,40 @@ export function mergeTree(root: string, base: string, head: string): MergeResult
   const cb = resolveCommit(root, base);
   const ch = resolveCommit(root, head);
   if (!cb || !ch) throw new GitError(`can't merge ${cb ? head : base}: not a commit`);
-  const r = run(root, ['merge-tree', '--write-tree', '--no-messages', cb, ch], { store: 'shared' });
+  return mergeResult(root, run(root, ['merge-tree', '--write-tree', '--no-messages', cb, ch], { store: 'shared' }));
+}
+
+function mergeResult(root: string, r: ReturnType<typeof run>): MergeResult {
   wroteObjects();
   const tree = r.stdout.split('\n')[0]?.trim() ?? '';
   if (r.status === 0 && /^[0-9a-f]+$/.test(tree)) return { kind: 'clean', tree };
   if (r.status === 1) return { kind: 'conflict' };
   if (r.status === 129 || /usage: git merge-tree/.test(r.stderr)) return { kind: 'unsupported' };
-  throw new GitError(`git merge-tree failed: ${r.stderr.trim()}`);
+  throw new GitError(`git merge-tree failed (in ${root}): ${r.stderr.trim()}`);
 }
 
-/** A commit object for a tree, in goalposts' store with no ref pointing at it: lets a working tree snapshot take part in a merge. */
-export function commitTree(root: string, tree: string, parent: string | null): string {
+/** A commit object for a tree, with no parents, in goalposts' store only. */
+function ownCommit(root: string, tree: string): string {
   const who = { GIT_AUTHOR_NAME: 'goalposts', GIT_AUTHOR_EMAIL: 'goalposts@localhost', GIT_COMMITTER_NAME: 'goalposts', GIT_COMMITTER_EMAIL: 'goalposts@localhost', GIT_AUTHOR_DATE: '1700000000 +0000', GIT_COMMITTER_DATE: '1700000000 +0000' };
-  const id = git(root, ['commit-tree', '--no-gpg-sign', ...(parent ? ['-p', parent] : []), '-m', 'goalposts: working tree', tree], { env: who, store: 'shared' }).trim();
+  const id = git(root, ['commit-tree', '--no-gpg-sign', '-m', 'goalposts', tree], { env: who, store: 'own' }).trim();
   wroteObjects();
   return id;
+}
+
+/**
+ * The three-way merge of two trees over a base tree, computed in goalposts' store alone (`git
+ * merge-tree --merge-base`, git 2.40 and later). For a working tree snapshot, which must never be
+ * read through the repository's store: the other trees, and the blobs that changed against the
+ * base on either side, are copied in first.
+ */
+export function mergeOnto(root: string, base: string, ours: string, theirs: string): MergeResult {
+  for (const t of [base, ours, theirs]) importTree(root, t);
+  diffRaw(root, base, ours, 'own');
+  diffRaw(root, base, theirs, 'own');
+  const [cb, co, ct] = [base, ours, theirs].map((t) => ownCommit(root, t));
+  const merged = mergeResult(root, run(root, ['merge-tree', '--write-tree', '--no-messages', `--merge-base=${cb}`, co!, ct!], { store: 'own' }));
+  if (merged.kind === 'clean') completeTrees.add(`${root}\0${merged.tree}`);
+  return merged;
 }
 
 export function headCommit(root: string): string | null {

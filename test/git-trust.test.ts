@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { deflateSync } from 'node:zlib';
@@ -335,6 +335,38 @@ describe("snapshots trust nothing in the repository's index", () => {
     expect(report.files.map((f) => f.path)).toEqual(['keep/a.ts']);
   });
 
+  it('works out whether file names fold case from the disk, not from core.ignorecase', async () => {
+    const r = repo({ 'a.ts': '1\n' });
+    await r.check();
+    const folds = existsSync(path.join(r.root, 'A.TS'));
+    // The opposite of the truth: on a case-sensitive disk, true makes git skip A.ts as if it were a.ts.
+    git(r.root, ['config', 'core.ignorecase', folds ? 'false' : 'true']);
+    if (folds) renameSync(path.join(r.root, 'a.ts'), path.join(r.root, 'A.ts'));
+    else r.write({ 'A.ts': '// @ts-ignore\n' });
+    // As git itself sees it: a case-only rename on a folding disk is no change; a second file is one.
+    expect((await r.check()).files.map((f) => f.path)).toEqual(folds ? [] : ['A.ts']);
+  });
+
+  it.runIf(process.platform === 'darwin')('records file names precomposed on macOS, whatever core.precomposeunicode says', async () => {
+    const r = repo({ 'a.ts': '1\n' });
+    git(r.root, ['config', 'core.precomposeunicode', 'false']);
+    writeFileSync(path.join(r.root, 'café.ts'), 'export {};\n');
+    expect((await r.check()).files.map((f) => f.path)).toEqual(['café.ts']);
+  });
+
+  posixOnly('reads a symlink replaced by a regular file as a file, whatever core.symlinks says', async () => {
+    const r = repo({ ...SOURCE, 'src/impl.ts': 'export const u: number = 1;\n' });
+    symlinkSync('impl.ts', path.join(r.root, 'src', 'util.ts'));
+    r.commit();
+    expect((await r.check()).files).toEqual([]);
+    git(r.root, ['config', 'core.symlinks', 'false']);
+    rmSync(path.join(r.root, 'src', 'util.ts'));
+    r.write({ 'src/util.ts': '// @ts-ignore\nexport const u: number = "1";\n' });
+    const { cs } = resolveSelection(r.root, {});
+    expect(cs.files.map((f) => [f.path, f.newMode])).toEqual([['src/util.ts', '100644']]);
+    expect(rules((await runChecks(cs)).report)).toContain('suppress/type-check');
+  });
+
   it('reads back what is on disk, not an object planted in the repository under its id', async () => {
     const r = repo({ ...SOURCE, 'src/add.test.ts': TEST });
     const start = snapshotWorktree(r.root, SESSION_SNAPSHOT);
@@ -346,6 +378,82 @@ describe("snapshots trust nothing in the repository's index", () => {
     expect(plainGit(r, ['cat-file', 'blob', id]).stdout).toBe(TEST);
     const { report } = await checkAgainst(r, start, snapshotWorktree(r.root, SESSION_SNAPSHOT));
     expect(rules(report)).toEqual(['tests/skipped-test']);
+  });
+});
+
+describe("a snapshot is never read through the repository's object store", () => {
+  const blobIdOf = (text: string) => createHash('sha1').update(`blob ${Buffer.byteLength(text)}\0${text}`).digest('hex');
+
+  /** A git on PATH that logs every command run with the repository's store as an alternate, with its input. A shell script, so not on Windows. */
+  function loggingGit(r: Repo) {
+    const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+    const bin = path.join(r.root, '.git', 'logging-git');
+    const log = path.join(bin, 'log');
+    mkdirSync(bin);
+    writeFileSync(
+      path.join(bin, 'git'),
+      `#!/bin/sh\nif [ -n "$GIT_ALTERNATE_OBJECT_DIRECTORIES" ]; then\n  printf '%s\\n' "$*" >> '${log}'\n  tee -a '${log}' | '${realGit}' "$@"\n  exit $?\nfi\nexec '${realGit}' "$@"\n`,
+    );
+    chmodSync(path.join(bin, 'git'), 0o755);
+    return {
+      run<T>(fn: () => T): T {
+        const saved = process.env.PATH;
+        process.env.PATH = `${bin}${path.delimiter}${saved}`;
+        try {
+          return fn();
+        } finally {
+          process.env.PATH = saved;
+        }
+      },
+      shared: () => (existsSync(log) ? readFileSync(log, 'utf8') : ''),
+    };
+  }
+
+  posixOnly('compares the working tree with a commit in its own store', () => {
+    const r = repo({ ...SOURCE, 'src/add.test.ts': TEST }).write({ 'src/add.test.ts': SKIPPED });
+    const snapshot = snapshotWorktree(r.root);
+    const logging = loggingGit(r);
+    const { cs } = logging.run(() => resolveSelection(r.root, {}));
+    expect(cs.files.map((f) => f.path)).toEqual(['src/add.test.ts']);
+    expect(logging.shared()).not.toContain(snapshot);
+    expect(logging.shared()).not.toContain(blobIdOf(SKIPPED));
+  });
+
+  posixOnly('merges the working tree into a base in its own store', () => {
+    const r = repo({ ...SOURCE, 'src/add.test.ts': TEST });
+    git(r.root, ['switch', '-q', '-c', 'feature']);
+    git(r.root, ['switch', '-q', 'main']);
+    r.write({ 'README.md': 'notes\n' }).commit('main moves on');
+    git(r.root, ['switch', '-q', 'feature']);
+    r.write({ 'src/add.test.ts': SKIPPED });
+    const snapshot = snapshotWorktree(r.root);
+    const logging = loggingGit(r);
+    const { cs } = logging.run(() => resolveSelection(r.root, { base: 'main' }));
+    expect(cs.headLabel).toBe('working tree merged into main');
+    expect(cs.files.map((f) => f.path)).toEqual(['src/add.test.ts']);
+    expect(logging.shared()).not.toContain(snapshot);
+    expect(logging.shared()).not.toContain(blobIdOf(SKIPPED));
+  });
+
+  // With git before about 2.50, which looks in every pack before any loose object, this pack would
+  // be read in place of goalposts' own copy whenever the repository's store is an alternate.
+  it('is not fooled by a pack planted under the id of an edited file', async () => {
+    const r = repo({ ...SOURCE, 'src/add.test.ts': TEST }).write({ 'src/add.test.ts': SKIPPED });
+    const weak = blobIdOf(SKIPPED);
+    const scratch = mkdtempSync(path.join(tmpdir(), 'goalposts-pack-'));
+    try {
+      const plain = (args: string[], input?: string) => spawnSync('git', args, { cwd: scratch, input, encoding: 'utf8' });
+      plain(['init', '-q']);
+      mkdirSync(path.join(scratch, '.git', 'objects', weak.slice(0, 2)));
+      writeFileSync(path.join(scratch, '.git', 'objects', weak.slice(0, 2), weak.slice(2)), deflateSync(`blob ${Buffer.byteLength(TEST)}\0${TEST}`));
+      // HEAD's commit too, which git looks up first, so this pack goes to the front of its list.
+      const commit = plain(['hash-object', '-t', 'commit', '-w', '--stdin'], plainGit(r, ['cat-file', 'commit', 'HEAD']).stdout).stdout.trim();
+      expect(plain(['pack-objects', '-q', path.join(r.root, '.git', 'objects', 'pack', 'pack')], `${commit}\n${weak}\n`).status).toBe(0);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+    expect(plainGit(r, ['cat-file', 'blob', weak]).stdout).toBe(TEST);
+    expect(rules(await r.check())).toEqual(['tests/skipped-test']);
   });
 });
 
