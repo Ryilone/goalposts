@@ -429,13 +429,45 @@ export function readBlob(root: string, tree: string, filePath: string): BlobRead
 
 // ---------------------------------------------------------------- history
 
+/** The commit a revision names, or null when it names a tree or nothing. */
+export function resolveCommit(root: string, rev: string): string | null {
+  return git(root, ['rev-parse', '--verify', '--quiet', `${rev}^{commit}`], { allowFail: true }).trim() || null;
+}
+
 /** The commit both revisions grew from, or null when either isn't a commit or history is missing. */
 export function mergeBase(root: string, a: string, b: string): string | null {
-  const commit = (rev: string) => git(root, ['rev-parse', '--verify', '--quiet', `${rev}^{commit}`], { allowFail: true }).trim() || null;
-  const ca = commit(a);
-  const cb = commit(b);
-  if (!ca || !cb) return null;
-  return git(root, ['merge-base', ca, cb], { allowFail: true }).trim() || null;
+  return mergeBases(root, a, b)[0] ?? null;
+}
+
+/** Every best common ancestor; more than one after criss-cross merges. */
+export function mergeBases(root: string, a: string, b: string): string[] {
+  const ca = resolveCommit(root, a);
+  const cb = resolveCommit(root, b);
+  if (!ca || !cb) return [];
+  return git(root, ['merge-base', '--all', ca, cb], { allowFail: true }).split('\n').map((l) => l.trim()).filter(Boolean);
+}
+
+export type MergeResult = { kind: 'clean'; tree: string } | { kind: 'conflict' } | { kind: 'unsupported' };
+
+/**
+ * The tree that merging head into base produces, without touching any ref, index or file
+ * (`git merge-tree --write-tree`, git 2.38 and later). Merge drivers come from config, so the
+ * repository's own config is checked first.
+ */
+export function mergeTree(root: string, base: string, head: string): MergeResult {
+  checkRepoConfig(root);
+  const r = run(root, ['merge-tree', '--write-tree', '--no-messages', base, head]);
+  const tree = r.stdout.split('\n')[0]?.trim() ?? '';
+  if (r.status === 0 && /^[0-9a-f]+$/.test(tree)) return { kind: 'clean', tree };
+  if (r.status === 1) return { kind: 'conflict' };
+  if (r.status === 129 || /usage: git merge-tree/.test(r.stderr)) return { kind: 'unsupported' };
+  throw new GitError(`git merge-tree failed: ${r.stderr.trim()}`);
+}
+
+/** A commit object for a tree, with no ref pointing at it: lets a working tree snapshot take part in a merge. */
+export function commitTree(root: string, tree: string, parent: string | null): string {
+  const who = { GIT_AUTHOR_NAME: 'goalposts', GIT_AUTHOR_EMAIL: 'goalposts@localhost', GIT_COMMITTER_NAME: 'goalposts', GIT_COMMITTER_EMAIL: 'goalposts@localhost', GIT_AUTHOR_DATE: '1700000000 +0000', GIT_COMMITTER_DATE: '1700000000 +0000' };
+  return git(root, ['commit-tree', '--no-gpg-sign', ...(parent ? ['-p', parent] : []), '-m', 'goalposts: working tree', tree], { env: who }).trim();
 }
 
 export function headCommit(root: string): string | null {

@@ -1,4 +1,4 @@
-import { headCommit, mergeBase, resolveTree, SESSION_SNAPSHOT, shortId, snapshotWorktree, stagedTree } from './git.js';
+import { commitTree, GitError, headCommit, mergeBase, mergeBases, mergeTree, resolveCommit, resolveTree, SESSION_SNAPSHOT, shortId, snapshotWorktree, stagedTree } from './git.js';
 import { buildChangeSet } from './changeset.js';
 import { latestSession, loadSession, type Session } from './store.js';
 import type { ChangeSet } from './types.js';
@@ -30,7 +30,7 @@ export function resolveSelection(root: string, sel: Selection): Resolved {
       cs: buildChangeSet({ root, baseTree: session.baseTree, headTree: head, baseLabel: `session start (${session.startedAt.slice(0, 16).replace('T', ' ')})`, headLabel: 'working tree' }),
     };
   }
-  const headLabelFor = (rev: string) => {
+  const labelFor = (rev: string) => {
     const sha = resolveTree(root, rev);
     return `${rev}`.length >= 40 ? shortId(rev) : `${rev} (${shortId(sha)})`;
   };
@@ -39,23 +39,72 @@ export function resolveSelection(root: string, sel: Selection): Resolved {
     const commit = headCommit(root);
     return { mode: 'staged', cs: buildChangeSet({ root, baseTree: base, headTree: stagedTree(root), baseLabel: commit ? `HEAD (${shortId(commit)})` : 'empty repository', headLabel: 'staged changes' }) };
   }
-  const baseRev = sel.base ?? 'HEAD';
-  const givenTree = resolveTree(root, baseRev);
-  let baseTree = givenTree;
-  const commit = baseRev === 'HEAD' ? headCommit(root) : null;
-  let baseLabel = baseRev === 'HEAD' ? (commit ? `HEAD (${shortId(commit)})` : 'empty repository') : headLabelFor(baseRev);
-  // Like a pull request's "Files changed": compare with where the branches split, so work that
-  // landed on the base branch afterwards doesn't read as removed here. The rules still come from
-  // the base as given (policyTree): a branch could split off before a rule was tightened.
-  if (sel.base) {
-    const fork = mergeBase(root, sel.base, sel.head ?? 'HEAD');
-    if (fork && resolveTree(root, fork) !== baseTree) {
-      baseTree = resolveTree(root, fork);
-      baseLabel = `${baseRev} (branched at ${shortId(fork)})`;
+  if (!sel.base) {
+    const baseTree = resolveTree(root, 'HEAD');
+    const commit = headCommit(root);
+    const baseLabel = commit ? `HEAD (${shortId(commit)})` : 'empty repository';
+    if (sel.head) return { mode: 'range', cs: buildChangeSet({ root, baseTree, headTree: resolveTree(root, sel.head), baseLabel, headLabel: labelFor(sel.head) }) };
+    return { mode: 'worktree', cs: buildChangeSet({ root, baseTree, headTree: snapshotWorktree(root), baseLabel, headLabel: 'working tree' }) };
+  }
+
+  // Against a base: what merging the change would do to the base. The rules always come from the
+  // base as given (policyTree), since a branch could split off before a rule was tightened.
+  const givenTree = resolveTree(root, sel.base);
+  const headTree = sel.head ? resolveTree(root, sel.head) : snapshotWorktree(root);
+  const headName = sel.head ? labelFor(sel.head) : 'working tree';
+  const target = againstBase(root, sel.base, sel.head, headTree);
+  return {
+    mode: 'range',
+    cs: buildChangeSet({
+      root,
+      baseTree: target.baseTree ?? givenTree,
+      headTree: target.headTree ?? headTree,
+      policyTree: givenTree,
+      baseLabel: target.baseLabel ?? labelFor(sel.base),
+      headLabel: target.merged ? `${headName} merged into ${sel.base}` : headName,
+    }),
+  };
+}
+
+interface Target {
+  baseTree?: string;
+  headTree?: string;
+  baseLabel?: string;
+  merged?: boolean;
+}
+
+/**
+ * Which two trees to compare for a change against a base. Like a pull request's merge: the base as
+ * given against what merging the change into it produces, so work that landed on the base after
+ * the branch split doesn't read as removed, and history can't hide a removal. Comparing with the
+ * merge base instead misses one: a branch that merges in, with `-s ours`, a commit the base also
+ * merged, drops that commit's files, while the merge base it then shares with the base already
+ * lacks them; merging the branch deletes them from the base.
+ */
+function againstBase(root: string, base: string, head: string | undefined, headTree: string): Target {
+  const baseCommit = resolveCommit(root, base);
+  if (!baseCommit) return {};
+  let headCommitId = head ? resolveCommit(root, head) : headCommit(root);
+  if (!headCommitId && head) return {};
+  // A working tree that differs from HEAD becomes a commit object on top of it (no ref points at it).
+  if (!head && (!headCommitId || resolveTree(root, headCommitId) !== headTree)) headCommitId = commitTree(root, headTree, headCommitId);
+  const fork = mergeBase(root, baseCommit, headCommitId!);
+  // Unrelated histories: nothing to merge with, so compare with the base as given.
+  if (!fork) return {};
+  const merged = mergeTree(root, baseCommit, headCommitId!);
+  if (merged.kind === 'clean') return { headTree: merged.tree, merged: true };
+  if (merged.kind === 'unsupported') {
+    const bases = mergeBases(root, baseCommit, headCommitId!);
+    if (bases.length > 1) {
+      throw new GitError(
+        `${base} and ${head ?? 'the working tree'} have ${bases.length} merge bases, so comparing with one of them can miss what merging would remove, ` +
+          "and this git can't compute the merge itself (that needs git 2.38 or later). Update git and run the check again.",
+      );
     }
   }
-  if (sel.head) {
-    return { mode: 'range', cs: buildChangeSet({ root, baseTree, policyTree: givenTree, headTree: resolveTree(root, sel.head), baseLabel, headLabel: headLabelFor(sel.head) }) };
-  }
-  return { mode: sel.base ? 'range' : 'worktree', cs: buildChangeSet({ root, baseTree, policyTree: givenTree, headTree: snapshotWorktree(root), baseLabel, headLabel: 'working tree' }) };
+  // Conflicts (the change can't merge until it is updated, and is checked again then) or an old
+  // git with one merge base: compare with where the branches split.
+  const forkTree = resolveTree(root, fork);
+  if (forkTree === resolveTree(root, base)) return {};
+  return { baseTree: forkTree, baseLabel: `${base} (branched at ${shortId(fork)})` };
 }

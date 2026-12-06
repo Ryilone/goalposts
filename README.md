@@ -54,7 +54,7 @@ Commit `goalposts.config.json`. Rules are always read from the version before th
 ```sh
 goalposts check                       # working tree (including new files) against HEAD
 goalposts check --staged              # what is staged
-goalposts check --base main           # this branch against main
+goalposts check --base main           # what merging this branch into main would change
 goalposts check --session             # everything since the last agent session started
 goalposts report                      # the same, as an HTML review map in your browser
 goalposts task "fix date parsing" --scope 'src/date*'   # flag changes outside the task
@@ -190,6 +190,7 @@ Without the sandbox, these are speed bumps for an agent that is cutting corners,
 - Without the sandbox, an agent could edit its session record. If the record goes missing, the Stop hook says so and reports every accept on the machine, but a careful edit is not detected.
 - goalposts never runs a command named in the repository's own git config, which the agent can edit and which goalposts' hooks would run outside the sandbox. It stops with an error when `.git/config`, a worktree config or a file they include sets a filter, a merge driver, a diff driver or external diff, or an fsmonitor hook, or points `core.worktree` at another folder. Filters in your global or system config, such as git-lfs, work as usual. Its own git calls also skip every git hook and never fetch, so in a partial clone, fetch the commits you compare first.
 - `.gitattributes` can't hide a diff: a file counts as binary only when its contents are.
+- With `--base`, goalposts compares the base with what merging the change into it would produce (`git merge-tree`, git 2.38 or later), so history can't hide a removal. When the merge has conflicts it compares with the branch point instead, since the change can't merge until it is updated. With an older git it does the same, and stops with an error when the branches have more than one merge base.
 - A session snapshot also records ignored files that test tools read anyway: `conftest.py`, the Python, TypeScript, ESLint, Vitest and Jest configs, and the protected files such as `.claude/settings.local.json` and `.env`. Other ignored files are not checked. Snapshots are written to the repository's object store, unreferenced, so git removes them in time.
 - In a sparse checkout, a file outside the checkout that git marks `skip-worktree` and that is not on disk is taken as unchanged.
 - On Windows, git can't see a same-size edit whose modified time was set back, since Windows has no change time that every write updates.
