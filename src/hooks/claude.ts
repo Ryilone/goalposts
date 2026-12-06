@@ -3,7 +3,7 @@ import path from 'node:path';
 import { buildChangeSet, singleFileChange } from '../changeset.js';
 import { loadConfig, Matchers } from '../config.js';
 import { blocking, runChecks } from '../engine.js';
-import { blobId, GitError, hashFile, readBlob, repoRoot, resolveTree, snapshotWorktree } from '../git.js';
+import { blobId, git, GitError, hashFile, readBlob, repoRoot, resolveTree, snapshotWorktree } from '../git.js';
 import { formatForAgent } from '../output/text.js';
 import { configRules } from '../rules/config.js';
 import { ciRules } from '../rules/ci.js';
@@ -71,7 +71,7 @@ export async function sessionStart(raw: string): Promise<string> {
   const existing = loadSession(root, id);
   // Keep the original starting point when a session is resumed or compacted.
   if (!existing || input.source === 'clear') {
-    saveSession(root, { id, baseTree: snapshotWorktree(root), startedAt: new Date().toISOString(), agent: 'claude-code', blocks: 0, acceptedSeen: localAcceptedIds(root) });
+    saveSession(root, { id, baseTree: snapshotWorktree(root), startedAt: new Date().toISOString(), agent: 'claude-code', blocks: 0, acceptedSeen: [] });
   }
   return SESSION_NOTE;
 }
@@ -80,26 +80,33 @@ function sessionFor(root: string, input: HookInput): Session {
   const id = input.session_id || 'default';
   const s = loadSession(root, id);
   if (s) return s;
-  // Hooks installed mid-session: fall back to the last commit.
-  const fallback: Session = { id, baseTree: resolveTree(root, 'HEAD'), startedAt: new Date().toISOString(), agent: 'claude-code', blocks: 0, acceptedSeen: localAcceptedIds(root) };
+  // Hooks installed mid-session, or the session file is gone: fall back to the last commit, and
+  // treat the session as starting then, so accepts made since are still reported.
+  const fallback: Session = { id, baseTree: resolveTree(root, 'HEAD'), startedAt: headTime(root), agent: 'claude-code', blocks: 0, acceptedSeen: [] };
   saveSession(root, fallback);
   return fallback;
 }
 
-function localAcceptedIds(root: string): string[] {
-  return loadAccepted(root).map((e) => e.id);
+function headTime(root: string): string {
+  try {
+    return new Date(git(root, ['log', '-1', '--format=%cI', 'HEAD']).trim()).toISOString();
+  } catch {
+    return new Date(0).toISOString();
+  }
 }
 
 /**
- * Findings accepted on this machine since the user was last told. The accept command wants a
- * terminal, but an agent with a shell can get around that, so every new accept is shown to the
- * user, who knows whether they made it.
+ * Findings accepted on this machine since the session started that the user has not been told
+ * about. The accept command wants a terminal, but an agent with a shell can get around that, so
+ * every new accept is shown to the user, who knows whether they made it. An accept with no
+ * readable time counts as new.
  */
 function newAccepts(root: string, session: Session): string | null {
   const local = loadAccepted(root);
-  const seen = new Set(session.acceptedSeen ?? local.map((e) => e.id));
-  const fresh = local.filter((e) => !seen.has(e.id));
-  session.acceptedSeen = local.map((e) => e.id);
+  const since = Date.parse(session.startedAt);
+  const seen = new Set(session.acceptedSeen ?? []);
+  const fresh = local.filter((e) => !seen.has(e.id) && !(Date.parse(e.at) < since));
+  session.acceptedSeen = [...seen, ...fresh.map((e) => e.id)];
   if (!fresh.length) return null;
   const list = fresh.slice(0, 5).map((e) => `${e.id}${e.rule ? ` ${e.rule}` : ''}${e.file ? ` in ${e.file}` : ''} ("${clip(e.reason, 60)}")`).join('; ');
   const more = fresh.length > 5 ? ` and ${fresh.length - 5} more` : '';
@@ -214,9 +221,11 @@ export async function runHook(name: string): Promise<number> {
     if (out) process.stdout.write(`${out}\n`);
     return 0;
   } catch (err) {
-    // A broken hook must never trap the agent: report and let it continue.
+    // A broken hook must never trap the agent: let it continue, but make sure the user knows
+    // this session was not checked, since a crash could also be provoked on purpose.
     const msg = err instanceof GitError || err instanceof Error ? err.message : String(err);
     process.stderr.write(`goalposts hook ${name} failed: ${msg}\n`);
+    if (name === 'claude-stop') process.stdout.write(`${JSON.stringify({ systemMessage: `goalposts could not check this session (${clip(msg, 120)}). Run \`goalposts check --session\` before trusting its changes.` })}\n`);
     return 0;
   }
 }

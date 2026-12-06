@@ -1,3 +1,5 @@
+import { statSync, utimesSync } from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { runChecks } from '../src/engine.js';
 import { git } from '../src/git.js';
@@ -130,9 +132,31 @@ describe('trust boundary', () => {
     expect(guard.message).toContain('lowers maxBlocksPerSession to 0');
   });
 
+  it('flags a new config that lowers a rule which can raise errors above its listed severity', async () => {
+    const r = repo({ 'a.ts': 'a\n' }).write({ 'goalposts.config.json': JSON.stringify({ rules: { 'suppress/lint': 'warning', 'no/such-rule': 'off' } }) });
+    const guard = only(await r.check(), 'config/guard-tampered');
+    expect(guard).toHaveLength(1);
+    expect(guard[0]!.message).toContain('sets suppress/lint to warning');
+    expect(guard[0]!.message).not.toContain('no/such-rule');
+  });
+
   it('does not flag the config that init writes', async () => {
     const r = repo({ 'a.ts': 'a\n' });
     runInit(r.root, { command: 'goalposts' });
     expect(only(await r.check(), 'config/guard-tampered')).toEqual([]);
+  });
+});
+
+describe('working tree snapshot', () => {
+  // Before the snapshot kept the index's timestamp, this failed in about one run in eight.
+  it('sees a same-size edit made in the same second as the last commit', async () => {
+    const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
+    const r = repo({ 'a.test.ts': TEST });
+    git(r.root, ['config', 'core.trustctime', 'false']);
+    const abs = path.join(r.root, 'a.test.ts');
+    const { mtime } = statSync(abs);
+    r.write({ 'a.test.ts': TEST.replace('toBe(2)', 'toBe(3)') });
+    utimesSync(abs, mtime, mtime);
+    expect(rules(await r.check())).toContain('tests/changed-expectation');
   });
 });

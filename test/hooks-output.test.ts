@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { postEdit, sessionStart, stop } from '../src/hooks/claude.js';
@@ -54,6 +54,26 @@ describe('Claude Code hooks', () => {
     expect(out.systemMessage).toContain('accepted during this session');
     expect(out.systemMessage).toContain(id);
     expect(await stop(input())).toBe('');
+  });
+
+  it('still checks when the local accept file holds malformed entries', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    const input = JSON.stringify({ session_id: 's4', cwd: r.root });
+    await sessionStart(JSON.stringify({ session_id: 's4', cwd: r.root, source: 'startup' }));
+    r.write({ 'a.test.ts': SKIPPED, '.git/goalposts/accepted.json': JSON.stringify([{ id: 'x', reason: 123 }, null, 'y']) });
+    expect(JSON.parse(await stop(input)).decision).toBe('block');
+  });
+
+  it('still reports an accept after the session file is deleted', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    const input = JSON.stringify({ session_id: 's5', cwd: r.root });
+    await sessionStart(JSON.stringify({ session_id: 's5', cwd: r.root, source: 'startup' }));
+    r.write({ 'a.test.ts': SKIPPED });
+    await stop(input);
+    const id = loadLastReport(r.root)!.findings[0]!.id;
+    addAccepted(r.root, [{ id, reason: 'fine', at: new Date().toISOString() }], false);
+    rmSync(path.join(r.root, '.git/goalposts/sessions/s5.json'));
+    expect(JSON.parse(await stop(input)).systemMessage).toContain(id);
   });
 
   it('stays quiet outside a git repository', async () => {

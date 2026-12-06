@@ -92,9 +92,11 @@ function relaxedSettings(text: string | null, ruleDefaults: Map<string, Severity
   if (text === null) return [];
   const cfg = parseConfig(text, []);
   const out: string[] = [];
+  // Some rules raise their own findings above their listed severity (a blanket eslint-disable is an
+  // error under a warning rule), so any override below error can hide something.
   for (const [key, level] of Object.entries(cfg.rules ?? {})) {
-    const ids = key.endsWith('/*') ? [...ruleDefaults.keys()].filter((id) => id.startsWith(key.slice(0, -1))) : [key];
-    if (ids.some((id) => rank(level) < rank(ruleDefaults.get(id) ?? 'info'))) out.push(`sets ${key} to ${level}`);
+    const known = key.endsWith('/*') ? [...ruleDefaults.keys()].some((id) => id.startsWith(key.slice(0, -1))) : ruleDefaults.has(key);
+    if (known && rank(level) < rank('error')) out.push(`sets ${key} to ${level}`);
   }
   const extraIgnore = (cfg.ignore ?? []).filter((g) => !DEFAULT_IGNORE.includes(g));
   if (extraIgnore.length) out.push(`ignores ${clip(extraIgnore.join(', '), 60)}`);

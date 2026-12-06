@@ -96,8 +96,16 @@ export interface AcceptedEntry {
   message?: string;
 }
 
+/** Keeps only well-formed entries, so a hand-edited file can't crash a hook. */
 function asEntries(v: unknown): AcceptedEntry[] {
-  return Array.isArray(v) ? v.filter((e): e is AcceptedEntry => Boolean(e) && typeof (e as AcceptedEntry).id === 'string') : [];
+  if (!Array.isArray(v)) return [];
+  const out: AcceptedEntry[] = [];
+  const str = (x: unknown) => (typeof x === 'string' ? x : undefined);
+  for (const e of v as Record<string, unknown>[]) {
+    if (!e || typeof e !== 'object' || typeof e.id !== 'string' || typeof e.reason !== 'string') continue;
+    out.push({ id: e.id, reason: e.reason, at: str(e.at) ?? '', rule: str(e.rule), file: str(e.file), message: str(e.message) });
+  }
+  return out;
 }
 
 /**

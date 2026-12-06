@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, rmSync, statSync, utimesSync } from 'node:fs';
 import path from 'node:path';
 
 export class GitError extends Error {}
@@ -61,8 +61,14 @@ export function snapshotWorktree(root: string): string {
   const tmpIndex = path.join(dir, `index-${process.pid}-${Date.now()}`);
   const realIndex = path.join(gitDir(root), 'index');
   try {
-    // Starting from a copy of the real index lets git skip re-hashing unchanged files.
-    if (existsSync(realIndex)) copyFileSync(realIndex, tmpIndex);
+    // Starting from a copy of the real index lets git skip re-hashing unchanged files. Git trusts a
+    // file's size and mtime only when it is older than the index, so the copy keeps the original's
+    // time, moved a second earlier: a same-size edit made just after a commit is still re-read.
+    if (existsSync(realIndex)) {
+      copyFileSync(realIndex, tmpIndex);
+      const t = statSync(realIndex).mtimeMs / 1000 - 1;
+      utimesSync(tmpIndex, t, t);
+    }
     const env = { GIT_INDEX_FILE: tmpIndex };
     git(root, ['add', '-A', '--ignore-errors'], { env, allowFail: true });
     return git(root, ['write-tree'], { env }).trim();
