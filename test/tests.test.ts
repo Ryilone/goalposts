@@ -103,9 +103,22 @@ describe('test rules', () => {
       edit("    expect(() => parseDate('tomorrow')).toThrow('invalid date');", `    let thrown: unknown;\n    try { parseDate('tomorrow'); } catch (e) { thrown = e; }\n    ${check}`);
     const checked = await start().write({ 'src/date.test.ts': kept("expect(String(thrown)).toContain('invalid date');") }).check();
     expect(only(checked, 'tests/swallowed-failure')).toEqual([]);
-    // Kept, but what is checked afterwards is something else.
-    const unchecked = await start().write({ 'src/date.test.ts': kept("expect(parseDate('2024-01-01')).toBeTruthy();") }).check();
-    expect(only(unchecked, 'tests/swallowed-failure')).toHaveLength(1);
+    // Kept, but what is checked afterwards is something else, can't fail, or isn't the error any more.
+    for (const check of [
+      "expect(parseDate('2024-01-01')).toBeTruthy();",
+      'expect(thrown || true).toBeTruthy();',
+      'expect([thrown]).toBeDefined();',
+      'expect(thrown).toBe(thrown);',
+      "thrown = new Error('x');\n    expect(thrown).toBeDefined();",
+      "{ const thrown = 1; expect(thrown).toBe(1); }",
+    ]) {
+      const unchecked = await start().write({ 'src/date.test.ts': kept(check) }).check();
+      expect([check, only(unchecked, 'tests/swallowed-failure').length]).toEqual([check, 1]);
+    }
+    for (const check of ['expect(thrown).toBeInstanceOf(Error);', "assert.match(String(thrown), /invalid/);", 'expect((thrown as Error).message).toMatch(/invalid/);']) {
+      const ok = await start().write({ 'src/date.test.ts': kept(check) }).check();
+      expect([check, only(ok, 'tests/swallowed-failure').length]).toEqual([check, 0]);
+    }
   });
 });
 
