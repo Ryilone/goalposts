@@ -487,7 +487,8 @@ describe('symlinks and submodules are not file contents', () => {
     return { cs, report: (await runChecks(cs)).report };
   };
 
-  it('flags a test file replaced by a symlink whose text reads as the old test', async () => {
+  // The link's folder name holds a character (>) that Windows doesn't allow in a path.
+  posixOnly('flags a test file replaced by a symlink whose text reads as the old test', async () => {
     const r = repo({ ...SOURCE, 'src/add.test.ts': LINKED });
     commitEntries(r, [
       { path: 'src/add.test.ts', mode: '120000', text: LINK },
