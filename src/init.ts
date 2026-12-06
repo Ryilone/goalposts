@@ -1,10 +1,11 @@
+import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { CONFIG_FILE } from './config.js';
 import { gitDir } from './git.js';
-import { stateHome, writeInside } from './store.js';
+import { isWithin, stateHome, writeInside } from './store.js';
 import { VERSION } from './version.js';
 
 export interface InitOptions {
@@ -49,10 +50,67 @@ interface PackageJson {
 
 const readPackage = (dir: string) => JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8')) as PackageJson;
 const depNames = (v: unknown) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.keys(v) : []);
-const isWithin = (dir: string, p: string) => {
-  const rel = path.relative(dir, p);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-};
+
+/**
+ * The pinned copy's layout under stateHome()/runtime: <version>/node_modules/goalposts/dist/cli.js.
+ * Hooks that run anything else are not treated as goalposts' own (see the Cursor hooks).
+ */
+export const RUNTIME_CLI = ['node_modules', 'goalposts', 'dist', 'cli.js'];
+const VERSION_NAME = /^[0-9A-Za-z][0-9A-Za-z.+-]*$/;
+
+/** Whether cli is a pinned copy's cli.js: its real path is runtime/<version>/node_modules/goalposts/dist/cli.js in the state folder. */
+export function isPinnedCli(cli: string): boolean {
+  try {
+    const runtime = realpathSync.native(path.join(stateHome(), 'runtime'));
+    const parts = path.relative(runtime, realpathSync.native(cli)).split(path.sep);
+    return parts.length === 1 + RUNTIME_CLI.length && VERSION_NAME.test(parts[0]!) && RUNTIME_CLI.every((p, i) => parts[i + 1] === p);
+  } catch {
+    return false;
+  }
+}
+
+/** A package the pinned copy needs is inside the repository, where the agent can change it. */
+class InsideRepo extends Error {}
+
+const REGISTRY = 'https://registry.npmjs.org/';
+
+/**
+ * Installs goalposts@version from the public registry into stage, for when the goalposts init runs
+ * from is inside the repository and can't be copied. npm runs in the stage folder, outside the
+ * repository, so the project's .npmrc isn't read; with no npm_config_* variables, which npx sets
+ * from it; with the registry pinned and install scripts off; and with no folder of the repository
+ * on PATH, where npx puts node_modules/.bin, so it is not an `npm` the agent wrote.
+ */
+function installFromRegistry(stage: string, version: string, realRepo: string | undefined): void {
+  // A folder's real path, through its nearest parent that exists if it doesn't (yet).
+  const real = (p: string): string => {
+    try {
+      return realpathSync.native(p);
+    } catch {
+      const parent = path.dirname(p);
+      return parent === p ? p : path.join(real(parent), path.basename(p));
+    }
+  };
+  const inRepo = (dir: string) => realRepo !== undefined && isWithin(realRepo, real(path.resolve(dir)));
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (/^npm_config_/i.test(key)) continue;
+    env[key] =
+      /^path$/i.test(key) && value !== undefined
+        ? value
+            .split(path.delimiter)
+            .filter((dir) => dir && !inRepo(dir))
+            .join(path.delimiter)
+        : value;
+  }
+  const args = ['install', '--prefix', '.', '--no-save', '--no-package-lock', '--ignore-scripts', '--no-audit', '--no-fund', '--registry', REGISTRY, `goalposts@${version}`];
+  // npm is npm.cmd on Windows, which only a shell runs. No argument needs quoting: the path is the cwd.
+  const r = spawnSync('npm', args, { cwd: stage, env, encoding: 'utf8', shell: process.platform === 'win32', timeout: 300_000 });
+  if (r.error || r.status !== 0) {
+    const why = r.error ? r.error.message : (r.stderr || r.stdout || `npm exited with ${r.status}`).trim().split('\n').slice(-3).join(' ');
+    throw new Error(`npm install goalposts@${version} failed: ${why}`);
+  }
+}
 
 /** The package this code runs from: the folder above dist/ (or above src/ when run from source). */
 function runningPackage(): string {
@@ -64,7 +122,7 @@ function findPackage(from: string, name: string): string | null {
   for (let dir = from; ; dir = path.dirname(dir)) {
     if (path.basename(dir) !== 'node_modules') {
       const candidate = path.join(dir, 'node_modules', name);
-      if (existsSync(path.join(candidate, 'package.json'))) return realpathSync(candidate);
+      if (existsSync(path.join(candidate, 'package.json'))) return realpathSync.native(candidate);
     }
     if (path.dirname(dir) === dir) return null;
   }
@@ -75,7 +133,11 @@ function findPackage(from: string, name: string): string | null {
  * found from the package that needs it, as Node would, and goes to the top level unless another
  * version is already there, in which case it goes under the package that needs it.
  */
-function copyPackageTree(src: string, name: string, stage: string) {
+function copyPackageTree(src: string, name: string, stage: string, realRepo: string | undefined) {
+  const inside = (dir: string) => {
+    if (realRepo !== undefined && isWithin(realRepo, dir)) throw new InsideRepo(dir);
+  };
+  inside(src);
   const top = path.join(stage, 'node_modules');
   const self = path.join(top, name);
   mkdirSync(self, { recursive: true });
@@ -93,6 +155,7 @@ function copyPackageTree(src: string, name: string, stage: string) {
         if (optional.has(dep)) continue;
         throw new Error(`can't find ${dep}, which ${String(pkg.name)} needs, from ${from}. Reinstall goalposts, or pass --command.`);
       }
+      inside(found);
       const there = atTop.get(dep);
       if (there === found) continue;
       const target = there === undefined ? path.join(top, dep) : path.join(dest, 'node_modules', dep);
@@ -118,24 +181,47 @@ export interface PinnedRuntime {
  * Pins a private copy of goalposts for the agent hooks, outside the repository:
  * stateHome()/runtime/<version>/node_modules/goalposts, with the packages it needs. Agent hooks run
  * outside Claude Code's sandbox, while the project's node_modules is in the agent's reach, so a hook
- * that ran the project's own goalposts would run whatever the agent put there. The copy is made once
- * per version, in a temp folder that is renamed into place, so a hook never sees half a copy.
+ * that ran the project's own goalposts would run whatever the agent put there.
+ *
+ * The goalposts init runs from is copied, with its packages, when it is outside the repository
+ * (repoRoot): a global install or npx's cache. When it, or a package it needs, is inside, as with
+ * `npm install --save-dev goalposts` and `npx goalposts init`, the agent could have changed it, so
+ * the same version is installed fresh from the registry instead (see installFromRegistry). The copy
+ * is made once per version, in a temp folder that is renamed into place, so a hook never sees half
+ * a copy.
  */
-export function pinRuntime(packageRoot: string = runningPackage()): PinnedRuntime {
-  const src = realpathSync(packageRoot);
+export function pinRuntime(packageRoot: string = runningPackage(), repoRoot?: string): PinnedRuntime {
+  const src = realpathSync.native(packageRoot);
+  const realRepo = repoRoot === undefined ? undefined : realpathSync.native(repoRoot);
   const pkg = readPackage(src);
-  const name = typeof pkg.name === 'string' && pkg.name ? pkg.name : 'goalposts';
+  const name = 'goalposts';
   const version = String(pkg.version);
-  if (!/^[0-9A-Za-z][0-9A-Za-z.+-]*$/.test(version)) throw new Error(`unexpected version "${version}" in ${path.join(src, 'package.json')}`);
+  if (!VERSION_NAME.test(version)) throw new Error(`unexpected version "${version}" in ${path.join(src, 'package.json')}`);
   if (!existsSync(path.join(src, 'dist', 'cli.js'))) throw new Error(`there is no dist/cli.js in ${src} to pin. Build goalposts first (npm run build), or pass --command.`);
   const runtime = path.join(stateHome(), 'runtime');
   const dir = path.join(runtime, version);
-  const cliIn = (d: string) => path.join(d, 'node_modules', name, 'dist', 'cli.js');
+  const cliIn = (d: string) => path.join(d, ...RUNTIME_CLI);
   if (existsSync(cliIn(dir))) return { cli: cliIn(dir), dir, created: false };
   mkdirSync(runtime, { recursive: true });
   const stage = mkdtempSync(path.join(runtime, `.${version}-`));
   try {
-    copyPackageTree(src, name, stage);
+    try {
+      copyPackageTree(src, name, stage, realRepo);
+    } catch (e) {
+      if (!(e instanceof InsideRepo)) throw e;
+      rmSync(stage, { recursive: true, force: true });
+      mkdirSync(stage);
+      try {
+        installFromRegistry(stage, version, realRepo);
+        if (!existsSync(cliIn(stage))) throw new Error(`npm installed no ${RUNTIME_CLI.join('/')}`);
+      } catch (failed) {
+        throw new Error(
+          `the goalposts init runs from is inside this repository (${e.message}), where an agent can change it, so the agent hooks get ` +
+            `a fresh install of goalposts@${version} from ${REGISTRY} instead, and that failed: ${(failed as Error).message}. ` +
+            `Install goalposts globally (npm install --global goalposts@${version}) and run goalposts init from that, or pass --command.`,
+        );
+      }
+    }
     // A folder without the cli is a damaged copy: move it out of the way first. One with the cli was
     // just pinned by another init, and is as good as this one.
     if (existsSync(dir) && !existsSync(cliIn(dir))) {
@@ -536,7 +622,7 @@ export function runInit(root: string, opts: InitOptions): InitStep[] {
   let pinned: PinnedRuntime | undefined;
   // Pinned before anything is written, so a copy that can't be made leaves the repository as it was.
   if (!agentCmd && (opts.claude || opts.cursor || opts.codex)) {
-    pinned = pinRuntime(opts.packageRoot);
+    pinned = pinRuntime(opts.packageRoot, root);
     agentCmd = nodeCommand(pinned.cli);
   }
   writeConfig(root, steps);
