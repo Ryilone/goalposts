@@ -37,6 +37,8 @@ export interface FileChange {
   newMode?: string;
   /** For a symlink or submodule after the change: the link's target or the submodule's commit. Never read as the file's contents. */
   linkTarget?: string;
+  /** The same for a symlink or submodule before the change. A link that became a file has all its lines as added. */
+  oldLinkTarget?: string;
   hunks: Hunk[];
   /** New-side line numbers that were added. */
   addedLines: Set<number>;

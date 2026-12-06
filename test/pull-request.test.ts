@@ -106,7 +106,7 @@ describe('--base and history that hides a removal', () => {
     expect(git(r.root, ['status', '--porcelain']).trim()).toBe('M src/math.ts');
   });
 
-  it("refuses to merge while the repository's config names a merge driver", () => {
+  it("never runs a merge driver from the repository's config", () => {
     const r = repo({ '.gitattributes': '*.txt merge=evil\n', 'a.txt': '1\n' });
     git(r.root, ['switch', '-q', '-c', 'feature']);
     r.write({ 'a.txt': 'feature\n' }).commit();
@@ -115,7 +115,9 @@ describe('--base and history that hides a removal', () => {
     git(r.root, ['switch', '-q', 'feature']);
     const marker = path.join(r.root, '.git', 'driver-ran');
     git(r.root, ['config', 'merge.evil.driver', `touch '${marker.replace(/\\/g, '/')}'; false`]);
-    expect(() => resolveSelection(r.root, { base: 'main', head: 'HEAD' })).toThrow(/merge\.evil\.driver in .* sets a merge driver/);
+    // git's own merge conflicts, so the branch point is used.
+    expect(resolveSelection(r.root, { base: 'main', head: 'HEAD' }).cs.baseLabel).toMatch(/branched at/);
+    expect(resolveSelection(r.root, { base: 'main' }).cs.baseLabel).toMatch(/branched at/);
     expect(existsSync(marker)).toBe(false);
     // The driver is real: plain git's merge-tree runs it.
     spawnSync('git', ['merge-tree', '--write-tree', 'main', 'HEAD'], { cwd: r.root });

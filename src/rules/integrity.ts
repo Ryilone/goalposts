@@ -15,7 +15,9 @@ export const integrityRules: RuleGroup = {
       id: 'integrity/replaced-by-link',
       title: 'Replaced by a link',
       severity: 'error',
-      description: 'A file became a symlink or a submodule, so its contents can no longer be checked. An error for tests, the configs goalposts reads and protected files; a warning for other files.',
+      description:
+        'A file became a symlink or a submodule, so its contents can no longer be checked. An error for tests, the configs goalposts reads and protected files; a warning for other files. ' +
+        'A warning when such a file goes the other way, from a link to a regular file, since what the link pointed to was never compared.',
     },
   ],
   run(ctx: RuleContext) {
@@ -34,6 +36,22 @@ export const integrityRules: RuleGroup = {
     const deleted = ctx.cs.files.filter((f) => f.status === 'deleted');
 
     for (const f of ctx.files) {
+      if (f.status !== 'deleted' && f.newMode !== undefined && !isLinkMode(f.newMode) && isLinkMode(f.oldMode) && checked(f.path)) {
+        // A link that became a file. Its lines are all read as new, but what it pointed to before
+        // was never read, so a test that lost cases this way doesn't show as weakened.
+        const was = f.oldMode === GITLINK_MODE ? `a submodule (at commit ${(f.oldLinkTarget ?? '').slice(0, 8)})` : `a symlink to ${clip(JSON.stringify(f.oldLinkTarget ?? ''), 100)}`;
+        out.push({
+          rule: 'integrity/replaced-by-link',
+          severity: 'warning',
+          file: f.path,
+          line: 1,
+          message: `${f.path}, ${describe(f.path)}, was ${was} and is now a regular file. goalposts can't compare it with what the link pointed to, so all of it is checked as new.`,
+          evidence: { before: was },
+          hint: 'Check that the file still holds everything the linked file did.',
+          key: `unlink:${f.path}`,
+        });
+        continue;
+      }
       if (f.status === 'deleted' || !isLinkMode(f.newMode)) continue;
       const link = linkText(f);
       const evidence = { after: link };
