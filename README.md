@@ -4,7 +4,7 @@ Catches coding agents that make checks pass by weakening the checks.
 
 When an agent can't get a test to pass, it sometimes changes the test instead of the code. It deletes the test, adds `.skip`, swaps `toEqual(42)` for `toBeDefined()`, turns off `strict`, sets a lint rule to `off`, lowers the coverage threshold or adds `continue-on-error` to the CI step. The diff looks green and the PR passes, because the goalposts moved.
 
-goalposts compares a change with the code before it and flags every place where a check got weaker. It runs on your machine, in git hooks, in CI, and inside Claude Code, where it sends the agent back to fix the code before it can finish.
+goalposts compares a change with the code before it and flags every place where a check got weaker. It runs on your machine, in git hooks, in CI, and inside Claude Code, Cursor and Codex, where it sends the agent back to fix the code before it can finish.
 
 ```
 $ npx goalposts check
@@ -41,6 +41,8 @@ npx goalposts init --all
 | Flag | Adds |
 | --- | --- |
 | `--claude` | Claude Code hooks in `.claude/settings.json` (session start, every edit, stop) |
+| `--cursor` | Cursor hooks in `.cursor/hooks.json` (session start, every edit, stop) |
+| `--codex` | Codex hooks in `.codex/hooks.json` (session start, every `apply_patch` edit, stop) |
 | `--git-hook` | A pre-commit hook that checks staged changes (Husky if you use it, `.git/hooks` otherwise) |
 | `--github-action` | `.github/workflows/goalposts.yml`, which posts findings to code scanning and the job summary |
 | `--agents-md` | A short section in `AGENTS.md`, read by Codex, Cursor and other agents |
@@ -83,6 +85,28 @@ It has no dependencies and works offline. It follows your system's light or dark
 - **Stop** checks everything the session changed. If a check got weaker, the agent is blocked from finishing and gets the list of findings and what to do about each one. After three attempts (`maxBlocksPerSession`) it stops blocking and tells you instead, so it can never trap a session. It also tells you about every finding accepted on your machine during the session, so an accept you didn't make doesn't go unnoticed.
 
 A hook that fails for any reason prints to stderr and lets the agent continue, so a bug in goalposts can't trap a session. If the Stop hook fails, it also tells you the session wasn't checked.
+
+## In Cursor
+
+`goalposts init --cursor` adds three hooks to the project's `.cursor/hooks.json` ([Cursor hooks docs](https://cursor.com/docs/agent/hooks), now served at docs.grok.com). Cursor runs project hooks in a trusted workspace, in the editor and in the `cursor-agent` CLI. Cloud agents run them too, except `sessionStart`.
+
+- **sessionStart** records the state of the working tree and adds the same note for the agent. Cursor doesn't wait for this hook, so the start is recorded as the conversation opens.
+- **postToolUse** (`Write`, Cursor's file edit tool) checks the edited file and returns the findings as `additional_context`. Cursor staff confirmed a bug in March 2026 where this context doesn't reach the model, and users still reported it in June 2026 ([forum thread](https://forum.cursor.com/t/native-posttooluse-hooks-accept-and-log-additional-context-successfully-but-the-injected-context-is-not-surfaced-to-the-model/155689)). The stop hook doesn't depend on it.
+- **stop** checks everything the conversation changed. If a check got weaker, it returns a `followup_message`, which Cursor submits as the next user message, so the agent goes back to work with the list of findings. It sends the agent back at most `maxBlocksPerSession` times in a row. The hook is installed with `loop_limit: null`, so goalposts' own count applies instead of Cursor's default of 5 follow-ups. When the agent stopped because you aborted it or because of an error, goalposts doesn't send it back.
+
+Cursor's stop hook can't show you a message without sending the agent back. So an accept made during the session goes into a follow-up that asks the agent to repeat it to you. The last follow-up tells the agent it is the last one and to explain any weakened check that remains. Other notes, such as the warning count, go to stderr only; run `goalposts report --session` to see them. A crashed stop hook also writes to stderr only and lets the agent finish.
+
+Cursor also runs the hooks in `.claude/settings.json` by default. When a repo has both, the Claude Code hooks step aside under Cursor so each check runs once. Without `--cursor`, Cursor still runs the Claude Code hooks and turns their stop block into a follow-up.
+
+The Grok Build terminal UI reads `.cursor/hooks.json` too, but it ignores the output of stop hooks, so goalposts can't send the agent back there.
+
+## In Codex
+
+`goalposts init --codex` adds three hooks to the project's `.codex/hooks.json` ([Codex hooks docs](https://developers.openai.com/codex/hooks)). Codex loads project hooks only when the project is trusted, and runs a new or changed hook only after you review and trust it with `/hooks`.
+
+- **SessionStart** records the state of the working tree and adds the note for the agent as context. A resumed or compacted session keeps its starting point; `/clear` starts over.
+- **PostToolUse** (`apply_patch`, Codex's file edit tool) reads the edited paths from the patch, checks each file and adds the findings as context. Edits made through shell commands aren't checked until the stop hook.
+- **Stop** checks everything the session changed. If a check got weaker, it answers `decision: "block"`, which makes Codex continue with the findings as a new prompt. Codex documents no limit of its own on these continuations, so goalposts stops after `maxBlocksPerSession` attempts in a row and tells you instead. Accepts made during the session, and a crashed check, are shown to you as a warning (`systemMessage`).
 
 ## Rules
 
@@ -145,6 +169,8 @@ These are speed bumps for an agent that is cutting corners, not security against
 - `accept` refuses to run without a terminal, so an agent can't accept its own findings in passing. An agent with a shell can still fake a terminal or edit `.git/goalposts/accepted.json`, which is why the Stop hook tells you about every accept made during a session.
 - An agent can run `goalposts task --scope` to widen its own scope. The scope rule only warns.
 - Session state lives in `.git/goalposts/`, outside the diff. An agent could edit it there. If the record of a session's start goes missing, the Stop hook says so and reports every accept on the machine, but a careful edit of that record is not detected.
+- Turning hooks off is flagged when it happens in a file in the repo: removing a goalposts hook from `.claude/settings.json`, `.cursor/hooks.json`, `.codex/hooks.json` or `.codex/config.toml`, or setting `[features] hooks = false` in `.codex/config.toml`. Turning hooks off in a user-level setting, or in Cursor's settings, is not seen.
+- In Cursor, the agent hears about a single edit only if Cursor passes `additional_context` on to the model, and you hear about accepts only through the agent's follow-up (see In Cursor). Cursor cloud agents don't run `sessionStart`, so they are checked against the last commit.
 - Test analysis covers JavaScript and TypeScript. Python, Go and Rust tests are not read yet, but their CI workflows, scripts and suppression comments are.
 - Pairing old assertions with new ones is a heuristic. When a test is rewritten from scratch, a removal or loosening may be reported that a person needs to accept.
 

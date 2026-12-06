@@ -7,7 +7,7 @@ import { parseArgs } from 'node:util';
 import pc from 'picocolors';
 import { ALL_RULES, runChecks } from './engine.js';
 import { GitError, repoRoot } from './git.js';
-import { runHook } from './hooks/claude.js';
+import { runHook } from './hooks/index.js';
 import { runInit } from './init.js';
 import { formatHtml } from './output/html.js';
 import { formatMarkdown } from './output/markdown.js';
@@ -24,7 +24,7 @@ Catches coding agents that make checks pass by weakening the checks.
 ${pc.bold('Usage')}
   goalposts check [options]        Check a change and print findings (exit 1 on failure)
   goalposts report [options]       Write an HTML review map of a change and open it
-  goalposts init [--claude] [--git-hook] [--github-action] [--agents-md] [--all]
+  goalposts init [--claude] [--cursor] [--codex] [--git-hook] [--github-action] [--agents-md] [--all]
                                    Add a config file and wire goalposts into your tools
   goalposts task "<what you're doing>" --scope <glob> ...
                                    Declare the current task's scope; changes outside it are flagged
@@ -106,6 +106,8 @@ function parse(argv: string[]): Parsed {
         days: { type: 'string' },
         json: { type: 'boolean' },
         claude: { type: 'boolean' },
+        cursor: { type: 'boolean' },
+        codex: { type: 'boolean' },
         'git-hook': { type: 'boolean' },
         'github-action': { type: 'boolean' },
         'agents-md': { type: 'boolean' },
@@ -196,9 +198,11 @@ async function cmdReport(v: Parsed['values']) {
 async function cmdInit(v: Parsed['values']) {
   const root = rootOf(v);
   const all = v.all as boolean | undefined;
-  const any = v.claude || v['git-hook'] || v['github-action'] || v['agents-md'];
+  const any = v.claude || v.cursor || v.codex || v['git-hook'] || v['github-action'] || v['agents-md'];
   const steps = runInit(root, {
     claude: all || v.claude || !any ? true : false,
+    cursor: all || (v.cursor as boolean | undefined),
+    codex: all || (v.codex as boolean | undefined),
     gitHook: all || (v['git-hook'] as boolean | undefined),
     githubAction: all || (v['github-action'] as boolean | undefined),
     agentsMd: all || (v['agents-md'] as boolean | undefined),
@@ -208,7 +212,7 @@ async function cmdInit(v: Parsed['values']) {
     const status = s.status === 'created' ? pc.green('created ') : s.status === 'updated' ? pc.green('updated ') : s.status === 'skipped' ? pc.yellow('skipped ') : pc.dim('kept    ');
     process.stdout.write(`  ${status} ${s.what.padEnd(20)} ${pc.cyan(s.path)}${s.note ? pc.dim(`  ${s.note}`) : ''}\n`);
   }
-  if (!any && !all) process.stdout.write(pc.dim(`\nAlso available: --git-hook, --github-action, --agents-md (Codex, Cursor), or --all.\n`));
+  if (!any && !all) process.stdout.write(pc.dim(`\nAlso available: --cursor, --codex, --git-hook, --github-action, --agents-md, or --all.\n`));
   process.stdout.write(`\nCommit ${pc.cyan('goalposts.config.json')} so agents can't change the rules in the same change they're checked on.\n`);
 }
 

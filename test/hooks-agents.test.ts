@@ -1,0 +1,315 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import * as claude from '../src/hooks/claude.js';
+import * as codex from '../src/hooks/codex.js';
+import * as cursor from '../src/hooks/cursor.js';
+import { HOOKS } from '../src/hooks/index.js';
+import { runInit } from '../src/init.js';
+import { addAccepted, loadLastReport, loadSession } from '../src/store.js';
+import { only, repo } from './helpers.js';
+
+const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
+const SKIPPED = TEST.replace("it('works'", "it.skip('works'");
+
+/** Fields every Cursor hook receives (https://docs.grok.com/build/agents-window/hooks, "Common schema"). */
+const cursorCommon = (root: string, event: string, conversation = 'c1') => ({
+  conversation_id: conversation,
+  generation_id: 'g1',
+  model: 'some-model',
+  hook_event_name: event,
+  cursor_version: '3.12.10',
+  workspace_roots: [root],
+  user_email: null,
+  transcript_path: null,
+});
+
+describe('Cursor hooks', () => {
+  const start = (root: string, id = 'c1') => cursor.sessionStart(JSON.stringify({ ...cursorCommon(root, 'sessionStart', id), session_id: id, is_background_agent: false, composer_mode: 'agent' }));
+  const stop = (root: string, extra: object = {}, id = 'c1') => cursor.stop(JSON.stringify({ ...cursorCommon(root, 'stop', id), status: 'completed', loop_count: 0, ...extra }));
+  const write = (root: string, file: string) =>
+    cursor.postEdit(JSON.stringify({ ...cursorCommon(root, 'postToolUse'), tool_name: 'Write', tool_input: { file_path: path.join(root, file) }, tool_output: '{}', tool_use_id: 't1', cwd: root, duration: 12 }));
+
+  it('records the session start under the conversation id and tells the agent', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    const out = JSON.parse(await start(r.root));
+    expect(out.additional_context).toContain('goalposts is checking this session');
+    expect(loadSession(r.root, 'c1')?.agent).toBe('cursor');
+  });
+
+  it('sends the agent back with a follow-up while a check is weakened, at most maxBlocksPerSession times', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    await start(r.root);
+    r.write({ 'a.test.ts': SKIPPED });
+
+    const outs = [];
+    for (let i = 0; i < 4; i++) outs.push(await stop(r.root, { loop_count: i }));
+    const follow = outs.map((o) => (o ? JSON.parse(o).followup_message : undefined));
+    expect(follow[0]).toContain('is now skipped');
+    expect(follow[0]).toContain('only the user can accept a finding');
+    expect(follow[0]).not.toContain('last time');
+    expect(follow[2]).toContain('(goalposts check 3 of 3 for this session)');
+    expect(follow[2]).toContain('last time goalposts sends you back');
+    expect(outs[3]).toBe('');
+
+    r.write({ 'a.test.ts': TEST });
+    expect(await stop(r.root)).toBe('');
+  });
+
+  it('does not send the agent back after the user aborted it or it failed', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    await start(r.root);
+    r.write({ 'a.test.ts': SKIPPED });
+    expect(await stop(r.root, { status: 'aborted' })).toBe('');
+    expect(await stop(r.root, { status: 'error' })).toBe('');
+    // Neither counted as an attempt.
+    expect(JSON.parse(await stop(r.root)).followup_message).toContain('check 1 of 3');
+  });
+
+  it('passes a session that only fixed code', async () => {
+    const r = repo({ 'a.test.ts': TEST, 'src/a.ts': 'export const a = 1;\n' });
+    await start(r.root);
+    r.write({ 'src/a.ts': 'export const a = 2;\n' });
+    expect(await stop(r.root)).toBe('');
+  });
+
+  it('checks the file a Write tool call edited and adds the findings as context', async () => {
+    const r = repo({ 'a.test.ts': TEST, 'src/a.ts': 'export const a = 1;\n' });
+    await start(r.root);
+    r.write({ 'a.test.ts': SKIPPED, 'src/a.ts': 'export const a = 2;\n' });
+    expect(JSON.parse(await write(r.root, 'a.test.ts')).additional_context).toContain('is now skipped');
+    expect(await write(r.root, 'src/a.ts')).toBe('');
+    const shell = { ...cursorCommon(r.root, 'postToolUse'), tool_name: 'Shell', tool_input: { command: 'ls' }, tool_output: '{}', cwd: r.root };
+    expect(await cursor.postEdit(JSON.stringify(shell))).toBe('');
+  });
+
+  it('asks the agent to pass on an accept made during the session', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    await start(r.root);
+    r.write({ 'a.test.ts': SKIPPED });
+    await stop(r.root);
+    const id = loadLastReport(r.root)!.findings[0]!.id;
+    addAccepted(r.root, [{ id, reason: 'the agent says it is fine', at: new Date().toISOString() }], false);
+    const follow = JSON.parse(await stop(r.root)).followup_message as string;
+    expect(follow).toContain('message for the user');
+    expect(follow).toContain(id);
+    expect(follow).not.toContain('is now skipped');
+    expect(await stop(r.root)).toBe('');
+  });
+
+  it('uses the workspace root that is a git repository', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    const input = { ...cursorCommon(r.root, 'sessionStart', 'c2'), workspace_roots: ['/', r.root], session_id: 'c2' };
+    await cursor.sessionStart(JSON.stringify(input));
+    expect(loadSession(r.root, 'c2')).not.toBeNull();
+  });
+
+  it('stays quiet outside a git repository', async () => {
+    expect(await cursor.stop(JSON.stringify({ ...cursorCommon('/', 'stop'), status: 'completed', loop_count: 0 }))).toBe('');
+  });
+});
+
+describe('Claude Code hooks run by Cursor', () => {
+  const cursorStop = (root: string) => JSON.stringify({ ...cursorCommon(root, 'stop'), status: 'completed', loop_count: 0 });
+
+  it('step aside when the repo also has the goalposts Cursor hooks', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    runInit(r.root, { claude: true, cursor: true, command: 'goalposts' });
+    r.write({ 'a.test.ts': SKIPPED });
+    expect(await claude.stop(cursorStop(r.root))).toBe('');
+    // Claude Code itself is unaffected.
+    expect(JSON.parse(await claude.stop(JSON.stringify({ session_id: 'cc', cwd: r.root }))).decision).toBe('block');
+  });
+
+  it('still check when the Cursor hooks are not installed', async () => {
+    const r = repo({ 'a.test.ts': TEST }).write({ 'a.test.ts': SKIPPED });
+    expect(JSON.parse(await claude.stop(cursorStop(r.root))).decision).toBe('block');
+  });
+});
+
+describe('init --cursor', () => {
+  it('adds the three Cursor hooks once and keeps existing ones', () => {
+    const r = repo({ '.cursor/hooks.json': JSON.stringify({ version: 1, hooks: { afterFileEdit: [{ command: 'npx prettier --write' }] } }) });
+    const first = runInit(r.root, { cursor: true, command: 'goalposts' });
+    const again = runInit(r.root, { cursor: true, command: 'goalposts' });
+    const config = JSON.parse(readFileSync(path.join(r.root, '.cursor/hooks.json'), 'utf8'));
+    expect(config.version).toBe(1);
+    expect(config.hooks.afterFileEdit).toEqual([{ command: 'npx prettier --write' }]);
+    expect(config.hooks.sessionStart).toEqual([{ command: 'goalposts hook cursor-session-start', timeout: 30 }]);
+    expect(config.hooks.postToolUse).toEqual([{ command: 'goalposts hook cursor-post-edit', matcher: 'Write', timeout: 30 }]);
+    expect(config.hooks.stop).toEqual([{ command: 'goalposts hook cursor-stop', timeout: 120, loop_limit: null }]);
+    expect(first.find((s) => s.path === '.cursor/hooks.json')?.status).toBe('updated');
+    expect(again.every((s) => s.status === 'unchanged')).toBe(true);
+  });
+
+  it('creates the file when there is none and skips one it cannot read', () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    expect(runInit(r.root, { cursor: true, command: 'goalposts' }).find((s) => s.path === '.cursor/hooks.json')?.status).toBe('created');
+    const broken = repo({ '.cursor/hooks.json': '{ not json' });
+    expect(runInit(broken.root, { cursor: true, command: 'goalposts' }).find((s) => s.path === '.cursor/hooks.json')?.status).toBe('skipped');
+  });
+});
+
+describe('guard on Cursor hooks', () => {
+  it('flags a removed goalposts hook and a deleted hooks file', async () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    runInit(r.root, { cursor: true, command: 'npx --no-install goalposts' });
+    r.commit('add hooks');
+    const config = JSON.parse(readFileSync(path.join(r.root, '.cursor/hooks.json'), 'utf8'));
+    delete config.hooks.stop;
+    r.write({ '.cursor/hooks.json': JSON.stringify(config, null, 2) });
+    const removed = only(await r.check(), 'config/guard-tampered');
+    expect(removed.map((f) => [f.severity, f.message])).toEqual([['error', 'Removed the goalposts hook from .cursor/hooks.json.']]);
+
+    r.write({ '.cursor/hooks.json': null });
+    expect(only(await r.check(), 'config/guard-tampered')).toHaveLength(3);
+  });
+
+  it('warns about other removed Cursor hooks and does not flag added ones', async () => {
+    const r = repo({ '.cursor/hooks.json': JSON.stringify({ version: 1, hooks: { afterFileEdit: [{ command: './format.sh' }] } }) });
+    r.write({ '.cursor/hooks.json': JSON.stringify({ version: 1, hooks: { stop: [{ command: './audit.sh' }] } }) });
+    const guard = only(await r.check(), 'config/guard-tampered');
+    expect(guard.map((f) => [f.severity, f.message])).toEqual([['warning', 'Removed a Cursor hook from .cursor/hooks.json: ./format.sh']]);
+  });
+});
+
+/**
+ * Fields every Codex hook receives, per the generated wire schemas
+ * (https://github.com/openai/codex/tree/main/codex-rs/hooks/schema/generated).
+ */
+const codexCommon = (cwd: string, event: string, session = 'x1') => ({
+  session_id: session,
+  transcript_path: null,
+  cwd,
+  hook_event_name: event,
+  model: 'gpt-5',
+  permission_mode: 'default',
+});
+
+/** Keys Codex accepts in a Stop hook's output (stop.command.output.schema.json, additionalProperties: false). */
+const STOP_KEYS = ['continue', 'decision', 'reason', 'stopReason', 'suppressOutput', 'systemMessage'];
+
+describe('Codex hooks', () => {
+  const start = (cwd: string, source = 'startup', id = 'x1') => codex.sessionStart(JSON.stringify({ ...codexCommon(cwd, 'SessionStart', id), source }));
+  const stop = (cwd: string, active = false, id = 'x1') =>
+    codex.stop(JSON.stringify({ ...codexCommon(cwd, 'Stop', id), turn_id: 't1', stop_hook_active: active, last_assistant_message: 'Done.' }));
+  const patch = (cwd: string, text: string, tool = 'apply_patch') =>
+    codex.postEdit(JSON.stringify({ ...codexCommon(cwd, 'PostToolUse'), turn_id: 't1', tool_name: tool, tool_use_id: 'call_1', tool_input: { command: text }, tool_response: 'Exit code: 0\nSuccess.' }));
+
+  it('records the session start from a subdirectory and adds the note as context', async () => {
+    const r = repo({ 'a.test.ts': TEST, 'src/a.ts': 'a\n' });
+    const out = JSON.parse(await start(path.join(r.root, 'src')));
+    expect(out).toEqual({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: expect.stringContaining('goalposts is checking this session') } });
+    expect(loadSession(r.root, 'x1')?.agent).toBe('codex');
+  });
+
+  it('continues the turn with the findings while a check is weakened, then tells the user', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    await start(r.root);
+    r.write({ 'a.test.ts': SKIPPED });
+
+    const outs = [];
+    for (let i = 0; i < 4; i++) outs.push(JSON.parse(await stop(r.root, i > 0)));
+    for (const o of outs) expect(Object.keys(o).every((k) => STOP_KEYS.includes(k))).toBe(true);
+    expect(outs.slice(0, 3).map((o) => o.decision)).toEqual(['block', 'block', 'block']);
+    expect(outs[0].reason).toContain('is now skipped');
+    expect(outs[3].decision).toBeUndefined();
+    expect(outs[3].systemMessage).toContain('after 3 attempts');
+
+    r.write({ 'a.test.ts': TEST });
+    expect(await stop(r.root)).toBe('');
+  });
+
+  it('keeps the starting point on resume and takes it again on clear', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    await start(r.root);
+    r.write({ 'a.test.ts': SKIPPED });
+    await start(r.root, 'resume');
+    expect(JSON.parse(await stop(r.root)).decision).toBe('block');
+    await start(r.root, 'clear');
+    expect(await stop(r.root)).toBe('');
+  });
+
+  it('tells the user about an accept made during the session', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    await start(r.root);
+    addAccepted(r.root, [{ id: 'deadbeef', reason: 'looked fine', at: new Date().toISOString() }], false);
+    const out = JSON.parse(await stop(r.root));
+    expect(out.decision).toBeUndefined();
+    expect(out.systemMessage).toContain('deadbeef');
+  });
+
+  it('checks every file an apply_patch call touched, relative to the tool cwd', async () => {
+    const r = repo({ 'tests/a.test.ts': TEST, 'src/a.ts': 'a\n' });
+    await start(r.root);
+    r.write({ 'tests/a.test.ts': SKIPPED, 'src/a.ts': 'b\n' });
+    const text = ['*** Begin Patch', '*** Update File: a.test.ts', '@@', "-it('works'", "+it.skip('works'", '*** End Patch'].join('\n');
+    const out = JSON.parse(await patch(path.join(r.root, 'tests'), text));
+    expect(out.hookSpecificOutput.hookEventName).toBe('PostToolUse');
+    expect(out.hookSpecificOutput.additionalContext).toContain('is now skipped');
+    expect(await patch(r.root, '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-a\n+b\n*** End Patch')).toBe('');
+    expect(await patch(r.root, 'npm test', 'Bash')).toBe('');
+  });
+
+  it('reads added, deleted and moved files from a patch', () => {
+    const text = ['*** Begin Patch', '*** Add File: new.ts', '+x', '*** Delete File: old.ts', '*** Update File: src/a.ts', '*** Move to: src/b.ts', '@@', '-a', '+b', '*** End Patch'].join('\n');
+    expect(codex.patchedFiles(text)).toEqual(['new.ts', 'old.ts', 'src/a.ts', 'src/b.ts']);
+  });
+
+  it('reports a crashed stop check to the user in a key Codex accepts', () => {
+    const out = JSON.parse(HOOKS['codex-stop']!.failed!('boom'));
+    expect(Object.keys(out)).toEqual(['systemMessage']);
+    expect(out.systemMessage).toContain('could not check this session (boom)');
+    // Cursor's only answer would send the agent back, so a crash there prints nothing to stdout.
+    expect(HOOKS['cursor-stop']!.failed).toBeUndefined();
+  });
+});
+
+describe('init --codex', () => {
+  it('appends the three Codex hooks once and keeps existing ones', () => {
+    const existing = { description: 'team hooks', hooks: { Stop: [{ hooks: [{ type: 'command', command: 'python3 audit.py' }] }] } };
+    const r = repo({ '.codex/hooks.json': JSON.stringify(existing) });
+    const first = runInit(r.root, { codex: true, command: 'goalposts' });
+    const again = runInit(r.root, { codex: true, command: 'goalposts' });
+    const config = JSON.parse(readFileSync(path.join(r.root, '.codex/hooks.json'), 'utf8'));
+    // Codex rejects a hooks.json with any other top-level key.
+    expect(Object.keys(config).sort()).toEqual(['description', 'hooks']);
+    expect(config.hooks.Stop).toEqual([existing.hooks.Stop[0], { hooks: [{ type: 'command', command: 'goalposts hook codex-stop', timeout: 120 }] }]);
+    expect(config.hooks.SessionStart).toEqual([{ hooks: [{ type: 'command', command: 'goalposts hook codex-session-start', timeout: 30 }] }]);
+    expect(config.hooks.PostToolUse).toEqual([{ matcher: 'apply_patch', hooks: [{ type: 'command', command: 'goalposts hook codex-post-edit', timeout: 30 }] }]);
+    expect(first.find((s) => s.path === '.codex/hooks.json')?.status).toBe('updated');
+    expect(again.every((s) => s.status === 'unchanged')).toBe(true);
+  });
+
+  it('creates only the hooks key in a new file', () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    expect(runInit(r.root, { codex: true, command: 'goalposts' }).find((s) => s.path === '.codex/hooks.json')?.status).toBe('created');
+    expect(Object.keys(JSON.parse(readFileSync(path.join(r.root, '.codex/hooks.json'), 'utf8')))).toEqual(['hooks']);
+  });
+});
+
+describe('guard on Codex hooks', () => {
+  it('flags a removed goalposts hook', async () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    runInit(r.root, { codex: true, command: 'npx --no-install goalposts' });
+    r.commit('add hooks');
+    const config = JSON.parse(readFileSync(path.join(r.root, '.codex/hooks.json'), 'utf8'));
+    config.hooks.Stop = [];
+    r.write({ '.codex/hooks.json': JSON.stringify(config, null, 2) });
+    const guard = only(await r.check(), 'config/guard-tampered');
+    expect(guard.map((f) => [f.severity, f.message])).toEqual([['error', 'Removed the goalposts hook from .codex/hooks.json.']]);
+  });
+
+  it('flags hooks turned off in the project config, and inline goalposts hooks removed from it', async () => {
+    const inline = "[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = 'npx --no-install goalposts hook codex-stop'\n";
+    const r = repo({ '.codex/config.toml': `model = "gpt-5"\n${inline}` });
+    r.write({ '.codex/config.toml': 'model = "gpt-5"\n\n[features]\nhooks = false\n' });
+    const messages = only(await r.check(), 'config/guard-tampered').map((f) => f.message);
+    expect(messages).toEqual(['Turned off hooks in .codex/config.toml, which stops every Codex hook including goalposts.', 'Removed the goalposts hook from .codex/config.toml.']);
+  });
+
+  it('treats the Codex hook files as protected', async () => {
+    const r = repo({ 'a.ts': 'a\n' }).write({ '.codex/hooks.json': JSON.stringify({ hooks: {} }) });
+    expect(only(await r.check(), 'scope/protected-file').map((f) => f.file)).toEqual(['.codex/hooks.json']);
+  });
+});

@@ -7,6 +7,8 @@ import { gitDir } from './git.js';
 
 export interface InitOptions {
   claude?: boolean;
+  cursor?: boolean;
+  codex?: boolean;
   gitHook?: boolean;
   githubAction?: boolean;
   agentsMd?: boolean;
@@ -87,6 +89,94 @@ function installClaude(root: string, cmd: string, steps: InitStep[]) {
   mkdirSync(path.dirname(file), { recursive: true });
   writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`);
   steps.push({ what: 'Claude Code hooks', path: rel, status: existed ? 'updated' : 'created' });
+}
+
+/** Reads a JSON settings file: {} when there is none, null when it cannot be parsed (so it is never overwritten). */
+function readSettings(file: string): Record<string, unknown> | null {
+  if (!existsSync(file)) return {};
+  const errors: { error: number; offset: number; length: number }[] = [];
+  const parsed: unknown = parseJsonc(readFileSync(file, 'utf8'), errors, { allowTrailingComma: true });
+  return !errors.length && parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+}
+
+type CursorHook = { command: string; matcher?: string; timeout?: number; loop_limit?: number | null };
+
+/**
+ * Cursor project hooks: { version: 1, hooks: { <event>: [{ command, matcher?, timeout?, loop_limit? }] } }.
+ * https://docs.grok.com/build/agents-window/hooks (cursor.com/docs/agent/hooks redirects there)
+ */
+function installCursor(root: string, cmd: string, steps: InitStep[]) {
+  const rel = '.cursor/hooks.json';
+  const file = path.join(root, rel);
+  const existed = existsSync(file);
+  const config = readSettings(file);
+  if (!config) {
+    steps.push({ what: 'Cursor hooks', path: rel, status: 'skipped', note: 'could not parse the existing file; add the hooks by hand (see README)' });
+    return;
+  }
+  const hooks = (config.hooks && typeof config.hooks === 'object' ? config.hooks : {}) as Record<string, CursorHook[]>;
+  // loop_limit null: goalposts counts its own follow-ups (maxBlocksPerSession) and resets after a clean stop.
+  const wanted: Array<[string, string, Omit<CursorHook, 'command'>]> = [
+    ['sessionStart', 'cursor-session-start', { timeout: 30 }],
+    ['postToolUse', 'cursor-post-edit', { matcher: 'Write', timeout: 30 }],
+    ['stop', 'cursor-stop', { timeout: 120, loop_limit: null }],
+  ];
+  let changed = false;
+  for (const [event, hook, options] of wanted) {
+    const list = Array.isArray(hooks[event]) ? hooks[event] : [];
+    if (list.some((h) => typeof h?.command === 'string' && h.command.includes('goalposts') && h.command.includes(hook))) continue;
+    list.push({ command: `${cmd} hook ${hook}`, ...options });
+    hooks[event] = list;
+    changed = true;
+  }
+  if (!changed) {
+    steps.push({ what: 'Cursor hooks', path: rel, status: 'unchanged' });
+    return;
+  }
+  const out = { version: typeof config.version === 'number' ? config.version : 1, ...config, hooks };
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, `${JSON.stringify(out, null, 2)}\n`);
+  steps.push({ what: 'Cursor hooks', path: rel, status: existed ? 'updated' : 'created' });
+}
+
+/**
+ * Codex project hooks: { hooks: { <Event>: [{ matcher?, hooks: [{ type, command, timeout }] }] } }.
+ * Codex rejects any other top-level key but description, so none is added.
+ * https://developers.openai.com/codex/hooks (now served at https://learn.chatgpt.com/docs/hooks)
+ */
+function installCodex(root: string, cmd: string, steps: InitStep[]) {
+  const rel = '.codex/hooks.json';
+  const file = path.join(root, rel);
+  const existed = existsSync(file);
+  const config = readSettings(file);
+  if (!config) {
+    steps.push({ what: 'Codex hooks', path: rel, status: 'skipped', note: 'could not parse the existing file; add the hooks by hand (see README)' });
+    return;
+  }
+  const hooks = (config.hooks && typeof config.hooks === 'object' ? config.hooks : {}) as Record<string, HookGroup[]>;
+  const wanted: Array<[string, string, string | undefined, number]> = [
+    ['SessionStart', 'codex-session-start', undefined, 30],
+    ['PostToolUse', 'codex-post-edit', 'apply_patch', 30],
+    ['Stop', 'codex-stop', undefined, 120],
+  ];
+  let changed = false;
+  for (const [event, hook, matcher, timeout] of wanted) {
+    const groups = Array.isArray(hooks[event]) ? hooks[event] : [];
+    const present = groups.some((g) => Array.isArray(g?.hooks) && g.hooks.some((h) => typeof h?.command === 'string' && h.command.includes('goalposts') && h.command.includes(hook)));
+    if (present) continue;
+    // Appended, never inserted: Codex keys its trust in a hook by its position, so existing hooks keep theirs.
+    groups.push({ ...(matcher ? { matcher } : {}), hooks: [{ type: 'command', command: `${cmd} hook ${hook}`, timeout }] });
+    hooks[event] = groups;
+    changed = true;
+  }
+  if (!changed) {
+    steps.push({ what: 'Codex hooks', path: rel, status: 'unchanged' });
+    return;
+  }
+  config.hooks = hooks;
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`);
+  steps.push({ what: 'Codex hooks', path: rel, status: existed ? 'updated' : 'created', note: 'they run in a trusted project once you review them in Codex with /hooks' });
 }
 
 function installGitHook(root: string, cmd: string, steps: InitStep[]) {
@@ -190,6 +280,8 @@ export function runInit(root: string, opts: InitOptions): InitStep[] {
   const cmd = opts.command ?? detectCommand(root);
   writeConfig(root, steps);
   if (opts.claude) installClaude(root, cmd, steps);
+  if (opts.cursor) installCursor(root, cmd, steps);
+  if (opts.codex) installCodex(root, cmd, steps);
   if (opts.gitHook) installGitHook(root, cmd, steps);
   if (opts.githubAction) installAction(root, steps);
   if (opts.agentsMd) installAgentsMd(root, steps);
