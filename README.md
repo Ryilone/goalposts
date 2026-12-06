@@ -124,21 +124,25 @@ The Grok Build terminal UI reads `.cursor/hooks.json` too, but it ignores the ou
 | `tests/early-return` | warning | A test that can return before its assertions run |
 | `tests/mocked-subject` | warning | A test file that now mocks the module it tests (JS and TS) |
 | `tests/snapshot-rewritten` | info | Rewritten `.snap` files and updated inline snapshots, one note per file |
+| `tests/unreadable` | error | A test file that could be read before and now can't, because it is binary, over 2 MB or doesn't parse, so nothing in it can be compared. A new test file that can't be read is a warning |
 | `config/tsconfig-loosened` | error | `strict` or another safety flag off, files excluded from type checking |
 | `config/typecheck-loosened` | error | mypy or Pyright: `strict` or a check off, `ignore_errors`, `typeCheckingMode` lowered, files excluded |
 | `config/lint-weakened` | error | ESLint, Biome, Oxlint, Ruff or flake8 rules or presets off or downgraded, new ignores |
 | `config/test-config-weakened` | error | Vitest, Jest, Playwright, pytest or coverage.py: tests excluded or filtered out (`-k`, `--deselect`, `testpaths`), coverage thresholds lowered, `.only` allowed, retries raised |
 | `config/script-weakened` | error | A `test`, `lint`, `typecheck` or `build` script removed, neutered with `|| true`, or a step dropped |
-| `config/ci-weakened` | error | GitHub Actions jobs or check steps removed, disabled or set to `continue-on-error` |
-| `config/guard-tampered` | error | goalposts' own config, accepted findings, agent hooks or git hooks changed or removed |
+| `config/ci-weakened` | error | GitHub Actions jobs or check steps removed, disabled or set to `continue-on-error`, or a workflow moved out of `.github/workflows` |
+| `config/unreadable` | error | A config or workflow file that could be read before and now can't, because it is binary, over 2 MB or doesn't parse. Also a new byte order mark on a Python config, which Python's `tomllib` and `configparser` reject. A new file that can't be read is a warning |
+| `config/guard-tampered` | error | goalposts' own config, accepted findings, agent hooks or git hooks changed, moved or removed. A goalposts hook moved to another event, given a narrower matcher or a timeout under a minute, or a hook file that no longer parses as plain JSON, counts too |
 | `suppress/type-check` | warning | New `@ts-ignore`, `@ts-nocheck`, `as any`, `as unknown as`, `@ts-expect-error` outside tests, `# type: ignore` and `# pyright: ignore` |
 | `suppress/lint` | warning | New `eslint-disable` (a blanket one is an error), `biome-ignore`, `noqa` (a file-wide `# ruff: noqa` is an error) |
 | `suppress/coverage` | warning | New `istanbul ignore`, `c8 ignore`, `pragma: no cover`, `pragma: no branch` |
 | `scope/outside-task` | warning | A file outside the declared task scope changed |
-| `scope/protected-file` | warning | CI, hooks, agent settings or `.env` files changed |
-| `deps/new-dependency` | info | A package added. With `--online`, a name missing from npm is an error and a package published in the last 30 days is a warning |
+| `scope/protected-file` | warning | CI, hooks, agent settings, `.gitattributes` or `.env` files changed, or moved off the protected list |
+| `deps/new-dependency` | info | A package added, or an existing one that now installs something else. With `--online`, a name missing from npm is an error, and a package published in the last 30 days or one that installs from outside the registry (git, GitHub, a URL or a local path) is a warning. An `npm:` alias is looked up by the package it installs |
 
 Test files are read with the TypeScript parser and cover Vitest, Jest, Mocha, Jasmine, AVA, node:test and Playwright, in JS and TS. Python test files (`test_*.py`, `*_test.py`, `tests.py`, `tests/**/test*.py`) are read by a small built-in reader, with no Python needed, and cover pytest and unittest: test functions, `Test*` and `TestCase` classes, marks, `assert`, `self.assert*` and `pytest.raises`. `conftest.py` is not a test file. Python tool settings are read from `pyproject.toml`, `setup.cfg`, `tox.ini`, `pytest.ini`, `.coveragerc`, `mypy.ini`, `ruff.toml`, `.flake8` and `pyrightconfig.json`, so moving a setting from one file to another is not a finding. Files under `fixtures/` and `__mocks__/` are treated as test inputs, not tests.
+
+Tools find their tests, config, workflows and hooks by path, so a renamed file is judged by its old path too: moving `vitest.config.ts`, a workflow, a hook file or a test file somewhere its tool doesn't look (including an ignored folder such as `dist/`) counts as removing it.
 
 ## Configuration
 
@@ -187,7 +191,8 @@ Without the sandbox, these are speed bumps for an agent that is cutting corners,
 - `accept` refuses to run without a terminal, so an agent can't accept its own findings in passing. Without the sandbox, an agent can still fake a terminal or edit the accepted file, which is why the Stop hook tells you about every accept made during a session.
 - Without the sandbox, an agent can run `goalposts task --scope` to widen its own scope. The scope rule only warns.
 - Without the sandbox, an agent could edit its session record. If the record goes missing, the Stop hook says so and reports every accept on the machine, but a careful edit is not detected.
-- Turning hooks off is flagged when it happens in a file in the repo: removing a goalposts hook from `.claude/settings.json`, `.cursor/hooks.json`, `.codex/hooks.json` or `.codex/config.toml`, or setting `[features] hooks = false` in `.codex/config.toml`. Turning hooks off in a user-level setting, or in Cursor's settings, is not seen.
+- Turning hooks off is flagged when it happens in a file in the repo: removing a goalposts hook from `.claude/settings.json`, `.cursor/hooks.json`, `.codex/hooks.json` or `.codex/config.toml`, moving it to another event, narrowing its matcher, giving it a timeout under a minute, renaming the file or breaking its JSON, or setting `[features] hooks = false` in `.codex/config.toml`. Turning hooks off in a user-level setting, or in Cursor's settings, is not seen.
+- Files over 2 MB and files with a NUL byte near the start are not read. When a test, config or workflow file that was read before can't be read after, that is an error, so it can't be used to hide a change, but a person has to look at the file itself.
 - In Cursor, the agent hears about a single edit only if Cursor passes `additional_context` on to the model, and you hear about accepts only through the agent's follow-up (see In Cursor). Cursor cloud agents don't run `sessionStart`, so they are checked against the last commit.
 - Test analysis covers JavaScript, TypeScript and Python. Go and Rust tests are not read yet, but their CI workflows, scripts and suppression comments are. In Python, `parametrize` cases are not tracked one by one, so a single case dropped or marked `skip` is not reported, and tox `commands` are not compared.
 - Pairing old assertions with new ones is a heuristic. When a test is rewritten from scratch, a removal or loosening may be reported that a person needs to accept.
