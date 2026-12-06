@@ -1,0 +1,9 @@
+{
+  "$comment": "goalposts reads this file from the base of each change, so edits made in the same change do not take effect until they are committed.",
+  "blockOn": "error",
+  "maxBlocksPerSession": 3,
+  "scope": [],
+  "extraProtected": [],
+  "ignore": [],
+  "rules": {}
+}
