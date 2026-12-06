@@ -46,5 +46,13 @@
     "@types/node": "^26.6.11",
     "@types/picomatch": "^4.0.3",
     "vitest": "^5.1.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ryilone/goalposts.git"
+  },
+  "homepage": "https://github.com/Ryilone/goalposts#readme",
+  "bugs": {
+    "url": "https://github.com/Ryilone/goalposts/issues"
   }
 }
