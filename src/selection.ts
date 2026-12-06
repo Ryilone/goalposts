@@ -1,4 +1,4 @@
-import { headCommit, mergeBase, resolveTree, shortId, snapshotWorktree, stagedTree } from './git.js';
+import { headCommit, mergeBase, resolveTree, SESSION_SNAPSHOT, shortId, snapshotWorktree, stagedTree } from './git.js';
 import { buildChangeSet } from './changeset.js';
 import { latestSession, loadSession, type Session } from './store.js';
 import type { ChangeSet } from './types.js';
@@ -23,7 +23,7 @@ export function resolveSelection(root: string, sel: Selection): Resolved {
   if (sel.session) {
     const session = typeof sel.session === 'string' ? loadSession(root, sel.session) : latestSession(root);
     if (!session) throw new SelectionError(typeof sel.session === 'string' ? `no recorded session ${sel.session}` : 'no recorded agent session yet (install the agent hooks with `goalposts init --claude`, `--cursor` or `--codex`)');
-    const head = snapshotWorktree(root);
+    const head = snapshotWorktree(root, SESSION_SNAPSHOT);
     return {
       mode: 'session',
       session,

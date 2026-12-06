@@ -1,6 +1,10 @@
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, rmSync, statSync, utimesSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { copyFileSync, existsSync, lstatSync, renameSync, rmSync, statSync, utimesSync } from 'node:fs';
 import path from 'node:path';
+import picomatch from 'picomatch';
+import { DEFAULT_PROTECTED, isConfigFile } from './config.js';
+import { trustedDir } from './store.js';
 
 export class GitError extends Error {}
 
@@ -28,6 +32,13 @@ const HARDENING = [
   'core.ignoreStat=false',
 ].flatMap((kv) => ['-c', kv]);
 
+/**
+ * For goalposts' own index only. Sparse patterns make `git add` skip paths outside them, and the
+ * untracked cache trusts folder mtimes; both are the repository's to set, so neither may hide a file
+ * from a snapshot. A split index would keep half of goalposts' index inside .git.
+ */
+const OWN_INDEX = ['core.sparseCheckout=false', 'index.sparse=false', 'core.untrackedCache=false', 'core.splitIndex=false'].flatMap((kv) => ['-c', kv]);
+
 /** Never fetch: a partial clone fetches missing objects on demand, through a remote the repository's config names. */
 const SAFE_ENV = { GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '', GIT_TERMINAL_PROMPT: '0' };
 
@@ -35,10 +46,15 @@ interface GitOptions {
   env?: NodeJS.ProcessEnv;
   input?: string;
   allowFail?: boolean;
+  /** Runs against this index file (goalposts' own) instead of the repository's. */
+  index?: string;
 }
 
 function spawnArgs(args: string[], opts: GitOptions) {
-  return { argv: [...HARDENING, ...args], env: { ...process.env, ...SAFE_ENV, ...opts.env } };
+  return {
+    argv: [...HARDENING, ...(opts.index ? OWN_INDEX : []), ...args],
+    env: { ...process.env, ...SAFE_ENV, ...opts.env, ...(opts.index ? { GIT_INDEX_FILE: opts.index } : {}) },
+  };
 }
 
 function run(cwd: string, args: string[], opts: GitOptions = {}) {
@@ -155,30 +171,137 @@ export function checkRepoConfig(root: string): RepoConfig {
 
 // ---------------------------------------------------------------- snapshots
 
+export interface SnapshotOptions {
+  /**
+   * Also record ignored files that test tools read anyway (conftest.py, pytest.ini, tsconfig.json,
+   * ESLint, Vitest and Jest configs, and the like) and ignored protected files such as
+   * .claude/settings.local.json, so a weakening hidden behind .git/info/exclude still shows. For
+   * session snapshots: both ends of a session must use the same setting, or those files read as
+   * added or deleted.
+   */
+  includeIgnoredConfig?: boolean;
+}
+
+/** What the agent hooks pass for the session start and Stop snapshots. */
+export const SESSION_SNAPSHOT: SnapshotOptions = { includeIgnoredConfig: true };
+
+const isProtectedByDefault = picomatch(DEFAULT_PROTECTED, { dot: true });
+
+/** Ignored files a test, lint or type-check tool reads anyway. */
+export function readEvenIfIgnored(p: string): boolean {
+  return /(^|\/)conftest\.py$/.test(p) || isConfigFile(p) || isProtectedByDefault(p);
+}
+
+interface IndexEntry {
+  /** ls-files -v tag: H cached, S skip-worktree, M unmerged...; lower case when marked assume-unchanged. */
+  tag: string;
+  mode: string;
+  id: string;
+  stage: string;
+  path: string;
+}
+
+/** The entries of an index file (the repository's when index is undefined); null when it can't be read. */
+function listIndex(root: string, index: string | undefined): IndexEntry[] | null {
+  const r = run(root, ['ls-files', '-z', '--stage', '-v'], { index });
+  if (r.status !== 0) return null;
+  const out: IndexEntry[] = [];
+  for (const rec of r.stdout.split('\0')) {
+    const m = /^(\S) (\d+) ([0-9a-f]+) (\d)\t(.*)$/s.exec(rec);
+    if (m) out.push({ tag: m[1]!, mode: m[2]!, id: m[3]!, stage: m[4]!, path: m[5]! });
+  }
+  return out;
+}
+
+/** 'file' for anything but a folder (symlinks included), 'dir', or null when nothing is there. */
+const onDisk = (root: string, p: string): 'file' | 'dir' | null => {
+  try {
+    return lstatSync(path.join(root, p)).isDirectory() ? 'dir' : 'file';
+  } catch {
+    return null;
+  }
+};
+
+const nul = (paths: string[]) => paths.map((p) => `${p}\0`).join('');
+
 /**
  * Writes the working tree (tracked and untracked files, minus ignored ones) to the object store
- * and returns its tree id. Uses a throwaway index so the real index and working tree are untouched.
+ * and returns its tree id. The repository's index and working tree are untouched.
+ *
+ * Git skips re-reading a file whose stat data matches its index entry, and the repository's index
+ * is the agent's to edit: an entry marked assume-unchanged or skip-worktree, or given the stat data
+ * of the edited file, would hide the edit. So goalposts keeps its own index in its trusted folder,
+ * outside the repository, and takes only the list of tracked paths from the repository's index:
+ * leaving a file out of that list makes it read as deleted or new, never as unchanged.
  */
-export function snapshotWorktree(root: string): string {
-  checkRepoConfig(root);
-  const dir = path.join(gitDir(root), 'goalposts');
-  mkdirSync(dir, { recursive: true });
-  const tmpIndex = path.join(dir, `index-${process.pid}-${Date.now()}`);
-  const realIndex = path.join(gitDir(root), 'index');
+export function snapshotWorktree(root: string, opts: SnapshotOptions = {}): string {
+  const { sparseCheckout } = checkRepoConfig(root);
+  const dir = trustedDir(root);
+  const cache = path.join(dir, 'index');
+  const index = path.join(dir, `index-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
   try {
-    // Starting from a copy of the real index lets git skip re-hashing unchanged files. Git trusts a
-    // file's size and mtime only when it is older than the index, so the copy keeps the original's
-    // time, moved a second earlier: a same-size edit made just after a commit is still re-read.
-    if (existsSync(realIndex)) {
-      copyFileSync(realIndex, tmpIndex);
-      const t = statSync(realIndex).mtimeMs / 1000 - 1;
-      utimesSync(tmpIndex, t, t);
+    let own: IndexEntry[] | null = null;
+    if (existsSync(cache)) {
+      // Git trusts a file's size and mtime only when it is older than the index, so the copy keeps
+      // the original's time, moved a second earlier: a same-size edit made just after the last
+      // snapshot is still read again.
+      copyFileSync(cache, index);
+      const t = statSync(cache).mtimeMs / 1000 - 1;
+      utimesSync(index, t, t);
+      own = listIndex(root, index);
     }
-    const env = { GIT_INDEX_FILE: tmpIndex };
-    git(root, ['add', '-A', '--ignore-errors'], { env, allowFail: true });
-    return git(root, ['write-tree'], { env }).trim();
+    if (!own) {
+      rmSync(index, { force: true });
+      const head = git(root, ['rev-parse', '--verify', '--quiet', 'HEAD^{tree}'], { allowFail: true }).trim();
+      git(root, head ? ['read-tree', head] : ['read-tree', '--empty'], { index });
+      own = listIndex(root, index) ?? [];
+    }
+    const tracked = listIndex(root, undefined) ?? [];
+    const trackedPaths = new Set(tracked.map((e) => e.path));
+    const ownPaths = new Set(own.map((e) => e.path));
+
+    // Paths the repository no longer tracks are dropped (git add puts them back unless ignored).
+    const untracked = [...ownPaths].filter((p) => !trackedPaths.has(p));
+    if (untracked.length) git(root, ['update-index', '-z', '--force-remove', '--stdin'], { index, input: nul(untracked) });
+
+    // Flags that tell git not to look at a file. They can only come from git's own handling here,
+    // but are cleared all the same; skip-worktree stays on files that are not on disk (below).
+    const kept = own.filter((e) => trackedPaths.has(e.path));
+    const assumed = kept.filter((e) => e.tag !== e.tag.toUpperCase()).map((e) => e.path);
+    if (assumed.length) git(root, ['update-index', '-z', '--no-assume-unchanged', '--stdin'], { index, input: nul(assumed) });
+    const skipped = kept.filter((e) => e.tag.toUpperCase() === 'S' && onDisk(root, e.path)).map((e) => e.path);
+    if (skipped.length) git(root, ['update-index', '-z', '--no-skip-worktree', '--stdin'], { index, input: nul(skipped) });
+
+    // A sparse checkout leaves files outside its patterns off the disk, marked skip-worktree in the
+    // repository's index. Those entries are taken as they are there, or they would read as deleted.
+    if (sparseCheckout) {
+      const away = tracked.filter((e) => e.stage === '0' && e.tag.toUpperCase() === 'S' && !onDisk(root, e.path));
+      if (away.length) {
+        git(root, ['update-index', '-z', '--index-info'], { index, input: away.map((e) => `${e.mode} ${e.id}\t${e.path}\0`).join('') });
+        git(root, ['update-index', '-z', '--skip-worktree', '--stdin'], { index, input: nul(away.map((e) => e.path)) });
+      }
+    }
+
+    // Tracked files goalposts' index lacks, ignored ones included, then everything else. A tracked
+    // path that is now a folder is left to `add -A`, which skips the ignored files inside it.
+    const toForce = [...trackedPaths].filter((p) => !ownPaths.has(p) && onDisk(root, p) === 'file');
+    git(root, ['add', '-A', '--ignore-errors'], { index, allowFail: true });
+    if (opts.includeIgnoredConfig) {
+      const ignored = git(root, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'], { index }).split('\0');
+      toForce.push(...ignored.filter((p) => p && !p.endsWith('/') && readEvenIfIgnored(p)));
+    }
+    if (toForce.length) {
+      git(root, ['--literal-pathspecs', 'add', '--force', '--ignore-errors', '--pathspec-from-file=-', '--pathspec-file-nul'], { index, input: toForce.join('\0'), allowFail: true });
+    }
+    const tree = git(root, ['write-tree'], { index }).trim();
+    try {
+      renameSync(index, cache);
+    } catch {
+      // Another run's copy is as good a cache as this one.
+    }
+    return tree;
   } finally {
-    rmSync(tmpIndex, { force: true });
+    rmSync(index, { force: true });
   }
 }
 

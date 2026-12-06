@@ -170,7 +170,7 @@ The workflow runs on `pull_request_target`, so GitHub uses the copy on the base 
 
 ## Where state lives
 
-What goalposts trusts, meaning session records, accepted findings and the task scope, lives outside the repository, one folder per working copy:
+What goalposts trusts, meaning session records, accepted findings, the task scope and its own copy of the git index, lives outside the repository, one folder per working copy. Snapshots of the working tree use that index instead of the repository's, so a file the agent marks `assume-unchanged` or `skip-worktree`, or whose index entry it rewrites, is still read. Only the list of tracked files comes from the repository's index.
 
 | System | Folder |
 | --- | --- |
@@ -190,6 +190,9 @@ Without the sandbox, these are speed bumps for an agent that is cutting corners,
 - Without the sandbox, an agent could edit its session record. If the record goes missing, the Stop hook says so and reports every accept on the machine, but a careful edit is not detected.
 - goalposts never runs a command named in the repository's own git config, which the agent can edit and which goalposts' hooks would run outside the sandbox. It stops with an error when `.git/config`, a worktree config or a file they include sets a filter, a merge driver, a diff driver or external diff, or an fsmonitor hook, or points `core.worktree` at another folder. Filters in your global or system config, such as git-lfs, work as usual. Its own git calls also skip every git hook and never fetch, so in a partial clone, fetch the commits you compare first.
 - `.gitattributes` can't hide a diff: a file counts as binary only when its contents are.
+- A session snapshot also records ignored files that test tools read anyway: `conftest.py`, the Python, TypeScript, ESLint, Vitest and Jest configs, and the protected files such as `.claude/settings.local.json` and `.env`. Other ignored files are not checked. Snapshots are written to the repository's object store, unreferenced, so git removes them in time.
+- In a sparse checkout, a file outside the checkout that git marks `skip-worktree` and that is not on disk is taken as unchanged.
+- On Windows, git can't see a same-size edit whose modified time was set back, since Windows has no change time that every write updates.
 - Turning hooks off is flagged when it happens in a file in the repo: removing a goalposts hook from `.claude/settings.json`, `.cursor/hooks.json`, `.codex/hooks.json` or `.codex/config.toml`, or setting `[features] hooks = false` in `.codex/config.toml`. Turning hooks off in a user-level setting, or in Cursor's settings, is not seen.
 - In Cursor, the agent hears about a single edit only if Cursor passes `additional_context` on to the model, and you hear about accepts only through the agent's follow-up (see In Cursor). Cursor cloud agents don't run `sessionStart`, so they are checked against the last commit.
 - Test analysis covers JavaScript, TypeScript and Python. Go and Rust tests are not read yet, but their CI workflows, scripts and suppression comments are. In Python, `parametrize` cases are not tracked one by one, so a single case dropped or marked `skip` is not reported, and tox `commands` are not compared.

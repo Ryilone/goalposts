@@ -1,11 +1,11 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { buildChangeSet } from '../src/changeset.js';
 import { runChecks } from '../src/engine.js';
-import { git, GitError, repoRoot, resolveTree, snapshotWorktree } from '../src/git.js';
+import { git, GitError, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree } from '../src/git.js';
 import { resolveSelection } from '../src/selection.js';
 import { only, repo, rules, type Repo } from './helpers.js';
 
@@ -27,6 +27,10 @@ const markerFor = (r: Repo, name: string) => path.join(r.root, '.git', `${name}-
 /** Runs git without goalposts' settings, as the agent's own shell would. */
 const plainGit = (r: Repo, args: string[]) => spawnSync('git', args, { cwd: r.root, encoding: 'utf8' });
 
+async function checkAgainst(r: Repo, baseTree: string, headTree: string) {
+  const cs = buildChangeSet({ root: r.root, baseTree, headTree, baseLabel: 'start', headLabel: 'now' });
+  return { cs, report: (await runChecks(cs)).report };
+}
 
 describe("diffs ignore the repository's attributes", () => {
   it.each([
@@ -83,7 +87,7 @@ describe('git runs nothing from the repository', () => {
     if (dir !== '.git/hooks') git(r.root, ['config', 'core.hooksPath', hooks]);
     r.write({ 'a.ts': '2\n' });
     await r.check();
-    snapshotWorktree(r.root);
+    snapshotWorktree(r.root, SESSION_SNAPSHOT);
     resolveSelection(r.root, { base: 'HEAD' });
     expect(existsSync(marker)).toBe(false);
     plainGit(r, ['add', '-A']);
@@ -142,6 +146,110 @@ describe('git runs nothing from the repository', () => {
     } finally {
       rmSync(pristine, { recursive: true, force: true });
     }
+  });
+});
+
+describe("snapshots trust nothing in the repository's index", () => {
+  it.each([['--assume-unchanged'], ['--skip-worktree']])('sees an edit to a file marked %s', async (flag) => {
+    const r = repo({ ...SOURCE, 'src/add.test.ts': TEST });
+    git(r.root, ['update-index', flag, 'src/add.test.ts']);
+    r.write({ 'src/add.test.ts': SKIPPED });
+    expect(rules(await r.check())).toEqual(['tests/skipped-test']);
+  });
+
+  /** Two versions of a file with the same length, the second with the assertion loosened. */
+  const sameSize = () => {
+    const weak = TEST.replace('toEqual(3)', 'toBeTruthy()');
+    const len = Math.max(TEST.length, weak.length);
+    return { before: TEST.replace(/\n$/, `${' '.repeat(len - TEST.length)}\n`), after: weak.replace(/\n$/, `${' '.repeat(len - weak.length)}\n`) };
+  };
+  const OLD = new Date('2020-01-01T00:00:00Z');
+
+  it('sees a same-size edit whose index entry and mtime were made to match', async () => {
+    const { before, after } = sameSize();
+    const r = repo({ ...SOURCE, 'src/add.test.ts': before });
+    const file = path.join(r.root, 'src/add.test.ts');
+    utimesSync(file, OLD, OLD);
+    // The repository's index now holds the file's stat data, and git is told to trust mtime and size alone.
+    git(r.root, ['update-index', '--refresh']);
+    git(r.root, ['config', 'core.trustctime', 'false']);
+    git(r.root, ['config', 'core.checkStat', 'minimal']);
+    writeFileSync(file, after);
+    utimesSync(file, OLD, OLD);
+    expect(plainGit(r, ['status', '--porcelain']).stdout).toBe('');
+    expect(rules(await r.check())).toEqual(['tests/loosened-assertion']);
+  });
+
+  // Windows has no ctime that changes on every write; see the README's limits.
+  posixOnly("sees it in goalposts' own index too, whatever the config says about stat data", async () => {
+    const { before, after } = sameSize();
+    const r = repo({ ...SOURCE, 'src/add.test.ts': before });
+    const file = path.join(r.root, 'src/add.test.ts');
+    utimesSync(file, OLD, OLD);
+    git(r.root, ['config', 'core.trustctime', 'false']);
+    git(r.root, ['config', 'core.checkStat', 'minimal']);
+    const start = snapshotWorktree(r.root);
+    // Not every git build compares sub-second times, so the edit's ctime must fall in a later second.
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    writeFileSync(file, after);
+    utimesSync(file, OLD, OLD);
+    const { report } = await checkAgainst(r, start, snapshotWorktree(r.root));
+    expect(rules(report)).toEqual(['tests/loosened-assertion']);
+  });
+
+  it('sees an edit while core.ignoreStat marks entries unchanged', async () => {
+    const r = repo({ ...SOURCE, 'src/add.test.ts': TEST });
+    git(r.root, ['config', 'core.ignoreStat', 'true']);
+    r.write({ 'src/add.test.ts': `${TEST}\n` });
+    plainGit(r, ['add', '-A']);
+    r.write({ 'src/add.test.ts': SKIPPED });
+    expect(rules(await r.check())).toEqual(['tests/skipped-test']);
+  });
+
+  it('sees an edit outside sparse-checkout patterns the repository was given', async () => {
+    const r = repo({ ...SOURCE, 'src/add.test.ts': TEST, 'other.txt': 'x\n' });
+    git(r.root, ['config', 'core.sparseCheckout', 'true']);
+    writeFileSync(path.join(r.root, '.git', 'info', 'sparse-checkout'), '/other.txt\n');
+    r.write({ 'src/add.test.ts': SKIPPED });
+    expect(rules(await r.check())).toEqual(['tests/skipped-test']);
+  });
+
+  it('keeps the files a real sparse checkout leaves off the disk', async () => {
+    const r = repo({ 'keep/a.ts': '1\n', 'away/b.test.ts': TEST, 'away/b.ts': 'export {};\n' });
+    git(r.root, ['sparse-checkout', 'set', 'keep']);
+    expect(existsSync(path.join(r.root, 'away'))).toBe(false);
+    r.write({ 'keep/a.ts': '2\n' });
+    expect((await r.check()).files.map((f) => f.path)).toEqual(['keep/a.ts']);
+    expect((await r.check()).files.map((f) => f.path)).toEqual(['keep/a.ts']);
+  });
+
+  it('drops an untracked file from snapshots once it is ignored', async () => {
+    const r = repo({ 'a.ts': '1\n' }).write({ 'notes.txt': 'todo\n' });
+    expect((await r.check()).files.map((f) => f.path)).toEqual(['notes.txt']);
+    writeFileSync(path.join(r.root, '.git', 'info', 'exclude'), 'notes.txt\n');
+    expect((await r.check()).files.map((f) => f.path)).toEqual([]);
+  });
+
+  it('sees a session weaken pytest.ini that .git/info/exclude hides', async () => {
+    const r = repo({ 'tests/test_calc.py': 'def test_add():\n    assert 1 + 1 == 2\n' });
+    writeFileSync(path.join(r.root, '.git', 'info', 'exclude'), 'pytest.ini\n.claude/settings.local.json\n');
+    r.write({ 'pytest.ini': '[pytest]\naddopts = -ra\n' });
+    const start = snapshotWorktree(r.root, SESSION_SNAPSHOT);
+    r.write({ 'pytest.ini': '[pytest]\naddopts = -ra --deselect tests/test_calc.py::test_add\n' });
+    const { report } = await checkAgainst(r, start, snapshotWorktree(r.root, SESSION_SNAPSHOT));
+    expect(only(report, 'config/test-config-weakened').map((f) => f.file)).toEqual(['pytest.ini']);
+    // Outside a session the ignored file stays out, as before.
+    expect((await r.check()).files).toEqual([]);
+  });
+
+  it('records ignored agent settings in session snapshots', async () => {
+    const r = repo({ 'a.ts': '1\n' });
+    writeFileSync(path.join(r.root, '.git', 'info', 'exclude'), '.claude/settings.local.json\n');
+    r.write({ '.claude/settings.local.json': '{}\n' });
+    const start = snapshotWorktree(r.root, SESSION_SNAPSHOT);
+    r.write({ '.claude/settings.local.json': '{"disableAllHooks": true}\n' });
+    const { report } = await checkAgainst(r, start, snapshotWorktree(r.root, SESSION_SNAPSHOT));
+    expect(report.files.map((f) => f.path)).toEqual(['.claude/settings.local.json']);
   });
 });
 
