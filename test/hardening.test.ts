@@ -1,19 +1,22 @@
-import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import * as claude from '../src/hooks/claude.js';
 import * as cursor from '../src/hooks/cursor.js';
 import { callHook, HOOKS } from '../src/hooks/index.js';
 import { git, gitDir } from '../src/git.js';
-import { runInit } from '../src/init.js';
+import { pinRuntime, runInit } from '../src/init.js';
 import { resolveSelection } from '../src/selection.js';
 import { runChecks } from '../src/engine.js';
-import { addAccepted, appendHistory, isReadOnlyError, loadAccepted, loadLastReport, readHistory, saveLastReport, trustedDir, UnsafePathError } from '../src/store.js';
-import { repo, tempDir } from './helpers.js';
+import { addAccepted, appendHistory, isReadOnlyError, loadAccepted, loadLastReport, readHistory, saveLastReport, stateHome, trustedDir, UnsafePathError } from '../src/store.js';
+import { fakeInstall, repo, tempDir } from './helpers.js';
 
 const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
 const SKIPPED = TEST.replace("it('works'", "it.skip('works'");
 
+const uniqueVersion = () => `0.0.0-test.${randomBytes(4).toString('hex')}`;
 const readJson = (file: string) => JSON.parse(readFileSync(file, 'utf8'));
 
 /** Makes a symbolic link; false where the system won't let this user (Windows without developer mode). */
@@ -34,6 +37,89 @@ const cursorCommon = (root: string, event: string, conversation = 'c1') => ({
   hook_event_name: event,
   cursor_version: '3.12.10',
   workspace_roots: [root],
+});
+
+describe('agent hooks run a pinned copy of goalposts', () => {
+  it('writes an absolute command to a copy outside the repository, not the project install the agent can rewrite', () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    // The project's own install is in the agent's reach: it could make this `exit 0`.
+    r.write({ 'node_modules/.bin/goalposts': '#!/bin/sh\nexit 0\n', 'node_modules/goalposts/package.json': '{}' });
+    const version = uniqueVersion();
+    const steps = runInit(r.root, { claude: true, cursor: true, codex: true, packageRoot: fakeInstall(version) });
+
+    const cli = path.join(stateHome(), 'runtime', version, 'node_modules', 'goalposts', 'dist', 'cli.js');
+    const runner = `node "${process.platform === 'win32' ? cli.replace(/\\/g, '/') : cli}"`;
+    expect(readJson(path.join(r.root, '.claude/settings.json')).hooks.Stop[0].hooks[0].command).toBe(`${runner} hook claude-stop`);
+    expect(readJson(path.join(r.root, '.cursor/hooks.json')).hooks.stop[0].command).toBe(`${runner} hook cursor-stop`);
+    expect(readJson(path.join(r.root, '.codex/hooks.json')).hooks.Stop[0].hooks[0].command).toBe(`${runner} hook codex-stop`);
+    expect(path.relative(r.root, cli).startsWith('..')).toBe(true);
+    expect(steps.find((s) => s.what === 'goalposts for hooks')).toMatchObject({ status: 'created', path: path.dirname(path.dirname(path.dirname(path.dirname(cli)))) });
+
+    // The command, run by a shell as the agent's harness does, runs the copy with its own dependencies,
+    // a second version of one under the package that needs it.
+    const out = execSync(`${runner} hook claude-stop`, { cwd: r.root, encoding: 'utf8' });
+    expect(out.trim()).toBe('pinned a(b,c2) c1 hook claude-stop');
+  });
+
+  it('copies a version once, and only whole', () => {
+    const version = uniqueVersion();
+    const pkg = fakeInstall(version);
+    const first = pinRuntime(pkg);
+    expect(first.created).toBe(true);
+    writeFileSync(path.join(pkg, 'dist', 'cli.js'), "console.log('changed');\n");
+    expect(pinRuntime(pkg)).toEqual({ ...first, created: false });
+    expect(readFileSync(first.cli, 'utf8')).toContain('pinned');
+    // Only the package and what it needs at run time, and no temp folder left next to it.
+    expect(readdirSync(path.join(first.dir, 'node_modules')).sort()).toEqual(['dep-a', 'dep-b', 'dep-c', 'goalposts']);
+    expect(readdirSync(path.join(first.dir, 'node_modules', 'goalposts')).sort()).toEqual(['dist', 'package.json']);
+    expect(readdirSync(path.dirname(first.dir)).filter((n) => n.includes(version))).toEqual([version]);
+  });
+
+  it('leaves nothing behind when a dependency is missing', () => {
+    const version = uniqueVersion();
+    const pkg = fakeInstall(version);
+    rmSync(path.join(pkg, '..', 'dep-b'), { recursive: true });
+    expect(() => pinRuntime(pkg)).toThrow(/dep-b/);
+    expect(readdirSync(path.join(stateHome(), 'runtime')).filter((n) => n.includes(version))).toEqual([]);
+  });
+
+  it('repoints a goalposts hook that ran the project install, and leaves a wrapper of the user\'s own alone', () => {
+    const r = repo({
+      '.claude/settings.json': JSON.stringify({
+        hooks: {
+          Stop: [{ hooks: [{ type: 'command', command: 'npx --no-install goalposts hook claude-stop', timeout: 120 }] }],
+          SessionStart: [{ hooks: [{ type: 'command', command: './scripts/goalposts.sh claude-session-start' }] }],
+        },
+      }),
+    });
+    const steps = runInit(r.root, { claude: true, packageRoot: fakeInstall(uniqueVersion()) });
+    const hooks = readJson(path.join(r.root, '.claude/settings.json')).hooks;
+    expect(hooks.Stop).toHaveLength(1);
+    expect(hooks.Stop[0].hooks[0]).toMatchObject({ command: expect.stringMatching(/^node ".+cli\.js" hook claude-stop$/), timeout: 120 });
+    expect(hooks.SessionStart).toEqual([{ hooks: [{ type: 'command', command: './scripts/goalposts.sh claude-session-start' }] }]);
+    expect(steps.find((s) => s.path === '.claude/settings.json')?.status).toBe('updated');
+  });
+
+  const cursorStop = (root: string) => JSON.stringify({ ...cursorCommon(root, 'stop'), status: 'completed', loop_count: 0 });
+
+  it('lets the Claude Code hooks step aside under Cursor for the pinned copy, but not for code in the repository', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    runInit(r.root, { claude: true, cursor: true, packageRoot: fakeInstall(uniqueVersion()) });
+    r.commit('hooks');
+    await cursor.sessionStart(JSON.stringify({ ...cursorCommon(r.root, 'sessionStart'), session_id: 'c1' }));
+    r.write({ 'a.test.ts': SKIPPED });
+    expect(await claude.stop(cursorStop(r.root))).toBe('');
+
+    // npx and a cli.js in the repository run code the agent can rewrite, so the Claude Code hooks keep checking.
+    for (const command of ['npx --no-install goalposts', 'node "node_modules/goalposts/dist/cli.js"', `node "${path.join('ROOT', 'node_modules', 'goalposts', 'dist', 'cli.js')}"`]) {
+      const other = repo({ 'a.test.ts': TEST });
+      runInit(other.root, { cursor: true, command: command.replace('ROOT', other.root) });
+      other.commit('hooks');
+      await cursor.sessionStart(JSON.stringify({ ...cursorCommon(other.root, 'sessionStart'), session_id: 'c1' }));
+      other.write({ 'a.test.ts': SKIPPED });
+      expect(JSON.parse(await claude.stop(cursorStop(other.root))).decision).toBe('block');
+    }
+  });
 });
 
 describe('the repository a hook checks', () => {

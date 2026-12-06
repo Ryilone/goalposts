@@ -49,6 +49,8 @@ npx goalposts init --all
 
 Commit `goalposts.config.json`. Rules are always read from the version before the change, so an agent can't switch a rule off in the same change that breaks it. A config file that is new in a change is not used for that change: the defaults apply until it is committed, and a new config that relaxes the defaults is itself an error.
 
+The agent hooks don't run the goalposts in your project. They run outside Claude Code's sandbox while `node_modules` is in the agent's reach, so a hook that ran `npx goalposts` would run whatever the agent put in `node_modules/.bin`. Instead, `init` copies the goalposts it runs from, with the packages it needs, to `runtime/<version>/` in goalposts' state folder (see [Where state lives](#where-state-lives)), once per version, and writes the copy's absolute path into the hook commands. Run `init` again after upgrading goalposts; it points existing goalposts hooks at the new copy. The path is on your machine, so a teammate who uses the committed hook files runs `init` on theirs. `--command` sets another command instead, such as `goalposts` for a global install. The pre-commit hook still runs the project's install: it only runs in a commit, which `--no-verify` skips anyway.
+
 ## Commands
 
 ```sh
@@ -178,9 +180,9 @@ Everything goalposts keeps lives outside the repository, in one folder per worki
 | macOS, Linux | `~/.local/state/goalposts/` (or `$XDG_STATE_HOME/goalposts/`) |
 | Windows | `%LOCALAPPDATA%\goalposts\` |
 
-Set `GOALPOSTS_STATE_HOME` to use another folder. Each repository's folder has a `repository.txt` that says which repository it belongs to.
+Set `GOALPOSTS_STATE_HOME` to use another folder. Each repository's folder has a `repository.txt` that says which repository it belongs to. The copy of goalposts the agent hooks run is in `runtime/<version>/` in the same place.
 
-With [Claude Code's sandbox](https://code.claude.com/docs/en/sandboxing) on, the agent's shell can only write inside the project and the temp folder, so it can't edit that state, while goalposts' hooks run outside the sandbox and can. That makes the sandbox the setting to use with goalposts. When goalposts runs inside the sandbox, as when the agent runs `goalposts check`, it can't save its outputs: it says so in one line on stderr and goes on, and `report` writes the review map to a new temp folder instead.
+With [Claude Code's sandbox](https://code.claude.com/docs/en/sandboxing) on, the agent's shell can only write inside the project and the temp folder, so it can't edit that state or the copy the hooks run, while goalposts' hooks run outside the sandbox and can. That makes the sandbox the setting to use with goalposts. When goalposts runs inside the sandbox, as when the agent runs `goalposts check`, it can't save its outputs: it says so in one line on stderr and goes on, and `report` writes the review map to a new temp folder instead.
 
 The only files goalposts writes inside the repository are the ones `init` adds and `goalposts.accepted.json` (with `accept --shared`). It never writes them through a symbolic link: it stops with an error instead.
 

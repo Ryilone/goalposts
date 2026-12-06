@@ -1,8 +1,9 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { readBlob } from '../git.js';
+import { parseHookCommand } from '../init.js';
 import { loadSession } from '../store.js';
-import { checkEdit, checkStop, failureNote, findRoot, parseJson, startSession, type SessionRef } from './session.js';
+import { checkEdit, checkStop, failureNote, findRoot, parseJson, relativeToRoot, startSession, type SessionRef } from './session.js';
 
 /**
  * Cursor agent hooks, installed in the project's .cursor/hooks.json. Cursor's docs now live at
@@ -124,9 +125,16 @@ export async function postEdit(raw: string): Promise<string> {
 
 const CURSOR_EVENT: Record<string, string> = { 'cursor-session-start': 'sessionStart', 'cursor-post-edit': 'postToolUse', 'cursor-stop': 'stop' };
 
-/** The commands `goalposts init` writes: the bare name, npx, or node with the path to cli.js. */
-function isOurCommand(command: string, hook: string): boolean {
-  return new RegExp(`^(?:goalposts|npx(?: --no-install)? goalposts|node "[^"]+[\\\\/]cli\\.js") hook ${hook}$`).test(command.trim());
+/**
+ * A goalposts hook command in a form `goalposts init` writes that runs code out of the agent's reach:
+ * the bare name, or node with an absolute path to a cli.js outside the repository (the pinned copy).
+ * `npx goalposts` runs node_modules/.bin/goalposts and a cli.js in the repository is a file the
+ * agent can edit, so with those Cursor's hook would run the agent's code and nothing would check.
+ */
+function isOurCommand(command: string, hook: string, root: string): boolean {
+  const c = parseHookCommand(command);
+  if (!c || c.hook !== hook || c.runner === 'npx') return false;
+  return c.runner === 'bare' || (c.cli !== undefined && path.isAbsolute(c.cli) && relativeToRoot(root, c.cli) === null);
 }
 
 /**
@@ -149,7 +157,7 @@ export function hasCursorHook(root: string, hook: string, sessionId?: string): b
     if (!Array.isArray(entries)) return false;
     return entries.some((e) => {
       const cmd = (e as { command?: unknown })?.command;
-      return typeof cmd === 'string' && isOurCommand(cmd, hook);
+      return typeof cmd === 'string' && isOurCommand(cmd, hook, root);
     });
   } catch {
     return false;
