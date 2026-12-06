@@ -307,6 +307,15 @@ describe('writes in the repository never follow a link', () => {
     expect(readFileSync(hook, 'utf8')).toContain('goalposts');
   });
 
+  it('never writes into a git folder reached by another name', () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    // A git folder under a name that isn't .git, as a short name (GIT~1) or a spelling the file system folds would be.
+    git(r.root, ['init', '-q', '--bare', 'meta']);
+    expect(() => writeInside(r.root, 'meta/hooks/pre-commit', '#!/bin/sh\necho agent\n')).toThrow(/git folder/);
+    expect(existsSync(path.join(r.root, 'meta', 'hooks', 'pre-commit'))).toBe(false);
+    if (process.platform === 'win32') expect(() => writeInside(r.root, 'GIT~1/config', 'x')).toThrow(/git folder/);
+  });
+
   it('carries on with a note when the state folder is read-only, as in a sandbox', async (ctx) => {
     if (process.platform === 'win32' || process.getuid?.() === 0) ctx.skip();
     const r = repo({ 'a.test.ts': TEST }).write({ 'a.test.ts': SKIPPED });

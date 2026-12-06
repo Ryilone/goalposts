@@ -111,7 +111,7 @@ export function writeInside(base: string, rel: string, content: string, opts: { 
   const shown = parts.join('/');
   if (!parts.length || parts.includes('..')) throw new UnsafePathError(`refusing to write ${rel}: not a path inside ${base}`);
   // Git runs what is in there (hooks, config): nothing goalposts writes belongs in it.
-  if (parts.some(isGitName)) throw new UnsafePathError(`refusing to write ${shown}: goalposts does not write inside a .git folder.`);
+  if (parts.some(isGitName)) throw gitRefusal(shown);
   const linkAt = (at: string) => new UnsafePathError(linkRefusal(shown, path.relative(base, at).split(path.sep).join('/')));
   const moved = () => new UnsafePathError(`refusing to write ${shown}: a folder on its path changed while it was being written. Check for links and run the command again.`);
   // base itself, as the caller found it (or now): the same folder must be there at the end.
@@ -128,6 +128,7 @@ export function writeInside(base: string, rel: string, content: string, opts: { 
       throw e;
     }
     if (st.isSymbolicLink()) throw linkAt(at);
+    if (st.isDirectory() && isGitFolder(at)) throw gitRefusal(shown);
     if (st.isFile()) existingMode = st.mode & 0o777;
   }
   const dirs = parts.slice(0, -1);
@@ -153,6 +154,7 @@ export function writeInside(base: string, rel: string, content: string, opts: { 
         const st = lstatSync(d);
         if (st.isSymbolicLink()) throw linkAt(d);
         if (!st.isDirectory()) throw moved();
+        if (isGitFolder(d)) throw gitRefusal(shown);
       }
       let st;
       try {
@@ -177,9 +179,30 @@ export function writeInside(base: string, rel: string, content: string, opts: { 
   }
 }
 
-/** A path part that names a git folder as the file system reads it: any case, and on Windows, trailing dots and spaces dropped. */
+const gitRefusal = (shown: string) => new UnsafePathError(`refusing to write ${shown}: goalposts does not write inside a git folder.`);
+
+/**
+ * A path part that names a git folder as the file system reads it: any case, on Windows with
+ * trailing dots and spaces dropped, or its short name (GIT~1). Other spellings that reach the same
+ * folder, such as names with characters the file system ignores, are caught by isGitFolder.
+ */
 function isGitName(part: string): boolean {
-  return (process.platform === 'win32' ? part.replace(/[. ]+$/, '') : part).toLowerCase() === '.git';
+  if (process.platform !== 'win32') return part.toLowerCase() === '.git';
+  const name = part.replace(/[. ]+$/, '').toLowerCase();
+  return name === '.git' || /^git~\d+$/.test(name);
+}
+
+/**
+ * A folder that holds a git repository's own files, whatever name it was reached by. Git runs what
+ * is in there (hooks, config), so goalposts writes nothing below one; the hooks folder of the
+ * repository's git folder is written with that folder as the base, which isn't checked.
+ */
+function isGitFolder(dir: string): boolean {
+  try {
+    return statSync(path.join(dir, 'HEAD')).isFile() && statSync(path.join(dir, 'objects')).isDirectory() && statSync(path.join(dir, 'refs')).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 /**

@@ -65,7 +65,8 @@ describe('writeInside against a folder swapped for a link mid-write', () => {
     const r = repo({ '.claude/keep.txt': 'x\n' });
     const victim = tempDir();
     race.onWrite = swapForLink(r.root, victim);
-    expect(() => writeInside(r.root, '.claude/settings.json', '{}\n')).toThrow(UnsafePathError);
+    // Windows won't rename a folder while a file in it is open, so there the swap itself fails.
+    expect(() => writeInside(r.root, '.claude/settings.json', '{}\n')).toThrow(process.platform === 'win32' ? /EPERM: operation not permitted, rename/ : UnsafePathError);
     expect(readdirSync(victim)).toEqual([]);
   });
 
