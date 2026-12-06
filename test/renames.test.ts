@@ -34,6 +34,14 @@ describe('configs and workflows moved away', () => {
     expect(only(weakened, 'config/lint-weakened').map((f) => f.severity)).toEqual(['error']);
   });
 
+  it('compares a test config renamed to another extension its runner loads as one file', async () => {
+    const jest = 'module.exports = { coverageThreshold: { global: { lines: 90 } } };\n';
+    for (const [from, to, text] of [['jest.config.js', 'jest.config.ts', jest], ['vitest.config.ts', 'vitest.config.mts', VITEST], ['playwright.config.ts', 'playwright.config.mjs', 'export default { retries: 0 };\n']] as const) {
+      const report = await repo({ [from]: text }).write({ [from]: null, [to]: text }).check();
+      expect([from, to, report.findings]).toEqual([from, to, []]);
+    }
+  });
+
   it('flags a config moved to a name of the same kind that another tool reads, or into another folder', async () => {
     const moves: Array<[string, string, string]> = [
       ['vitest.config.ts', 'jest.config.ts', 'config/test-config-weakened'],
@@ -41,6 +49,10 @@ describe('configs and workflows moved away', () => {
       ['vitest.config.ts', 'vite.config.ts', 'config/test-config-weakened'],
       ['eslint.config.js', 'packages/a/eslint.config.js', 'config/lint-weakened'],
       ['eslint.config.js', '.eslintrc.js', 'config/lint-weakened'],
+      // Same name, but an extension the tool never loads.
+      ['vitest.config.ts', 'vitest.config.json', 'config/test-config-weakened'],
+      ['eslint.config.js', 'eslint.config.json', 'config/lint-weakened'],
+      ['eslint.config.js', 'eslint.config.yaml', 'config/lint-weakened'],
     ];
     for (const [from, to, rule] of moves) {
       const text = from.startsWith('vitest') ? VITEST : ESLINT;

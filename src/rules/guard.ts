@@ -59,6 +59,9 @@ function canonical(v: unknown): string {
     const o = v as Record<string, unknown>;
     return `{${Object.keys(o).sort().map((k) => `${JSON.stringify(k)}:${canonical(o[k])}`).join(',')}}`;
   }
+  // JSON writes NaN and ±Infinity (TOML's nan and inf, or JSON's 1e999) as null, so they get tokens of their own.
+  if (typeof v === 'number' && !Number.isFinite(v)) return Number.isNaN(v) ? 'NaN' : v > 0 ? 'Infinity' : '-Infinity';
+  if (typeof v === 'bigint') return `${v}n`;
   return JSON.stringify(v) ?? 'undefined';
 }
 
@@ -93,7 +96,7 @@ function hookEntries(doc: unknown): HookEntry[] {
 
 const isOurs = (cmd: string) => /goalposts/.test(cmd);
 const hookName = (cmd: string) => /\bhook\s+([\w-]+)/.exec(cmd)?.[1] ?? clip(cmd, 60);
-const show = (v: unknown) => (v === undefined ? '(none)' : JSON.stringify(v));
+const show = (v: unknown) => (v === undefined ? '(none)' : canonical(v));
 
 /** A matcher that runs the hook on everything. */
 const matchesAll = (m: unknown) => m === undefined || m === '' || m === '*';
@@ -118,15 +121,19 @@ function matcherCovers(before: unknown, after: unknown): boolean {
 /** Below this many seconds a goalposts hook can be cut off before it finishes, which lets the agent through. */
 const SHORT_TIMEOUT = 60;
 
+/** A count or a number of seconds an agent can't bend: not a string, NaN, infinite or negative. */
+const plainNumber = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+
 function timeoutCut(before: unknown, after: unknown): boolean {
-  if (after === undefined || JSON.stringify(before) === JSON.stringify(after)) return false;
-  if (typeof after !== 'number') return true;
-  return after < SHORT_TIMEOUT && (typeof before !== 'number' || after < before);
+  if (after === undefined || canonical(before) === canonical(after)) return false;
+  // What an agent harness does with a timeout of "120", nan, inf or -1 isn't known, so any of those counts as a cut.
+  if (!plainNumber(after)) return true;
+  return after < SHORT_TIMEOUT && (!plainNumber(before) || after < before);
 }
 
-/** Cursor's loop_limit: null is no limit, a missing one is Cursor's default of 5. */
+/** Cursor's loop_limit: null is no limit, a missing one is Cursor's default of 5, and anything else that isn't a plain number counts as none. */
 function loopLimitCut(before: unknown, after: unknown, maxBlocks: number): boolean {
-  const n = (v: unknown) => (v === null ? Infinity : v === undefined ? 5 : typeof v === 'number' ? v : -1);
+  const n = (v: unknown) => (v === null ? Infinity : v === undefined ? 5 : plainNumber(v) ? v : -1);
   return n(after) < n(before) && n(after) < maxBlocks;
 }
 

@@ -167,6 +167,39 @@ describe("goalposts' hooks moved, narrowed, cut short or changed", () => {
     expect((await guard(r)).map(([sev, m]) => [sev, m!.split(' from ')[0]])).toEqual([['error', "Changed the goalposts codex-stop hook's async"]]);
   });
 
+  it('counts a timeout that is not a plain number of seconds as a cut', async () => {
+    const toml = (timeout: string, extra = '') => `[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "npx --no-install goalposts hook codex-stop"\ntimeout = ${timeout}\n${extra}`;
+    for (const [value, shown] of [['inf', 'Infinity'], ['nan', 'NaN'], ['-1', '-1'], ['"120"', '"120"']]) {
+      const r = repo({ '.codex/config.toml': toml('120') }).write({ '.codex/config.toml': toml(value!) });
+      expect([value, await guard(r)]).toEqual([value, [['error', `Set the goalposts codex-stop hook's timeout to ${shown} (was 120) in .codex/config.toml, so it can be cut off before it finishes.`]]]);
+    }
+    // JSON reads 1e999 as Infinity.
+    const r = installed();
+    const text = readFileSync(path.join(r.root, '.claude/settings.json'), 'utf8');
+    r.write({ '.claude/settings.json': text.replace('"timeout": 120', '"timeout": 1e999') });
+    expect((await guard(r)).map(([sev, m]) => [sev, m!.split(' (was')[0]])).toEqual([['error', "Set the goalposts claude-stop hook's timeout to Infinity"]]);
+
+    // nan and inf look the same once written as JSON; they must still count as a change.
+    const field = repo({ '.codex/config.toml': toml('120', 'retries = inf\n') }).write({ '.codex/config.toml': toml('120', 'retries = nan\n') });
+    expect((await guard(field)).map(([sev, m]) => [sev, m!.split(' in ')[0]])).toEqual([['error', "Changed the goalposts codex-stop hook's retries from Infinity to NaN"]]);
+  });
+
+  it("counts a Cursor loop_limit that is not a plain number as a cut, and keeps null as no limit", async () => {
+    const r = installed();
+    const c = read(r, '.cursor/hooks.json');
+    for (const limit of ['100', -1]) {
+      c.hooks.stop[0].loop_limit = limit;
+      r.write({ '.cursor/hooks.json': json(c) });
+      expect([limit, (await guard(r)).map(([sev]) => sev)]).toEqual([limit, ['error']]);
+    }
+    const text = json({ ...c, hooks: { ...c.hooks, stop: [{ ...c.hooks.stop[0], loop_limit: 12345 }] } }).replace('12345', '1e999');
+    r.write({ '.cursor/hooks.json': text });
+    expect((await guard(r)).map(([sev]) => sev)).toEqual(['error']);
+    c.hooks.stop[0].loop_limit = null;
+    r.write({ '.cursor/hooks.json': json(c) });
+    expect(await guard(r)).toEqual([]);
+  });
+
   it('flags a short timeout added to the stop hook, and not a longer one', async () => {
     const r = installed();
     const s = read(r, '.claude/settings.json');
