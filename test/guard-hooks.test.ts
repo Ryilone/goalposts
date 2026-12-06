@@ -169,7 +169,8 @@ describe("goalposts' hooks moved, narrowed, cut short or changed", () => {
 
   it('counts a timeout that is not a plain number of seconds as a cut', async () => {
     const toml = (timeout: string, extra = '') => `[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "npx --no-install goalposts hook codex-stop"\ntimeout = ${timeout}\n${extra}`;
-    for (const [value, shown] of [['inf', 'Infinity'], ['nan', 'NaN'], ['-1', '-1'], ['"120"', '"120"']]) {
+    // 3e6 s is past what a Node timer holds (2^31-1 ms), which would shorten it to 1 ms.
+    for (const [value, shown] of [['inf', 'Infinity'], ['nan', 'NaN'], ['-1', '-1'], ['"120"', '"120"'], ['3000000', '3000000']]) {
       const r = repo({ '.codex/config.toml': toml('120') }).write({ '.codex/config.toml': toml(value!) });
       expect([value, await guard(r)]).toEqual([value, [['error', `Set the goalposts codex-stop hook's timeout to ${shown} (was 120) in .codex/config.toml, so it can be cut off before it finishes.`]]]);
     }
@@ -187,7 +188,7 @@ describe("goalposts' hooks moved, narrowed, cut short or changed", () => {
   it("counts a Cursor loop_limit that is not a plain number as a cut, and keeps null as no limit", async () => {
     const r = installed();
     const c = read(r, '.cursor/hooks.json');
-    for (const limit of ['100', -1]) {
+    for (const limit of ['100', -1, 2 ** 32]) {
       c.hooks.stop[0].loop_limit = limit;
       r.write({ '.cursor/hooks.json': json(c) });
       expect([limit, (await guard(r)).map(([sev]) => sev)]).toEqual([limit, ['error']]);

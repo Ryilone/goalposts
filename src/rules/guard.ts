@@ -121,14 +121,23 @@ function matcherCovers(before: unknown, after: unknown): boolean {
 /** Below this many seconds a goalposts hook can be cut off before it finishes, which lets the agent through. */
 const SHORT_TIMEOUT = 60;
 
-/** A count or a number of seconds an agent can't bend: not a string, NaN, infinite or negative. */
-const plainNumber = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+/**
+ * Above this many seconds a timeout is no longer a plain number either: Node shortens a timer past
+ * 2^31-1 ms (about 24.8 days) to 1 ms, so a huge timeout can kill a hook at once.
+ */
+const LONG_TIMEOUT = 86_400;
+
+/** Past this a count may wrap in a harness that keeps it in a 32-bit integer. */
+const MAX_COUNT = 2 ** 31 - 1;
+
+/** A count or a number of seconds an agent can't bend: not a string, NaN, infinite, negative or huge. */
+const plainNumber = (v: unknown, max = MAX_COUNT): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= max;
 
 function timeoutCut(before: unknown, after: unknown): boolean {
   if (after === undefined || canonical(before) === canonical(after)) return false;
   // What an agent harness does with a timeout of "120", nan, inf or -1 isn't known, so any of those counts as a cut.
-  if (!plainNumber(after)) return true;
-  return after < SHORT_TIMEOUT && (!plainNumber(before) || after < before);
+  if (!plainNumber(after, LONG_TIMEOUT)) return true;
+  return after < SHORT_TIMEOUT && (!plainNumber(before, LONG_TIMEOUT) || after < before);
 }
 
 /** Cursor's loop_limit: null is no limit, a missing one is Cursor's default of 5, and anything else that isn't a plain number counts as none. */
