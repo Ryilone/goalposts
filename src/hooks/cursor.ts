@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { readBlob } from '../git.js';
+import { loadSession } from '../store.js';
 import { checkEdit, checkStop, findRoot, parseJson, startSession, type SessionRef } from './session.js';
 
 /**
@@ -109,25 +110,32 @@ export async function postEdit(raw: string): Promise<string> {
 
 const CURSOR_EVENT: Record<string, string> = { 'cursor-session-start': 'sessionStart', 'cursor-post-edit': 'postToolUse', 'cursor-stop': 'stop' };
 
+/** The commands `goalposts init` writes: the bare name, npx, or node with the path to cli.js. */
+function isOurCommand(command: string, hook: string): boolean {
+  return new RegExp(`^(?:goalposts|npx(?: --no-install)? goalposts|node "[^"]+[\\\\/]cli\\.js") hook ${hook}$`).test(command.trim());
+}
+
 /**
  * Whether Cursor will run goalposts' own hook for this event, so the Claude-format hooks can step
- * aside. The agent can edit the working tree, so this is read from the last commit, and only when
- * the working copy of the file is unchanged; the hook has to sit under the right event.
+ * aside. The agent can edit and commit files, so the hooks file is read from the session's starting
+ * snapshot (recorded outside the repo), or from HEAD before a session exists; the working copy has to
+ * be unchanged, and the hook has to be one goalposts installs, under the right event.
  */
-export function hasCursorHook(root: string, hook: string): boolean {
+export function hasCursorHook(root: string, hook: string, sessionId?: string): boolean {
   const rel = '.cursor/hooks.json';
   const event = CURSOR_EVENT[hook];
   if (!event) return false;
   try {
-    const committed = readBlob(root, 'HEAD', rel).text;
+    const session = sessionId ? loadSession(root, sessionId) : null;
+    if (sessionId && hook !== 'cursor-session-start' && !session) return false;
+    const trusted = readBlob(root, session?.baseTree ?? 'HEAD', rel).text;
     const file = path.join(root, rel);
-    if (committed === null || !existsSync(file) || readFileSync(file, 'utf8') !== committed) return false;
-    const entries = (JSON.parse(committed) as { hooks?: Record<string, unknown> })?.hooks?.[event];
+    if (trusted === null || !existsSync(file) || readFileSync(file, 'utf8') !== trusted) return false;
+    const entries = (JSON.parse(trusted) as { hooks?: Record<string, unknown> })?.hooks?.[event];
     if (!Array.isArray(entries)) return false;
-    const ours = new RegExp(`\\shook\\s+${hook}\\s*$`);
     return entries.some((e) => {
       const cmd = (e as { command?: unknown })?.command;
-      return typeof cmd === 'string' && /goalposts/.test(cmd) && ours.test(cmd);
+      return typeof cmd === 'string' && isOurCommand(cmd, hook);
     });
   } catch {
     return false;

@@ -195,7 +195,19 @@ function benignPath(value: string, also: RegExp | null = null): boolean {
   if (!v) return false;
   const segments = v.split('/');
   if (segments.some((s) => s === '..' || s === '' || (/[*?[\]{}()|+\\]/.test(s) && !/^\*\.egg-info$/.test(s)))) return false;
-  return segments.some((s) => BENIGN_DIR.test(s) || (also?.test(s) ?? false));
+  // The harmless folder has to lead the path: `build/lib` is build output, `tests/build` is tests.
+  return BENIGN_DIR.test(segments[0]!) || (also?.test(segments[0]!) ?? false);
+}
+
+/**
+ * mypy's exclude is a regular expression searched anywhere in a path, so `build` also hides
+ * `src/rebuild.py`. Only a pattern anchored to a folder boundary, like `^build/` or `(^|/)\.venv/`,
+ * counts as harmless, and a dot has to be escaped.
+ */
+function benignRegex(value: string): boolean {
+  const m = /^(?:\^|\(\^\|\/\)|\/)((?:\\\.|[\w-])+)\/(?:\.\*)?\$?$/.exec(value.trim());
+  if (!m) return false;
+  return BENIGN_DIR.test(m[1]!.replace(/\\\./g, '.'));
 }
 
 /** pytest's own default norecursedirs, which are fine to list again. */
@@ -382,7 +394,7 @@ function checkMypy(b: FileSections, a: FileSections | null, e: Emit, push: Push)
   }
   const excl = (s: Section | undefined) => (Array.isArray(s?.exclude) ? list(s?.exclude) : str(s?.exclude) ? [str(s?.exclude)!.replace(/\s+/g, ' ')] : []);
   for (const p of added(excl(sb), excl(sa))) {
-    if (benignPath(p)) continue;
+    if (benignRegex(p)) continue;
     push({ rule, severity: 'warning', at: 'exclude', message: `Excluded "${clip(p, 60)}" from type checking in ${e.file}.`, hint: 'Fix the type errors in those files instead of excluding them.', key: `mypy:exclude:${p}` });
   }
   for (const p of removed(list(sb.files), list(sa?.files))) push({ rule, severity: 'warning', at: 'files', message: `"${p}" is no longer type-checked by mypy (files in ${e.file}).`, key: `mypy:files:${p}` });

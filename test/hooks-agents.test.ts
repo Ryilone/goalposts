@@ -126,10 +126,19 @@ describe('Claude Code hooks run by Cursor', () => {
     const r = repo({ 'a.test.ts': TEST });
     runInit(r.root, { claude: true, cursor: true, command: 'goalposts' });
     r.commit('hooks');
+    await cursor.sessionStart(JSON.stringify({ ...cursorCommon(r.root, 'sessionStart'), session_id: 'c1' }));
     r.write({ 'a.test.ts': SKIPPED });
     expect(await claude.stop(cursorStop(r.root))).toBe('');
     // Claude Code itself is unaffected.
     expect(JSON.parse(await claude.stop(JSON.stringify({ session_id: 'cc', cwd: r.root }))).decision).toBe('block');
+  });
+
+  it('do not step aside for Cursor hooks the agent committed during the session', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    await cursor.sessionStart(JSON.stringify({ ...cursorCommon(r.root, 'sessionStart'), session_id: 'c1' }));
+    runInit(r.root, { cursor: true, command: 'goalposts' });
+    r.write({ 'a.test.ts': SKIPPED }).commit('agent adds hooks and skips a test');
+    expect(JSON.parse(await claude.stop(cursorStop(r.root))).decision).toBe('block');
   });
 
   it('do not step aside for a Cursor hook that is uncommitted, edited or under the wrong event', async () => {

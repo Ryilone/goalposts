@@ -201,7 +201,25 @@ describe('harmless-looking excludes', () => {
     expect(only(report, 'config/test-config-weakened').map((f) => f.message)).toEqual(['Tests in "build/../tests" are no longer collected (--ignore in addopts in pyproject.toml).']);
     const star = await check(pytest(''), pytest('').replace('["build"]', '["build", "*"]'));
     expect(only(star, 'config/test-config-weakened').map((f) => f.message)).toEqual(['pytest no longer looks for tests in "*" (norecursedirs in pyproject.toml).']);
+    const nested = await check(pytest(''), pytest(' --ignore=tests/build'));
+    expect(only(nested, 'config/test-config-weakened')).toHaveLength(1);
     const mypy = await check('[tool.mypy]\nstrict = true\n', '[tool.mypy]\nstrict = true\nexclude = "build|tests"\n');
     expect(only(mypy, 'config/typecheck-loosened').map((f) => f.message)).toEqual(['Excluded "build|tests" from type checking in pyproject.toml.']);
+  });
+});
+
+describe('mypy exclude is a regular expression', () => {
+  const check = (exclude: string) => repo({ 'pyproject.toml': '[tool.mypy]\nstrict = true\n' }).write({ 'pyproject.toml': `[tool.mypy]\nstrict = true\nexclude = '${exclude}'\n` }).check();
+
+  it('flags a bare name, which also matches inside other paths, and an unescaped dot', async () => {
+    for (const exclude of ['build', '^.venv/', 'build/']) {
+      expect(only(await check(exclude), 'config/typecheck-loosened'), exclude).toHaveLength(1);
+    }
+  });
+
+  it('accepts a harmless folder anchored to a path boundary', async () => {
+    for (const exclude of ['^build/', '(^|/)\\.venv/', '/dist/']) {
+      expect(only(await check(exclude), 'config/typecheck-loosened'), exclude).toEqual([]);
+    }
   });
 });

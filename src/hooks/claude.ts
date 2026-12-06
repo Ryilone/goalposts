@@ -25,8 +25,9 @@ interface HookInput {
 function refFor(input: Partial<HookInput>, cursorHook: string): SessionRef | null {
   const root = findRoot(input.cwd, Array.isArray(input.workspace_roots) ? input.workspace_roots[0] : undefined, process.env.CLAUDE_PROJECT_DIR);
   if (!root) return null;
-  if (isCursorInput(input) && hasCursorHook(root, cursorHook)) return null;
-  return { root, id: input.session_id || input.conversation_id || 'default', agent: 'claude-code' };
+  const id = input.session_id || input.conversation_id || 'default';
+  if (isCursorInput(input) && hasCursorHook(root, cursorHook, id)) return null;
+  return { root, id, agent: 'claude-code' };
 }
 
 export async function sessionStart(raw: string): Promise<string> {
