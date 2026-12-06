@@ -1,4 +1,4 @@
-import { commitTree, GitError, headCommit, mergeBase, mergeBases, mergeTree, resolveCommit, resolveTree, SESSION_SNAPSHOT, shortId, snapshotWorktree, stagedTree } from './git.js';
+import { GitError, headCommit, mergeBase, mergeBases, mergeOnto, mergeTree, resolveCommit, resolveTree, SESSION_SNAPSHOT, shortId, snapshotWorktree, stagedTree } from './git.js';
 import { buildChangeSet } from './changeset.js';
 import { latestSession, loadSession, type Session } from './store.js';
 import type { ChangeSet } from './types.js';
@@ -84,21 +84,24 @@ interface Target {
 function againstBase(root: string, base: string, head: string | undefined, headTree: string): Target {
   const baseCommit = resolveCommit(root, base);
   if (!baseCommit) return {};
-  let headCommitId = head ? resolveCommit(root, head) : headCommit(root);
-  if (!headCommitId && head) return {};
-  // A working tree that differs from HEAD becomes a commit object on top of it (no ref points at it).
-  if (!head && (!headCommitId || resolveTree(root, headCommitId) !== headTree)) headCommitId = commitTree(root, headTree, headCommitId);
-  const fork = mergeBase(root, baseCommit, headCommitId!);
+  const headCommitId = head ? resolveCommit(root, head) : headCommit(root);
+  // No commit on this side (an empty repository): nothing to merge with.
+  if (!headCommitId) return {};
+  const fork = mergeBase(root, baseCommit, headCommitId);
   // Unrelated histories: nothing to merge with, so compare with the base as given.
   if (!fork) return {};
-  const merged = mergeTree(root, baseCommit, headCommitId!);
+  // The commits are merged first. Changes in the working tree go on top of that, in a merge
+  // computed in goalposts' store alone, so the snapshot is never read through the repository's.
+  let merged = mergeTree(root, baseCommit, headCommitId);
+  const committed = resolveTree(root, headCommitId);
+  if (merged.kind === 'clean' && !head && committed !== headTree) merged = mergeOnto(root, committed, merged.tree, headTree);
   if (merged.kind === 'clean') return { headTree: merged.tree, merged: true };
   if (merged.kind === 'unsupported') {
-    const bases = mergeBases(root, baseCommit, headCommitId!);
+    const bases = mergeBases(root, baseCommit, headCommitId);
     if (bases.length > 1) {
       throw new GitError(
         `${base} and ${head ?? 'the working tree'} have ${bases.length} merge bases, so comparing with one of them can miss what merging would remove, ` +
-          "and this git can't compute the merge itself (that needs git 2.38 or later). Update git and run the check again.",
+          "and this git can't compute the merge itself (that needs git 2.38, or 2.40 for a working tree). Update git and run the check again.",
       );
     }
   }

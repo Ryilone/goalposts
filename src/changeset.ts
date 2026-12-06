@@ -1,4 +1,4 @@
-import { diffBlobs, diffPatch, diffRaw, isLinkMode, readBlob, readBlobId, readLink, storeFor, type BlobRead, type RawChange, type Store } from './git.js';
+import { comparable, diffBlobs, diffPatch, diffRaw, isLinkMode, readBlob, readBlobId, readLink, type BlobRead, type RawChange, type Store } from './git.js';
 import { parseHunks, splitPatch } from './diff.js';
 import type { ChangeSet, FileChange, FileStatus, Hunk } from './types.js';
 
@@ -74,7 +74,8 @@ function allAdded(text: string): Hunk[] {
 
 export function buildChangeSet(opts: BuildOptions): ChangeSet {
   const { root, baseTree, headTree } = opts;
-  const store = storeFor(root, baseTree, headTree);
+  // With a snapshot on either side, everything is read from goalposts' store (see comparable).
+  const store = comparable(root, baseTree, headTree);
   let entries = diffRaw(root, baseTree, headTree, store);
   if (opts.only) entries = entries.filter((e) => opts.only!(e.path) || (e.oldPath !== undefined && opts.only!(e.oldPath)));
 
