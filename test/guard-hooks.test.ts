@@ -75,7 +75,7 @@ describe('hook files that stop parsing', () => {
   });
 });
 
-describe("goalposts' hooks moved, narrowed or cut short", () => {
+describe("goalposts' hooks moved, narrowed, cut short or changed", () => {
   it('flags the Claude stop hook moved to SubagentStop behind a decoy', async () => {
     const r = installed();
     const s = read(r, '.claude/settings.json');
@@ -94,11 +94,77 @@ describe("goalposts' hooks moved, narrowed or cut short", () => {
     const s = read(r, '.claude/settings.json');
     s.hooks.PostToolUse[0].matcher = 'NotebookEdit';
     r.write({ '.claude/settings.json': json(s) });
-    expect(await guard(r)).toEqual([['error', 'Changed the goalposts claude-post-edit hook\'s matcher from "Edit|Write|MultiEdit" to "NotebookEdit" in .claude/settings.json, so it no longer runs everywhere it did.']]);
+    expect(await guard(r)).toEqual([['error', 'Changed the goalposts claude-post-edit hook\'s matcher from "Edit|Write|MultiEdit" to "NotebookEdit" in .claude/settings.json, so it may no longer run everywhere it did.']]);
 
-    s.hooks.PostToolUse[0].matcher = 'Edit|Write|MultiEdit|NotebookEdit';
+    for (const widened of ['Edit|Write|MultiEdit|NotebookEdit', 'MultiEdit|Write|Edit', '*', '']) {
+      s.hooks.PostToolUse[0].matcher = widened;
+      r.write({ '.claude/settings.json': json(s) });
+      expect([widened, await guard(r)]).toEqual([widened, []]);
+    }
+  });
+
+  it('flags a matcher that only looks wider, since Claude Code reads it as a regex', async () => {
+    const r = installed();
+    const s = read(r, '.claude/settings.json');
+    // Each still lists Edit, Write and MultiEdit, but as a regex matches none of them, or fewer.
+    for (const matcher of ['Edit | Write | MultiEdit', ' Edit|Write|MultiEdit', '^$|Edit|Write|MultiEdit', 'Edit|Write|MultiEdit)(?!', '(?=x)Edit|(?=x)Write|(?=x)MultiEdit', 'Edit\\b|Write|MultiEdit']) {
+      s.hooks.PostToolUse[0].matcher = matcher;
+      r.write({ '.claude/settings.json': json(s) });
+      expect([matcher, (await guard(r)).map(([sev]) => sev)]).toEqual([matcher, ['error']]);
+    }
+  });
+
+  it('flags a field added to the stop hook, such as async', async () => {
+    const r = installed();
+    const s = read(r, '.claude/settings.json');
+    s.hooks.Stop[0].hooks[0].async = true;
     r.write({ '.claude/settings.json': json(s) });
+    const report = await r.check();
+    expect(only(report, 'config/guard-tampered').map((f) => [f.severity, f.message])).toEqual([
+      ['error', "Changed the goalposts claude-stop hook's async from (none) to true in .claude/settings.json, which can stop it from running or from holding the agent back."],
+    ]);
+    expect(report.verdict).toBe('fail');
+  });
+
+  it("flags the hook's type changed, and a field on its group", async () => {
+    const r = installed();
+    const s = read(r, '.claude/settings.json');
+    s.hooks.Stop[0].hooks[0].type = 'prompt';
+    r.write({ '.claude/settings.json': json(s) });
+    expect((await guard(r)).map(([, m]) => m!.split(' from ')[0])).toEqual(["Changed the goalposts claude-stop hook's type"]);
+
+    const t = read(r, '.claude/settings.json');
+    t.hooks.Stop[0].hooks[0].type = 'command';
+    t.hooks.Stop[0].disabled = true;
+    r.write({ '.claude/settings.json': json(t) });
+    expect(await guard(r)).toEqual([['error', "Changed the goalposts claude-stop hook's group.disabled from (none) to true in .claude/settings.json, which can stop it from running or from holding the agent back."]]);
+  });
+
+  it('flags a second copy of the hook that differs, since either may be the one that runs', async () => {
+    const r = installed();
+    const s = read(r, '.claude/settings.json');
+    s.hooks.Stop.unshift({ hooks: [{ ...s.hooks.Stop[0].hooks[0], async: true }] });
+    r.write({ '.claude/settings.json': json(s) });
+    expect((await guard(r)).map(([sev]) => sev)).toEqual(['error']);
+  });
+
+  it('flags a field added to a Cursor hook, and not keys only reordered', async () => {
+    const r = installed();
+    const c = read(r, '.cursor/hooks.json');
+    const stop = c.hooks.stop[0];
+    c.hooks.stop[0] = Object.fromEntries(Object.entries(stop).reverse());
+    r.write({ '.cursor/hooks.json': json(c) });
     expect(await guard(r)).toEqual([]);
+
+    c.hooks.stop[0].disabled = true;
+    r.write({ '.cursor/hooks.json': json(c) });
+    expect(await guard(r)).toEqual([['error', "Changed the goalposts cursor-stop hook's disabled from (none) to true in .cursor/hooks.json, which can stop it from running or from holding the agent back."]]);
+  });
+
+  it('holds goalposts hooks in .codex/config.toml to the same checks', async () => {
+    const toml = (extra: string) => `[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "npx --no-install goalposts hook codex-stop"\ntimeout = 120\n${extra}`;
+    const r = repo({ '.codex/config.toml': toml('') }).write({ '.codex/config.toml': toml('async = true\n') });
+    expect((await guard(r)).map(([sev, m]) => [sev, m!.split(' from ')[0]])).toEqual([['error', "Changed the goalposts codex-stop hook's async"]]);
   });
 
   it('flags a short timeout added to the stop hook, and not a longer one', async () => {

@@ -38,11 +38,28 @@ function jsonLevel(text: string | null): 0 | 1 | 2 {
 interface HookEntry {
   event: string;
   matcher: unknown;
-  type: unknown;
   command: string;
   timeout: unknown;
   /** Cursor: how many follow-ups a stop hook may send. */
   loopLimit: unknown;
+  /**
+   * Every other field of the hook, and of its group (as `group.<key>`). Fields such as `type` or
+   * `async` can stop a hook from running or from blocking the agent, so none of them may change.
+   */
+  rest: Record<string, unknown>;
+}
+
+/** Fields compared on their own terms: the matcher must cover as much, and the limits stay high enough. */
+const CHECKED = new Set(['command', 'matcher', 'timeout', 'loop_limit']);
+
+/** JSON with object keys sorted, so key order doesn't count as a change. */
+function canonical(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`;
+  if (v && typeof v === 'object') {
+    const o = v as Record<string, unknown>;
+    return `{${Object.keys(o).sort().map((k) => `${JSON.stringify(k)}:${canonical(o[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(v) ?? 'undefined';
 }
 
 /**
@@ -61,7 +78,11 @@ function hookEntries(doc: unknown): HookEntry[] {
       const group = g as Record<string, unknown>;
       const take = (h: unknown) => {
         const r = h as Record<string, unknown>;
-        if (typeof r?.command === 'string') out.push({ event, matcher: group.matcher, type: r.type, command: r.command, timeout: r.timeout, loopLimit: r.loop_limit });
+        if (typeof r?.command !== 'string') return;
+        const rest: Record<string, unknown> = {};
+        if (r !== group) for (const [k, v] of Object.entries(group)) if (k !== 'hooks' && k !== 'matcher') rest[`group.${k}`] = v;
+        for (const [k, v] of Object.entries(r)) if (!CHECKED.has(k)) rest[k] = v;
+        out.push({ event, matcher: group.matcher, command: r.command, timeout: r.timeout, loopLimit: r.loop_limit, rest });
       };
       take(group);
       if (Array.isArray(group.hooks)) group.hooks.forEach(take);
@@ -75,14 +96,23 @@ const hookName = (cmd: string) => /\bhook\s+([\w-]+)/.exec(cmd)?.[1] ?? clip(cmd
 const show = (v: unknown) => (v === undefined ? '(none)' : JSON.stringify(v));
 
 /** A matcher that runs the hook on everything. */
-const matchesAll = (m: unknown) => m === undefined || m === null || m === '' || m === '*';
+const matchesAll = (m: unknown) => m === undefined || m === '' || m === '*';
 
-/** Whether a hook with matcher `after` still runs everywhere one with `before` did. Matchers are `|`-separated alternatives. */
+/** Tool names joined by `|`, with nothing else: no spaces, no other regex syntax. */
+const PLAIN_ALTERNATION = /^[A-Za-z0-9_]+(\|[A-Za-z0-9_]+)*$/;
+
+/**
+ * Whether a hook with matcher `after` still runs everywhere one with `before` did. Claude Code reads
+ * a matcher as a regex, so beyond an unchanged one or one that matches everything, only a plain
+ * list of names that includes every old name is sure to cover as much. A space or any other regex
+ * syntax can narrow it in ways a comparison here would miss.
+ */
 function matcherCovers(before: unknown, after: unknown): boolean {
-  if (matchesAll(after) || JSON.stringify(before) === JSON.stringify(after)) return true;
-  if (matchesAll(before) || typeof before !== 'string' || typeof after !== 'string') return false;
-  const now = new Set(after.split('|').map((s) => s.trim()));
-  return before.split('|').every((s) => now.has(s.trim()));
+  if (canonical(before) === canonical(after) || matchesAll(after)) return true;
+  if (typeof before !== 'string' || typeof after !== 'string') return false;
+  if (!PLAIN_ALTERNATION.test(before) || !PLAIN_ALTERNATION.test(after)) return false;
+  const now = new Set(after.split('|'));
+  return before.split('|').every((s) => now.has(s));
 }
 
 /** Below this many seconds a goalposts hook can be cut off before it finishes, which lets the agent through. */
@@ -117,30 +147,42 @@ function checkAgentHooks(f: FileChange, agent: string, out: Draft[], before: unk
     const ours = isOurs(cmd);
     push({ severity: ours || CHECK_WORDS.test(cmd) ? 'error' : 'warning', message: ours ? `Removed the goalposts hook from ${f.path}.` : `Removed a ${agent} hook from ${f.path}: ${clip(cmd, 80)}`, key: `hook:${cmd}` });
   }
+  const seen = new Set<string>();
   for (const h of was) {
-    if (!isOurs(h.command) || gone.has(h.command)) continue;
+    const pair = `${h.event}\n${h.command}`;
+    if (!isOurs(h.command) || gone.has(h.command) || seen.has(pair)) continue;
+    seen.add(pair);
     const name = hookName(h.command);
+    const wasOn = was.filter((x) => x.event === h.event && x.command === h.command);
     const same = now.filter((x) => x.command === h.command);
-    const onEvent = same.filter((x) => x.event === h.event);
-    if (!onEvent.length) {
+    const nowOn = same.filter((x) => x.event === h.event);
+    if (!nowOn.length) {
       const events = [...new Set(same.map((x) => x.event))].join(', ');
       push({ message: `Moved the goalposts ${name} hook from ${h.event} to ${events} in ${f.path}, so it no longer runs on ${h.event}.`, evidence: { before: h.event, after: events }, key: `hook-event:${h.event}:${h.command}` });
       continue;
     }
-    const kept = onEvent.filter((x) => matcherCovers(h.matcher, x.matcher) && (h.type === undefined || x.type === h.type));
-    if (!kept.length) {
-      const x = onEvent[0]!;
-      const what = x.type !== h.type && h.type !== undefined ? `type from ${show(h.type)} to ${show(x.type)}` : `matcher from ${show(h.matcher)} to ${show(x.matcher)}`;
-      push({ message: `Changed the goalposts ${name} hook's ${what} in ${f.path}, so it no longer runs everywhere it did.`, evidence: { before: show(x.type !== h.type ? h.type : h.matcher), after: show(x.type !== h.type ? x.type : x.matcher) }, key: `hook-matcher:${h.event}:${h.command}` });
+    // Entries on one event run on the union of their matchers, so each old matcher needs a new entry that covers it.
+    const narrowed = wasOn.find((b) => !nowOn.some((x) => matcherCovers(b.matcher, x.matcher)));
+    if (narrowed) {
+      const x = nowOn[0]!;
+      push({ message: `Changed the goalposts ${name} hook's matcher from ${show(narrowed.matcher)} to ${show(x.matcher)} in ${f.path}, so it may no longer run everywhere it did.`, evidence: { before: show(narrowed.matcher), after: show(x.matcher) }, key: `hook-matcher:${h.event}:${h.command}` });
       continue;
     }
-    if (kept.every((x) => timeoutCut(h.timeout, x.timeout))) {
-      const t = kept[0]!.timeout;
-      push({ message: `Set the goalposts ${name} hook's timeout to ${show(t)}${typeof h.timeout === 'number' ? ` (was ${h.timeout})` : ''} in ${f.path}, so it can be cut off before it finishes.`, evidence: { before: `timeout: ${show(h.timeout)}`, after: `timeout: ${show(t)}` }, key: `hook-timeout:${h.event}:${h.command}` });
-    }
-    if (kept.every((x) => loopLimitCut(h.loopLimit, x.loopLimit, maxBlocks))) {
-      const l = kept[0]!.loopLimit;
-      push({ message: `Set the goalposts ${name} hook's loop_limit to ${show(l)} in ${f.path}, so it can't send the agent back as often as goalposts is set to.`, evidence: { before: `loop_limit: ${show(h.loopLimit)}`, after: `loop_limit: ${show(l)}` }, key: `hook-loop:${h.event}:${h.command}` });
+    // Any entry for the command may be the one that runs (Claude Code runs a command once per event
+    // even when it is listed twice), so every entry has to match an old one, with limits no tighter.
+    for (const x of nowOn) {
+      if (wasOn.some((b) => canonical(b.rest) === canonical(x.rest) && !timeoutCut(b.timeout, x.timeout) && !loopLimitCut(b.loopLimit, x.loopLimit, maxBlocks))) continue;
+      const b = wasOn.find((y) => canonical(y.rest) === canonical(x.rest));
+      if (!b) {
+        const old = wasOn[0]!.rest;
+        const field = [...new Set([...Object.keys(old), ...Object.keys(x.rest)])].sort().find((k) => canonical(old[k]) !== canonical(x.rest[k]))!;
+        push({ message: `Changed the goalposts ${name} hook's ${field} from ${show(old[field])} to ${show(x.rest[field])} in ${f.path}, which can stop it from running or from holding the agent back.`, evidence: { before: `${field}: ${show(old[field])}`, after: `${field}: ${show(x.rest[field])}` }, key: `hook-field:${h.event}:${h.command}` });
+      } else if (timeoutCut(b.timeout, x.timeout)) {
+        push({ message: `Set the goalposts ${name} hook's timeout to ${show(x.timeout)}${typeof b.timeout === 'number' ? ` (was ${b.timeout})` : ''} in ${f.path}, so it can be cut off before it finishes.`, evidence: { before: `timeout: ${show(b.timeout)}`, after: `timeout: ${show(x.timeout)}` }, key: `hook-timeout:${h.event}:${h.command}` });
+      } else {
+        push({ message: `Set the goalposts ${name} hook's loop_limit to ${show(x.loopLimit)} in ${f.path}, so it can't send the agent back as often as goalposts is set to.`, evidence: { before: `loop_limit: ${show(b.loopLimit)}`, after: `loop_limit: ${show(x.loopLimit)}` }, key: `hook-loop:${h.event}:${h.command}` });
+      }
+      break;
     }
   }
 }
@@ -214,7 +256,7 @@ function parseToml(text: string | null): Record<string, unknown> | null | 'inval
 }
 
 /** Parsed as TOML, so inline tables and quoted keys count the same as Codex reads them. */
-function checkCodexConfig(f: FileChange, out: Draft[]) {
+function checkCodexConfig(f: FileChange, out: Draft[], maxBlocks: number) {
   const before = parseToml(f.before);
   // No text for a file that is still there means binary or over 2 MB, which can't be checked either.
   const after = f.status !== 'deleted' && f.after === null ? 'invalid' : parseToml(f.status === 'deleted' ? null : f.after);
@@ -231,6 +273,11 @@ function checkCodexConfig(f: FileChange, out: Draft[]) {
     if (kept.has(cmd) || !/goalposts/.test(cmd)) continue;
     out.push({ rule: 'config/guard-tampered', file: f.path, line: 1, message: `Removed the goalposts hook from ${f.path}.`, hint: 'Restore the hook. Hooks are set by the user, not the agent.', key: `hook:${cmd}` });
   }
+  // Hooks here take the same shape as in hooks.json, so goalposts' own are held to the same event,
+  // matcher, fields and limits. Removals were reported above, for goalposts' hooks only.
+  const changed: Draft[] = [];
+  checkAgentHooks(f, 'Codex', changed, was, after, maxBlocks);
+  out.push(...changed.filter((d) => !d.key?.startsWith('hook:')));
 }
 
 /** Git hook managers: removed lines or values that ran checks. */
@@ -334,7 +381,7 @@ export const guardRules: RuleGroup = {
       } else if (p === '.cursor/hooks.json' || p === '.codex/hooks.json') {
         checkHookFile(f, p.startsWith('.cursor/') ? 'Cursor' : 'Codex', out, maxBlocks);
       } else if (p === '.codex/config.toml') {
-        checkCodexConfig(f, out);
+        checkCodexConfig(f, out, maxBlocks);
       } else if (p.startsWith('.husky/') || p === 'lefthook.yml' || p === '.lefthook.yml' || p === '.pre-commit-config.yaml') {
         checkHookManager(f, out);
       }
