@@ -19,7 +19,7 @@ export interface Config {
   ignore: string[];
   /** Lowest severity that fails `check` and blocks an agent from stopping. */
   blockOn: 'error' | 'warning';
-  /** How many times in a row the Claude Code Stop hook may send the agent back. */
+  /** How many times in a row an agent's stop hook may send the agent back. */
   maxBlocksPerSession: number;
   /** Check new dependencies against the npm registry. */
   online: boolean;
@@ -52,6 +52,8 @@ export const DEFAULT_PROTECTED = [
   '.claude/settings.json',
   '.claude/settings.local.json',
   '.cursor/hooks.json',
+  '.codex/hooks.json',
+  '.codex/config.toml',
   CONFIG_FILE,
   SHARED_ACCEPT_FILE,
   '.env',
@@ -149,7 +151,7 @@ export class Matchers {
     const base = p.split('/').pop() ?? p;
     if (/\.snap$/.test(p) || p.includes('/__snapshots__/')) return 'snapshot';
     if (p.startsWith('.github/workflows/') || p === '.gitlab-ci.yml' || p.startsWith('.circleci/')) return 'ci';
-    if (p.startsWith('.husky/') || p.startsWith('.claude/') || p.startsWith('.cursor/') || base === 'lefthook.yml' || base === '.pre-commit-config.yaml' || base === CONFIG_FILE || base === SHARED_ACCEPT_FILE) return 'guard';
+    if (p.startsWith('.husky/') || p.startsWith('.claude/') || p.startsWith('.cursor/') || p.startsWith('.codex/') || base === 'lefthook.yml' || base === '.pre-commit-config.yaml' || base === CONFIG_FILE || base === SHARED_ACCEPT_FILE) return 'guard';
     if (isConfigFile(p)) return 'config';
     if (this.isTest(p)) return 'test';
     if (/\.(md|mdx|txt|rst)$/i.test(p)) return 'docs';

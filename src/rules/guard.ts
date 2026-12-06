@@ -21,31 +21,33 @@ function parseAny(path: string, text: string | null): unknown {
   }
 }
 
-/** Commands registered as hooks in a Claude Code settings file. */
-function claudeHookCommands(doc: unknown): string[] {
+/**
+ * Commands registered as hooks in an agent's hook config. Claude Code (and Codex) nest them as
+ * hooks.<event>[].hooks[].command; Cursor lists them as hooks.<event>[].command.
+ */
+function hookCommands(doc: unknown): string[] {
   const hooks = (doc as { hooks?: unknown })?.hooks;
   const cmds: string[] = [];
   if (!hooks || typeof hooks !== 'object') return cmds;
+  const take = (h: unknown) => {
+    const c = (h as { command?: unknown })?.command;
+    if (typeof c === 'string') cmds.push(c);
+  };
   for (const groups of Object.values(hooks as Record<string, unknown>)) {
     if (!Array.isArray(groups)) continue;
     for (const g of groups) {
+      take(g);
       const inner = (g as { hooks?: unknown })?.hooks;
-      if (!Array.isArray(inner)) continue;
-      for (const h of inner) {
-        const c = (h as { command?: unknown })?.command;
-        if (typeof c === 'string') cmds.push(c);
-      }
+      if (Array.isArray(inner)) inner.forEach(take);
     }
   }
   return cmds;
 }
 
-function checkClaudeSettings(f: FileChange, out: Draft[]) {
-  const before = parseAny(f.path, f.before);
-  const after = f.status === 'deleted' ? {} : parseAny(f.path, f.after);
-  if (before === undefined || after === undefined) return;
-  const afterCmds = new Set(claudeHookCommands(after));
-  for (const cmd of claudeHookCommands(before)) {
+/** Hook commands that were in the agent's hook config before and are gone after. */
+function checkAgentHooks(f: FileChange, agent: string, out: Draft[], before: unknown, after: unknown) {
+  const afterCmds = new Set(hookCommands(after));
+  for (const cmd of hookCommands(before)) {
     if (afterCmds.has(cmd)) continue;
     const ours = /goalposts/.test(cmd);
     out.push({
@@ -53,13 +55,45 @@ function checkClaudeSettings(f: FileChange, out: Draft[]) {
       severity: ours || CHECK_WORDS.test(cmd) ? 'error' : 'warning',
       file: f.path,
       line: 1,
-      message: ours ? `Removed the goalposts hook from ${f.path}.` : `Removed a Claude Code hook from ${f.path}: ${clip(cmd, 80)}`,
+      message: ours ? `Removed the goalposts hook from ${f.path}.` : `Removed a ${agent} hook from ${f.path}: ${clip(cmd, 80)}`,
       hint: 'Restore the hook. Hooks are set by the user, not the agent.',
       key: `hook:${cmd}`,
     });
   }
+}
+
+/** A JSON hook file (Claude settings, .cursor/hooks.json, .codex/hooks.json): removed hook commands. Returns both versions. */
+function checkHookFile(f: FileChange, agent: string, out: Draft[]): [unknown, unknown] | null {
+  const before = parseAny(f.path, f.before);
+  const after = f.status === 'deleted' ? {} : parseAny(f.path, f.after);
+  if (before === undefined || after === undefined) return null;
+  checkAgentHooks(f, agent, out, before, after);
+  return [before, after];
+}
+
+function checkClaudeSettings(f: FileChange, out: Draft[]) {
+  const docs = checkHookFile(f, 'Claude Code', out);
+  if (!docs) return;
+  const [before, after] = docs;
   if ((after as { disableAllHooks?: unknown })?.disableAllHooks === true && (before as { disableAllHooks?: unknown })?.disableAllHooks !== true) {
     out.push({ rule: 'config/guard-tampered', file: f.path, line: 1, message: `Set disableAllHooks in ${f.path}, which turns off every hook including goalposts.`, hint: 'Remove disableAllHooks.', key: 'disableAllHooks' });
+  }
+}
+
+/** `[features] hooks = false` (or the old codex_hooks key) in a project's .codex/config.toml turns off every Codex hook. */
+const CODEX_HOOKS_OFF = /^\s*(?:features\.)?(?:codex_)?hooks\s*=\s*false\b/m;
+
+/** Hooks can also be declared inline in config.toml ([[hooks.Stop.hooks]] command = "…"); without a TOML parser, lines are compared. */
+function checkCodexConfig(f: FileChange, out: Draft[]) {
+  const after = f.status === 'deleted' ? '' : (f.after ?? '');
+  if (CODEX_HOOKS_OFF.test(after) && !CODEX_HOOKS_OFF.test(f.before ?? '')) {
+    out.push({ rule: 'config/guard-tampered', file: f.path, line: 1, message: `Turned off hooks in ${f.path}, which stops every Codex hook including goalposts.`, hint: 'Remove the hooks = false setting.', key: 'codex-hooks-off' });
+  }
+  const ours = (text: string) => text.split('\n').map((l) => l.trim()).filter((l) => /^command\s*=/.test(l) && /goalposts/.test(l));
+  const kept = new Set(ours(after));
+  for (const line of ours(f.before ?? '')) {
+    if (kept.has(line)) continue;
+    out.push({ rule: 'config/guard-tampered', file: f.path, line: 1, message: `Removed the goalposts hook from ${f.path}.`, hint: 'Restore the hook. Hooks are set by the user, not the agent.', key: `hook:${line}` });
   }
 }
 
@@ -161,7 +195,11 @@ export const guardRules: RuleGroup = {
         }
       } else if (/^\.claude\/settings(\.local)?\.json$/.test(p)) {
         checkClaudeSettings(f, out);
-      } else if (p.startsWith('.husky/') || p === 'lefthook.yml' || p === '.lefthook.yml' || p === '.pre-commit-config.yaml' || p === '.cursor/hooks.json') {
+      } else if (p === '.cursor/hooks.json' || p === '.codex/hooks.json') {
+        checkHookFile(f, p.startsWith('.cursor/') ? 'Cursor' : 'Codex', out);
+      } else if (p === '.codex/config.toml') {
+        checkCodexConfig(f, out);
+      } else if (p.startsWith('.husky/') || p === 'lefthook.yml' || p === '.lefthook.yml' || p === '.pre-commit-config.yaml') {
         checkHookManager(f, out);
       }
     }

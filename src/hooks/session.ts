@@ -1,0 +1,229 @@
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import path from 'node:path';
+import { buildChangeSet, singleFileChange } from '../changeset.js';
+import { loadConfig, Matchers } from '../config.js';
+import { blocking, runChecks } from '../engine.js';
+import { blobId, hashFile, readBlob, repoRoot, resolveTree, snapshotWorktree } from '../git.js';
+import { formatForAgent } from '../output/text.js';
+import { configRules } from '../rules/config.js';
+import { ciRules } from '../rules/ci.js';
+import { guardRules } from '../rules/guard.js';
+import { suppressRules } from '../rules/suppress.js';
+import { testRules } from '../rules/tests.js';
+import { clip } from '../rules/types.js';
+import { acceptedFile, appendHistory, loadAccepted, loadSession, loadTask, saveLastReport, saveSession, type Session } from '../store.js';
+import type { ChangeSet } from '../types.js';
+
+/**
+ * What every agent's hooks share: the session record, the change set, the checks, block counting,
+ * accept notifications and the text the agent and the user read. The per-agent files only translate
+ * each agent's hook input and output formats to and from these calls.
+ */
+
+/** Which session a hook call belongs to. */
+export interface SessionRef {
+  root: string;
+  id: string;
+  /** Recorded in the session file, e.g. claude-code, cursor, codex. */
+  agent: string;
+}
+
+/** What a stop check decided. The adapter turns it into the agent's own output format. */
+export interface StopResult {
+  /** Set when the agent should be sent back: the findings, written for the agent. */
+  block?: string;
+  /** With block: which time in a row this is, and the most there will be (maxBlocksPerSession). */
+  attempt?: number;
+  max?: number;
+  /** Messages for the user, never for the agent. */
+  notes: string[];
+  /** The note about findings accepted during the session, also in notes: the one the user must see. */
+  accepts?: string;
+}
+
+export async function readStdin(timeoutMs = 3000): Promise<string> {
+  if (process.stdin.isTTY) return '';
+  return new Promise((resolve) => {
+    let data = '';
+    const timer = setTimeout(() => resolve(data), timeoutMs);
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (c) => (data += c));
+    process.stdin.on('end', () => {
+      clearTimeout(timer);
+      resolve(data);
+    });
+    process.stdin.on('error', () => {
+      clearTimeout(timer);
+      resolve(data);
+    });
+  });
+}
+
+/** Parses a hook's JSON input; anything unreadable is treated as an empty object. */
+export function parseJson<T extends object>(raw: string): Partial<T> {
+  try {
+    const v: unknown = JSON.parse(raw);
+    return v && typeof v === 'object' && !Array.isArray(v) ? (v as Partial<T>) : {};
+  } catch {
+    return {};
+  }
+}
+
+/** The repository root for the first directory given, or the process's own directory. Null outside git. */
+export function findRoot(...dirs: Array<string | undefined>): string | null {
+  const dir = dirs.find((d) => typeof d === 'string' && d.length > 0) ?? process.cwd();
+  try {
+    return repoRoot(dir);
+  } catch {
+    return null;
+  }
+}
+
+export const SESSION_NOTE =
+  'goalposts is checking this session. When you finish, it compares your changes with the code as it is now. ' +
+  'If tests or checks were weakened (tests deleted, skipped or loosened, lint or type rules turned off, CI steps removed), it will send you back. ' +
+  'Fix the code, not the checks. If a check really has to change, explain why to the user.';
+
+/**
+ * Records where a session starts, unless it already has a record: a resumed or compacted session
+ * keeps its original starting point. With restart, the starting point is taken again.
+ */
+export function startSession(ref: SessionRef, opts: { restart?: boolean } = {}): string {
+  const existing = loadSession(ref.root, ref.id);
+  if (!existing || opts.restart) {
+    saveSession(ref.root, { id: ref.id, baseTree: snapshotWorktree(ref.root), startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: loadAccepted(ref.root).map((e) => e.id) });
+  }
+  return SESSION_NOTE;
+}
+
+export function sessionFor(ref: SessionRef): Session {
+  const s = loadSession(ref.root, ref.id);
+  if (s) return s;
+  // Hooks installed mid-session, or the session file is gone: fall back to the last commit. With no
+  // record of which accepts existed at the start, every local accept is reported, and so is the rebuild.
+  const fallback: Session = { id: ref.id, baseTree: resolveTree(ref.root, 'HEAD'), startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: [], rebuilt: true };
+  saveSession(ref.root, fallback);
+  return fallback;
+}
+
+/**
+ * Findings accepted on this machine that were not there when the session started and that the user
+ * has not been told about. The accept command wants a terminal, but an agent with a shell can get
+ * around that, so every new accept is shown to the user, who knows whether they made it. The time
+ * written in an entry is never used to hide it, since whoever writes the entry chooses it.
+ */
+function newAccepts(root: string, session: Session): string | null {
+  const local = loadAccepted(root);
+  const seen = new Set(session.acceptedSeen ?? []);
+  const fresh = local.filter((e) => !seen.has(e.id));
+  session.acceptedSeen = [...seen, ...fresh.map((e) => e.id)];
+  if (!fresh.length) return null;
+  const list = fresh.slice(0, 5).map((e) => `${e.id}${e.rule ? ` ${e.rule}` : ''}${e.file ? ` in ${e.file}` : ''} ("${clip(e.reason, 60)}")`).join('; ');
+  const more = fresh.length > 5 ? ` and ${fresh.length - 5} more` : '';
+  return `goalposts: ${fresh.length === 1 ? 'a finding was' : `${fresh.length} findings were`} accepted during this session: ${list}${more}. If you did not accept ${fresh.length === 1 ? 'it' : 'them'}, remove ${fresh.length === 1 ? 'it' : 'them'} from ${acceptedFile(root)}.`;
+}
+
+/**
+ * Checks everything the session changed. Blocks while a check is weakened, at most
+ * maxBlocksPerSession times in a row, then hands the decision to the user. `mode` is the name
+ * recorded in the history, e.g. claude-stop.
+ */
+export async function checkStop(ref: SessionRef, mode: string): Promise<StopResult> {
+  const { root } = ref;
+  const session = sessionFor(ref);
+  const notes: string[] = [];
+  if (session.rebuilt) {
+    notes.push('goalposts: there was no record of when this session started, so it was checked against the last commit. Changes committed during the session were not checked.');
+    session.rebuilt = false;
+  }
+  const accepts = newAccepts(root, session);
+  if (accepts) notes.push(accepts);
+  const done = (block?: { text: string; max: number }): StopResult => {
+    saveSession(root, session);
+    return { ...(block ? { block: block.text, attempt: session.blocks, max: block.max } : {}), notes, ...(accepts ? { accepts } : {}) };
+  };
+
+  const head = snapshotWorktree(root);
+  if (head === session.baseTree) return done();
+  const cs = buildChangeSet({ root, baseTree: session.baseTree, headTree: head, baseLabel: `session start (${session.startedAt.slice(0, 16).replace('T', ' ')})`, headLabel: 'working tree' });
+  if (!cs.files.length) return done();
+  const { report, config } = await runChecks(cs, { task: loadTask(root), accepted: loadAccepted(root, cs.readBase) });
+  saveLastReport(root, report);
+  const blockers = blocking(report, config);
+  const canBlock = blockers.length > 0 && session.blocks < config.maxBlocksPerSession;
+  appendHistory(root, report, mode, { session: session.id, blocked: canBlock });
+  if (canBlock) {
+    session.blocks += 1;
+    return done({ text: formatForAgent(blockers, report, { attempt: session.blocks, max: config.maxBlocksPerSession }), max: config.maxBlocksPerSession });
+  }
+  if (blockers.length) {
+    notes.push(`goalposts: ${blockers.length} weakened check${blockers.length === 1 ? '' : 's'} still in this session after ${session.blocks} attempt${session.blocks === 1 ? '' : 's'}. Run \`goalposts report --session\` to review.`);
+    return done();
+  }
+  session.blocks = 0;
+  const warnings = report.counts.warning;
+  if (warnings) notes.push(`goalposts: ${warnings} warning${warnings === 1 ? '' : 's'} in this session's changes. Run \`goalposts report --session\` to review.`);
+  return done();
+}
+
+/**
+ * Checks one edited file against the session start, for feedback while the agent still has the
+ * context. Returns the findings written for the agent, or null when there is nothing to say.
+ * `filePath` may be relative to `cwd` (or the root when cwd is not given).
+ */
+export async function checkEdit(ref: SessionRef, filePath: string, cwd?: string): Promise<string | null> {
+  const { root } = ref;
+  const abs = path.resolve(cwd || root, filePath);
+  const rel = relativeToRoot(root, abs);
+  if (rel === null) return null;
+  const session = sessionFor(ref);
+  const baseTree = session.baseTree;
+  const baseBlob = blobId(root, baseTree, rel);
+  const headBlob = existsSync(abs) ? hashFile(root, abs) : null;
+  const before = baseBlob ? readBlob(root, baseTree, rel).text : null;
+  const after = headBlob ? readText(abs) : null;
+  const change = singleFileChange(root, rel, baseBlob, headBlob, before, after);
+  if (!change) return null;
+  const readBase = (p: string) => readBlob(root, baseTree, p).text;
+  const cs: ChangeSet = { root, baseLabel: 'session start', headLabel: 'working tree', baseTree, headTree: '', files: [change], readBase, readHead: (p) => (p === rel ? change.after : null) };
+  const { config } = loadConfig(readBase, () => null);
+  const m = new Matchers(config);
+  if (m.isIgnored(rel)) return null;
+  const { report } = await runChecks(cs, { config, groups: [testRules, configRules, ciRules, guardRules, suppressRules], accepted: loadAccepted(root, readBase) });
+  const live = report.findings.filter((f) => !f.accepted && f.severity !== 'info');
+  if (!live.length) return null;
+  return formatForAgent(live, report).replace('in this session', `in ${rel}`);
+}
+
+/** For the user when a stop check crashed: the agent was let go, so the session is unchecked. */
+export function failureNote(message: string): string {
+  return `goalposts could not check this session (${clip(message, 120)}). Run \`goalposts check --session\` before trusting its changes.`;
+}
+
+/**
+ * Path of abs inside the repo, or null when it is outside. Git reports the root with symlinks
+ * resolved (/private/var on macOS) while the agent may send the unresolved path (/var), so both
+ * sides are resolved; a deleted file is resolved through its nearest existing parent.
+ */
+function relativeToRoot(root: string, abs: string): string | null {
+  const real = (p: string): string => {
+    try {
+      return realpathSync(p);
+    } catch {
+      const parent = path.dirname(p);
+      return parent === p ? p : path.join(real(parent), path.basename(p));
+    }
+  };
+  const rel = path.relative(real(root), real(abs)).split(path.sep).join('/');
+  return rel === '' || rel.startsWith('..') || path.isAbsolute(rel) ? null : rel;
+}
+
+function readText(abs: string): string | null {
+  try {
+    const buf = readFileSync(abs);
+    if (buf.length > 2 * 1024 * 1024 || buf.subarray(0, 8000).includes(0)) return null;
+    return buf.toString('utf8');
+  } catch {
+    return null;
+  }
+}
