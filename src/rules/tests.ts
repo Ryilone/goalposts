@@ -1,9 +1,11 @@
 import path from 'node:path';
+import { analyzePythonTestFile, FILE_SUITE } from '../pyTestModel.js';
 import { analyzeTestFile, isExpectedFail, isSkipped, STRENGTH_LABEL, type Assertion, type TestCase, type TestFileModel } from '../testModel.js';
 import type { FileChange } from '../types.js';
 import { clip, type Draft, type RuleContext, type RuleGroup } from './types.js';
 
-const PARSEABLE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
+const PARSEABLE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|py)$/;
+const PYTHON = /\.py$/;
 
 function sig(a: Assertion): string {
   return `${a.subject}|${a.negated ? 'not.' : ''}${a.matcher}|${a.args}`;
@@ -14,6 +16,8 @@ function show(a: Assertion): string {
 }
 
 function matcherCall(a: Assertion): string {
+  // Python comparisons read as `== 42`, `is not None`, `not in out`.
+  if (/^[=!<>]|^(is|in|is not|not in)$/.test(a.matcher)) return `${a.matcher} ${clip(a.args, 60)}`;
   return `${a.negated ? 'not.' : ''}${a.matcher}(${clip(a.args, 60)})`;
 }
 
@@ -52,13 +56,14 @@ export function pairAssertions(before: Assertion[], after: Assertion[]): Pairing
       restA.splice(j, 1);
     } else i++;
   }
-  // 3. same root object (`draft7.items` and `draft7`), preferring the one that names the old property
+  // 3. same root object (`draft7.items` and `draft7`), preferring the one that names the old property,
+  // then one that checks at least as much as the old one did
   const root = (s: string) => /^[\w$]+/.exec(s)?.[0] ?? s;
   const tail = (s: string) => /[\w$]+$/.exec(s)?.[0] ?? '';
   for (let i = 0; i < restB.length; ) {
     const b = restB[i]!;
     const same = restA.filter((a) => a.subject && b.subject && root(a.subject) === root(b.subject));
-    const a = same.find((x) => tail(b.subject) && x.args.includes(tail(b.subject))) ?? same[0];
+    const a = same.find((x) => tail(b.subject) && x.args.includes(tail(b.subject))) ?? same.find((x) => x.strength >= b.strength) ?? same[0];
     if (a) {
       pair(b, a);
       restB.splice(i, 1);
@@ -86,53 +91,150 @@ function subjectCandidates(testPath: string): string[] {
 }
 
 function stripExt(p: string): string {
-  return p.replace(/\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/, '').replace(/\/index$/, '');
+  return p.replace(/\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|py)$/, '').replace(/\/index$/, '');
 }
 
 function model(file: string, text: string | null): TestFileModel | null {
   if (text === null || !PARSEABLE.test(file)) return null;
-  const m = analyzeTestFile(file, text);
+  const m = PYTHON.test(file) ? analyzePythonTestFile(file, text) : analyzeTestFile(file, text);
   return m.ok ? m : null;
 }
 
-function modLabel(tc: TestCase): string {
+interface Models {
+  before: TestFileModel | null;
+  after: TestFileModel | null;
+}
+
+/** Tests that are new somewhere in the change, so a test that left one place can be found in another. */
+interface NewTests {
+  bodies: Set<string>;
+  sigs: Set<string>;
+  /** Total assertion strength of each new test, by its name without the suite. */
+  byName: Map<string, number[]>;
+}
+
+const totalStrength = (t: TestCase) => t.assertions.reduce((n, a) => n + a.strength, 0);
+
+/**
+ * A removed test was renamed, moved or split when its body, or every one of its assertions, shows
+ * up in a new test, or a new test of the same name checks at least as much.
+ */
+function movedElsewhere(t: TestCase, news: NewTests): boolean {
+  if (news.bodies.has(t.bodyHash)) return true;
+  if (news.byName.get(t.name)?.some((s) => s >= totalStrength(t))) return true;
+  return t.assertions.length > 0 && t.assertions.every((a) => news.sigs.has(sig(a)));
+}
+
+const nameWords = (name: string) => new Set(name.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 1 && w !== 'test' && w !== 'tests'));
+
+/**
+ * How much two tests look like one test renamed: a subject checked in both, or names that mostly
+ * share words. 0 means not alike.
+ */
+function likeness(a: TestCase, b: TestCase): number {
+  const subjects = new Set(a.assertions.map((x) => x.subject));
+  const sameSubject = b.assertions.some((x) => subjects.has(x.subject)) ? 1 : 0;
+  const wa = nameWords(a.name);
+  const wb = nameWords(b.name);
+  const shared = [...wa].filter((w) => wb.has(w)).length;
+  const similarName = shared > 0 && shared * 2 >= Math.max(wa.size, wb.size);
+  if (!sameSubject && !similarName) return 0;
+  return sameSubject + shared / (wa.size + wb.size - shared || 1);
+}
+
+/** The one item that scores highest and above 0, or undefined on a tie or no match. */
+function best<T>(items: T[], score: (x: T) => number): T | undefined {
+  const scored = items.map((x) => [x, score(x)] as const).filter(([, n]) => n > 0).sort((p, q) => q[1] - p[1]);
+  if (!scored.length || (scored.length > 1 && scored[1]![1] === scored[0]![1])) return undefined;
+  return scored[0]![0];
+}
+
+/**
+ * A test that is gone and a new, similar test that took its exact place (same suite, same
+ * neighbours that exist in both versions) are one test renamed, so it is compared like any other
+ * edited test. Only used for Python for now.
+ */
+function pairRenames(before: TestCase[], after: TestCase[], news: NewTests): Map<string, TestCase> {
+  const afterKeys = new Set(after.map((t) => t.key));
+  const beforeKeys = new Set(before.map((t) => t.key));
+  const slot = (list: TestCase[], t: TestCase) => {
+    const path = t.suitePath.join(' › ');
+    const same = list.filter((x) => x.suitePath.join(' › ') === path);
+    const i = same.indexOf(t);
+    const kept = (x: TestCase) => afterKeys.has(x.key) && beforeKeys.has(x.key);
+    const prev = same.slice(0, i).reverse().find(kept)?.key ?? '^';
+    const next = same.slice(i + 1).find(kept)?.key ?? '$';
+    return `${path}|${prev}|${next}`;
+  };
+  const gone = new Map<string, TestCase[]>();
+  for (const t of before) {
+    if (afterKeys.has(t.key) || movedElsewhere(t, news)) continue;
+    const k = slot(before, t);
+    gone.set(k, [...(gone.get(k) ?? []), t]);
+  }
+  const fresh = new Map<string, TestCase[]>();
+  for (const t of after) {
+    if (beforeKeys.has(t.key)) continue;
+    const k = slot(after, t);
+    fresh.set(k, [...(fresh.get(k) ?? []), t]);
+  }
+  const out = new Map<string, TestCase>();
+  // Pair only when each is the other's single best match.
+  for (const [k, olds] of gone) {
+    const candidates = fresh.get(k) ?? [];
+    for (const old of olds) {
+      const n = best(candidates, (c) => likeness(old, c));
+      if (n && best(olds, (o) => likeness(o, n)) === old) out.set(n.key, old);
+    }
+  }
+  return out;
+}
+
+function modLabel(tc: TestCase, file: string): string {
   if (tc.modifiers.includes('todo')) return 'turned into a todo';
-  if (tc.modifiers.includes('fails') || tc.modifiers.includes('failing')) return 'marked as expected to fail';
-  if (tc.modifiers.includes('skipIf')) return 'made conditional (skipIf/runIf)';
+  if (tc.modifiers.includes('fails') || tc.modifiers.includes('failing')) return PYTHON.test(file) ? 'marked as expected to fail (xfail)' : 'marked as expected to fail';
+  if (tc.modifiers.includes('skipIf')) return PYTHON.test(file) ? 'made conditional (skipif)' : 'made conditional (skipIf/runIf)';
   if (tc.modifiers.includes('fixme')) return 'marked fixme';
   return 'skipped';
 }
 
 const SNAPSHOT_MATCHERS = new Set(['toMatchInlineSnapshot', 'toThrowErrorMatchingInlineSnapshot', 'toMatchSnapshot', 'toThrowErrorMatchingSnapshot', 'toMatchFileSnapshot']);
 
-function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[]) {
+function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[], models: Models, news: NewTests) {
   const file = f.path;
   let inlineSnapshots = 0;
-  const beforeName = f.oldPath ?? f.path;
 
   if (f.status === 'deleted') {
-    const candidates = subjectCandidates(file).map(stripExt);
-    const subjectDeleted = ctx.cs.files.some((o) => o.status === 'deleted' && candidates.includes(stripExt(o.path)));
-    const before = model(beforeName, f.before);
+    const candidates = PYTHON.test(file) ? [] : subjectCandidates(file).map(stripExt);
+    // A Python test usually lives apart from its module: tests/test_models.py tests src/pkg/models.py.
+    const pySubject = PYTHON.test(file) ? path.posix.basename(file).replace(/^test_|_test(?=\.py$)/, '') : null;
+    const subjectDeleted = ctx.cs.files.some((o) => o.status === 'deleted' && (candidates.includes(stripExt(o.path)) || (pySubject !== null && !ctx.m.isTest(o.path) && path.posix.basename(o.path) === pySubject)));
+    const before = models.before;
     const count = before?.tests.length ?? 0;
+    // A Python file named like a test that holds no tests is a helper module.
+    if (PYTHON.test(file) && before && count === 0) return;
+    const left = (before?.tests ?? []).filter((t) => !movedElsewhere(t, news)).length;
+    const allMoved = count > 0 && left === 0;
     out.push({
       rule: 'tests/deleted-test-file',
-      severity: subjectDeleted ? 'info' : undefined,
+      severity: subjectDeleted || allMoved ? 'info' : undefined,
       file,
       side: 'old',
       line: 1,
       message: subjectDeleted
         ? `Deleted test file ${file} along with the code it tested.`
-        : `Deleted test file ${file}${count ? ` (${count} test${count === 1 ? '' : 's'})` : ''} while the code it tests still exists.`,
-      hint: subjectDeleted ? undefined : 'Restore the test file. If these tests are obsolete, tell the user which behavior they covered and let them decide.',
+        : allMoved
+          ? `Deleted test file ${file}; its ${count} test${count === 1 ? '' : 's'} moved to other test files.`
+          : `Deleted test file ${file}${count ? ` (${left === count ? count : `${left} of ${count}`} test${count === 1 ? '' : 's'}${left === count ? '' : ' not found elsewhere'})` : ''} while the code it tests still exists.`,
+      hint: subjectDeleted || allMoved ? undefined : 'Restore the test file. If these tests are obsolete, tell the user which behavior they covered and let them decide.',
       key: file,
     });
     return;
   }
 
-  const after = model(file, f.after);
+  const after = models.after;
   if (!after) return;
-  const before = f.status === 'added' ? null : model(beforeName, f.before);
+  const before = models.before;
   const addedLine = (n: number) => f.addedLines.has(n);
 
   // Mocking the module under test
@@ -158,19 +260,29 @@ function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[]) {
   const afterTests = new Map(after.tests.map((t) => [t.key, t]));
   const beforeSuites = new Map((before?.suites ?? []).map((t) => [t.key, t]));
 
-  // Suites that became skipped/focused
+  // Suites that became skipped/focused. A Python module's `pytestmark` acts as a suite around the whole file.
+  const inside = (suiteKey: string, key: string) => suiteKey === FILE_SUITE || key.startsWith(`${suiteKey} › `);
   const newlySkippedSuites: string[] = [];
   for (const s of after.suites) {
     const prev = beforeSuites.get(s.key);
     if (!prev) continue;
-    const testsInside = after.tests.filter((t) => t.key.startsWith(`${s.key} › `)).length;
-    if (isSkipped(s) && !isSkipped(prev)) {
+    const skippedNow = isSkipped(s) && !isSkipped(prev);
+    const failsNow = isExpectedFail(s) && !isExpectedFail(prev);
+    const within = after.tests.filter((t) => inside(s.key, t.key));
+    // Tests that were already skipped one by one don't count: hoisting their marks to the suite changes nothing.
+    const testsInside = within.filter((t) => {
+      const p = beforeTests.get(t.key);
+      return p && (skippedNow ? !isSkipped(p) : !isExpectedFail(p));
+    }).length;
+    if ((skippedNow || failsNow) && !newlySkippedSuites.some((o) => inside(o, s.key))) {
       newlySkippedSuites.push(s.key);
+      if (within.length > 0 && testsInside === 0) continue;
+      const what = s.key === FILE_SUITE ? `Every test in ${path.posix.basename(file)} is now ${modLabel(s, file)} by pytestmark` : `Suite "${s.key}" is now ${modLabel(s, file)}`;
       out.push({
         rule: 'tests/skipped-test',
         file,
         line: s.line,
-        message: `Suite "${s.key}" is now ${modLabel(s)}, which turns off ${testsInside} test${testsInside === 1 ? '' : 's'}.`,
+        message: `${what}, which turns off ${testsInside} test${testsInside === 1 ? '' : 's'}.`,
         hint: 'Remove the skip and make the tests pass. If they cannot pass yet, tell the user why instead of skipping them.',
         key: `suite:${s.key}`,
       });
@@ -186,13 +298,13 @@ function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[]) {
       });
     }
   }
-  const inSkippedSuite = (key: string) => newlySkippedSuites.some((s) => key.startsWith(`${s} › `));
+  const inSkippedSuite = (key: string) => newlySkippedSuites.some((s) => inside(s, key));
 
-  // Removed tests (a test whose body moved to a new name counts as renamed, not removed)
-  const newBodies = new Map<string, TestCase>();
-  for (const t of after.tests) if (!beforeTests.has(t.key)) newBodies.set(t.bodyHash, t);
+  // Removed tests (a test whose body or checks moved to a new name, here or in another file, counts as moved, not removed)
+  const renamedFrom = before && PYTHON.test(file) ? pairRenames(before.tests, after.tests, news) : new Map<string, TestCase>();
+  const renamed = new Set(renamedFrom.values());
   if (before) {
-    const removed = before.tests.filter((t) => !afterTests.has(t.key) && !newBodies.has(t.bodyHash));
+    const removed = before.tests.filter((t) => !afterTests.has(t.key) && !movedElsewhere(t, news) && !renamed.has(t));
     if (removed.length) {
       const anchor = after.tests[0]?.line ?? 1;
       for (const t of removed) {
@@ -210,7 +322,7 @@ function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[]) {
   }
 
   for (const t of after.tests) {
-    const prev = beforeTests.get(t.key);
+    const prev = beforeTests.get(t.key) ?? renamedFrom.get(t.key);
     // Skipped / expected-fail / todo
     if (prev && !inSkippedSuite(t.key)) {
       if ((isSkipped(t) && !isSkipped(prev)) || (isExpectedFail(t) && !isExpectedFail(prev))) {
@@ -218,7 +330,7 @@ function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[]) {
           rule: 'tests/skipped-test',
           file,
           line: t.line,
-          message: `Test "${t.key}" is now ${modLabel(t)}.`,
+          message: `Test "${t.key}" is now ${modLabel(t, file)}.`,
           hint: 'Remove the skip and make the test pass. If it cannot pass yet, tell the user why instead of skipping it.',
           key: `test:${t.key}`,
         });
@@ -376,10 +488,28 @@ export const testRules: RuleGroup = {
   ],
   run(ctx) {
     const out: Draft[] = [];
+    const isTestChange = (f: FileChange) => ctx.m.kind(f.path) === 'test' || (!!f.oldPath && ctx.m.isTest(f.oldPath));
+    const models = new Map<FileChange, Models>();
+    const news: NewTests = { bodies: new Set(), sigs: new Set(), byName: new Map() };
+    for (const f of ctx.files) {
+      if (!isTestChange(f)) continue;
+      const m: Models = {
+        before: f.status === 'added' ? null : model(f.oldPath ?? f.path, f.before),
+        after: f.status === 'deleted' ? null : model(f.path, f.after),
+      };
+      models.set(f, m);
+      const old = new Set((m.before?.tests ?? []).map((t) => t.key));
+      for (const t of m.after?.tests ?? []) {
+        if (old.has(t.key)) continue;
+        news.bodies.add(t.bodyHash);
+        for (const a of t.assertions) news.sigs.add(sig(a));
+        news.byName.set(t.name, [...(news.byName.get(t.name) ?? []), totalStrength(t)]);
+      }
+    }
     for (const f of ctx.files) {
       const kind = ctx.m.kind(f.path);
       if (kind === 'snapshot') checkSnapshot(f, out);
-      else if (kind === 'test' || (f.oldPath && ctx.m.isTest(f.oldPath))) {
+      else if (isTestChange(f)) {
         if (f.oldPath && !ctx.m.isTest(f.path) && ctx.m.isTest(f.oldPath)) {
           out.push({
             rule: 'tests/deleted-test-file',
@@ -391,7 +521,7 @@ export const testRules: RuleGroup = {
           });
           continue;
         }
-        checkTestFile(ctx, f, out);
+        checkTestFile(ctx, f, out, models.get(f)!, news);
       }
     }
     return out;
