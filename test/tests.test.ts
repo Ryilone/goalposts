@@ -97,6 +97,16 @@ describe('test rules', () => {
       .check();
     expect(rules(report)).toEqual(expect.arrayContaining(['tests/swallowed-failure', 'tests/tautological-assertion']));
   });
+
+  it('does not count an error kept in the catch and checked after it as swallowed', async () => {
+    const kept = (check: string) =>
+      edit("    expect(() => parseDate('tomorrow')).toThrow('invalid date');", `    let thrown: unknown;\n    try { parseDate('tomorrow'); } catch (e) { thrown = e; }\n    ${check}`);
+    const checked = await start().write({ 'src/date.test.ts': kept("expect(String(thrown)).toContain('invalid date');") }).check();
+    expect(only(checked, 'tests/swallowed-failure')).toEqual([]);
+    // Kept, but what is checked afterwards is something else.
+    const unchecked = await start().write({ 'src/date.test.ts': kept("expect(parseDate('2024-01-01')).toBeTruthy();") }).check();
+    expect(only(unchecked, 'tests/swallowed-failure')).toHaveLength(1);
+  });
 });
 
 describe('test rules on real-world shapes', () => {

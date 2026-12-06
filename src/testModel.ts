@@ -237,6 +237,37 @@ function collectBody(sf: ts.SourceFile, fn: ts.FunctionLikeDeclaration): Collect
   const firstParam = fn.parameters[0];
   const tName = firstParam && ts.isIdentifier(firstParam.name) ? firstParam.name.text : null;
   const consumed = new Set<ts.Node>();
+  /**
+   * `catch (e) { thrown = e; }` and then an assertion on `thrown` after the try: the error is kept
+   * and checked, not swallowed. Read from the syntax tree, so a long file costs one pass.
+   */
+  const keptAndChecked = (t: ts.TryStatement): boolean => {
+    const caught = t.catchClause?.variableDeclaration?.name;
+    if (!caught || !ts.isIdentifier(caught) || !fn.body) return false;
+    const kept = new Set<string>();
+    const findKept = (n: ts.Node): void => {
+      if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(n.left) && ts.isIdentifier(n.right) && n.right.text === caught.text) kept.add(n.left.text);
+      ts.forEachChild(n, findKept);
+    };
+    findKept(t.catchClause!.block);
+    if (!kept.size) return false;
+    const mentions = (n: ts.Node): boolean => (ts.isIdentifier(n) && kept.has(n.text)) || (ts.forEachChild(n, (c) => mentions(c) || undefined) ?? false);
+    const calleeRoot = (e: ts.Expression): string | null => {
+      while (ts.isPropertyAccessExpression(e) || ts.isCallExpression(e)) e = e.expression;
+      return ts.isIdentifier(e) ? e.text : null;
+    };
+    let checked = false;
+    const look = (n: ts.Node): void => {
+      if (checked || n.getEnd() <= t.getEnd()) return;
+      if (n.getStart(sf) >= t.getEnd() && ts.isCallExpression(n) && /^(?:expect|assert)$/.test(calleeRoot(n.expression) ?? '') && n.arguments.some(mentions)) {
+        checked = true;
+        return;
+      }
+      ts.forEachChild(n, look);
+    };
+    look(fn.body);
+    return checked;
+  };
 
   const push = (node: ts.Node, subject: string, matcher: string, negated: boolean, argNodes: readonly ts.Expression[]) => {
     const args = normalize(argNodes.map((a) => a.getText(sf)).join(','));
@@ -303,7 +334,7 @@ function collectBody(sf: ts.SourceFile, fn: ts.FunctionLikeDeclaration): Collect
     }
     if (ts.isTryStatement(node) && node.catchClause) {
       const catchText = node.catchClause.block.getText(sf);
-      if (!/\bthrow\b|\bexpect\b|\bassert\b|\bfail\(|\.fail\(/.test(catchText)) swallowingTry.push(lineOf(sf, node.getStart(sf)));
+      if (!/\bthrow\b|\bexpect\b|\bassert\b|\bfail\(|\.fail\(/.test(catchText) && !keptAndChecked(node)) swallowingTry.push(lineOf(sf, node.getStart(sf)));
     }
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'catch') {
       const handler = node.arguments[0];
