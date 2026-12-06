@@ -215,9 +215,10 @@ export function failureNote(message: string): string {
  * sides are resolved; a deleted file is resolved through its nearest existing parent.
  */
 function relativeToRoot(root: string, abs: string): string | null {
+  // The native call expands Windows short names (RUNNER~1), which git never uses.
   const real = (p: string): string => {
     try {
-      return realpathSync(p);
+      return realpathSync.native(p);
     } catch {
       const parent = path.dirname(p);
       return parent === p ? p : path.join(real(parent), path.basename(p));
