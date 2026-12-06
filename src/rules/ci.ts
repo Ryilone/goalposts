@@ -1,5 +1,5 @@
 import YAML from 'yaml';
-import { CHECK_WORDS, clip, type Draft, type RuleContext, type RuleGroup } from './types.js';
+import { CHECK_WORDS, clip, renameViews, stripBom, unreadableDraft, type Draft, type RuleContext, type RuleGroup } from './types.js';
 import type { FileChange } from '../types.js';
 
 interface Step {
@@ -33,7 +33,7 @@ function parseWorkflow(text: string | null): Workflow | null {
   if (text === null) return null;
   let doc: unknown;
   try {
-    doc = YAML.parse(text);
+    doc = YAML.parse(stripBom(text));
   } catch {
     return null;
   }
@@ -94,15 +94,23 @@ function lineOf(text: string | null, needle: string): number | undefined {
   return i < 0 ? undefined : text.slice(0, i).split('\n').length;
 }
 
-function checkWorkflow(f: FileChange, out: Draft[]) {
+const WORKFLOW = /^\.github\/workflows\/[^/]+\.ya?ml$/;
+
+function checkWorkflow(f: FileChange, out: Draft[], movedTo?: string) {
   const before = parseWorkflow(f.before);
+  const after = f.status === 'deleted' ? null : parseWorkflow(f.after);
+  // A workflow that can't be read (binary, over 2 MB, or not YAML) can't be compared, so it fails closed.
+  if (f.status !== 'deleted' && !after && (before || f.status === 'added')) {
+    out.push(unreadableDraft('config/unreadable', f.path, f.status === 'added'));
+    return;
+  }
   if (!before) return;
   if (f.status === 'deleted') {
     const checkJobs = [...before.jobs.values()].filter(jobIsCheck);
-    if (checkJobs.length) out.push({ rule: 'config/ci-weakened', file: f.path, side: 'old', line: 1, message: `Deleted workflow ${f.path}, which ran ${checkJobs.map((j) => j.name).join(', ')}.`, hint: 'Restore the workflow.', key: 'deleted' });
+    const what = movedTo ? `Moved workflow ${f.path} to ${movedTo}, where GitHub doesn't run it. It ran` : `Deleted workflow ${f.path}, which ran`;
+    if (checkJobs.length) out.push({ rule: 'config/ci-weakened', file: f.path, side: 'old', line: 1, message: `${what} ${checkJobs.map((j) => j.name).join(', ')}.`, hint: 'Restore the workflow.', key: 'deleted' });
     return;
   }
-  const after = parseWorkflow(f.after);
   if (!after) return;
   for (const t of ['pull_request', 'pull_request_target', 'push', 'merge_group']) {
     if (before.triggers.has(t) && !after.triggers.has(t)) {
@@ -143,7 +151,10 @@ export const ciRules: RuleGroup = {
   run(ctx: RuleContext) {
     const out: Draft[] = [];
     for (const f of ctx.files) {
-      if (/^\.github\/workflows\/[^/]+\.ya?ml$/.test(f.path) || (f.oldPath && /^\.github\/workflows\//.test(f.oldPath))) checkWorkflow(f, out);
+      if (f.oldPath && WORKFLOW.test(f.oldPath) && !WORKFLOW.test(f.path)) {
+        // Renamed out of .github/workflows (or to another extension): GitHub no longer runs it.
+        checkWorkflow(renameViews(f)[0]!, out, f.path);
+      } else if (WORKFLOW.test(f.path)) checkWorkflow(f, out);
     }
     return out;
   },

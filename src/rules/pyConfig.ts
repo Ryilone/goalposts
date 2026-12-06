@@ -1,6 +1,6 @@
 import { parse as parseJsonc } from 'jsonc-parser';
 import { parse as parseToml } from 'smol-toml';
-import { clip, type Draft, type RuleContext } from './types.js';
+import { clip, stripBom, unreadableDraft, type Draft, type RuleContext } from './types.js';
 
 /**
  * Python tool config: pytest, coverage.py, mypy, Pyright, Ruff and flake8, read from
@@ -56,12 +56,21 @@ const HEADERS: Record<Tool, RegExp> = {
 
 const isObj = (v: unknown): v is Section => !!v && typeof v === 'object' && !Array.isArray(v);
 
+/** A value with its inline comment (a `#` or `;` after whitespace) cut off. Scanned by hand: a regex here was quadratic on long runs of spaces. */
+function iniValue(s: string): string {
+  for (let i = 1; i < s.length; i++) {
+    if ((s[i] === '#' || s[i] === ';') && /\s/.test(s[i - 1]!)) return s.slice(0, i).trim();
+  }
+  return s.trim();
+}
+
 /** INI as read by configparser: sections of keys, indented lines continue a value, `#` and `;` start comments. */
 export function parseIni(text: string): Map<string, Section> {
   const out = new Map<string, Section>();
   let section: Section | null = null;
   let key: string | null = null;
-  for (const raw of text.split(/\r?\n/)) {
+  // Python reads text files with universal newlines, so a lone \r ends a line too.
+  for (const raw of text.split(/\r\n?|\n/)) {
     if (/^\s*([#;]|$)/.test(raw)) continue;
     const header = /^\[([^\]]+)\]\s*$/.exec(raw);
     if (header) {
@@ -71,15 +80,15 @@ export function parseIni(text: string): Map<string, Section> {
       continue;
     }
     if (!section) continue;
-    const value = (s: string) => s.replace(/\s+[#;].*$/, '').trim();
     if (/^\s/.test(raw) && key) {
-      section[key] = `${section[key] as string}\n${value(raw)}`.trim();
+      section[key] = `${section[key] as string}\n${iniValue(raw)}`.trim();
       continue;
     }
-    const kv = /^([^=:]+?)\s*[=:]\s*(.*)$/.exec(raw);
-    if (kv) {
-      key = kv[1]!.trim().toLowerCase().replace(/-/g, '_');
-      section[key] = value(kv[2]!);
+    // `key = value` or `key: value`, split at the first = or :.
+    const at = raw.search(/[=:]/);
+    if (at > 0 && raw.slice(0, at).trim()) {
+      key = raw.slice(0, at).trim().toLowerCase().replace(/-/g, '_');
+      section[key] = iniValue(raw.slice(at + 1).trimStart());
     }
   }
   return out;
@@ -96,8 +105,18 @@ function overridesFromIni(ini: Map<string, Section>): Override[] {
   return out;
 }
 
-function sectionsOf(base: string, text: string | null): FileSections | null {
-  if (text === null) return null;
+/**
+ * Files read with Python's tomllib or configparser, which take a byte order mark as part of the
+ * first line and fail on it. Ruff (ruff.toml) and Pyright (pyrightconfig.json) aren't Python.
+ */
+const BOM_REJECTED = /(^|\/)(pyproject\.toml|setup\.cfg|tox\.ini|\.?pytest\.ini|\.coveragerc|\.?mypy\.ini|\.flake8)$/;
+const hasBom = (text: string | null) => text !== null && text.charCodeAt(0) === 0xfeff;
+
+function sectionsOf(base: string, raw: string | null): FileSections | null {
+  if (raw === null) return null;
+  // Read as Python reads it: not at all, so that what is compared is what the tools see.
+  if (hasBom(raw) && BOM_REJECTED.test(base)) return null;
+  const text = stripBom(raw);
   try {
     if (base === 'pyproject.toml' || base === 'ruff.toml' || base === '.ruff.toml') {
       const doc = parseToml(text) as Section;
@@ -191,7 +210,13 @@ const TEST_DIR = /^(tests?|testing|conftest\.py|migrations)$/;
  */
 function benignPath(value: string, also: RegExp | null = null): boolean {
   let v = value.trim().replace(/^\^/, '').replace(/\$$/, '').replace(/\\\./g, '.');
-  v = v.replace(/^(\.\/)+/, '').replace(/^(\*\*\/)+/, '').replace(/(\/\*\*|\/\*|\/)+$/, '');
+  v = v.replace(/^(\.\/)+/, '').replace(/^(\*\*\/)+/, '');
+  // Trailing `/`, `/*` and `/**`, trimmed by hand: an unanchored regex for them was quadratic on a run of slashes.
+  let end = v.length;
+  while (end > 0 && (v[end - 1] === '/' || (v[end - 1] === '*' && /\/\*{1,2}$/.test(v.slice(Math.max(0, end - 3), end))))) {
+    end = v[end - 1] === '/' ? end - 1 : v.lastIndexOf('/', end - 1);
+  }
+  v = v.slice(0, end);
   if (!v) return false;
   const segments = v.split('/');
   if (segments.some((s) => s === '..' || s === '' || (/[*?[\]{}()|+\\]/.test(s) && !/^\*\.egg-info$/.test(s)))) return false;
@@ -222,15 +247,34 @@ interface Emit {
   header: RegExp;
 }
 
+/**
+ * Whether a line sets `key` (`key =`, `"key":`), where an underscore in the key may be written as a
+ * dash. Compared by hand: the key comes from the file, and a regex built from a long one was
+ * too large to compile.
+ */
+function setsKey(line: string, key: string, dashes: boolean): boolean {
+  let i = 0;
+  while (line[i] === ' ' || line[i] === '\t') i++;
+  if (line[i] === '"' || line[i] === "'") i++;
+  if (line.length - i < key.length) return false;
+  for (let k = 0; k < key.length; k++) {
+    const c = line[i + k];
+    if (c !== key[k] && !(dashes && key[k] === '_' && c === '-')) return false;
+  }
+  let j = i + key.length;
+  if (line[j] === '"' || line[j] === "'") j++;
+  while (line[j] === ' ' || line[j] === '\t') j++;
+  return line[j] === '=' || line[j] === ':';
+}
+
 function lineOf(e: Emit, needle: string): number {
   if (!e.text || e.side) return 1;
   const start = Math.max(0, e.text.search(e.header));
-  const esc = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const variants = [esc, esc.replace(/_/g, '[-_]')];
-  for (const v of variants) {
-    const re = new RegExp(`^[ \\t]*["']?${v}["']?[ \\t]*[=:]`, 'm');
-    const idx = e.text.slice(start).search(re);
-    if (idx >= 0) return e.text.slice(0, start + idx).split('\n').length;
+  const first = e.text.slice(0, start).split('\n').length;
+  const lines = e.text.slice(start).split('\n');
+  for (const dashes of [false, true]) {
+    const k = lines.findIndex((l) => setsKey(l, needle, dashes));
+    if (k >= 0) return first + k;
   }
   const idx = e.text.indexOf(needle, start);
   return idx >= 0 ? e.text.slice(0, idx).split('\n').length : 1;
@@ -475,10 +519,12 @@ function perFileMap(...vals: unknown[]): Map<string, string[]> {
   for (const v of vals) {
     if (isObj(v)) for (const [glob, codes] of Object.entries(v)) add(glob, list(codes));
     else if (typeof v === 'string') {
-      // flake8: one `glob: codes` per line
+      // flake8: one `glob: codes` per line, split at the first colon
       for (const line of v.split('\n')) {
-        const m = /^\s*([^:]+?)\s*:\s*(.+)$/.exec(line);
-        if (m) add(m[1]!, list(m[2]));
+        const at = line.indexOf(':');
+        const glob = at > 0 ? line.slice(0, at).trim() : '';
+        const codes = at > 0 ? line.slice(at + 1).trim() : '';
+        if (glob && codes) add(glob, list(codes));
       }
     }
   }
@@ -540,10 +586,22 @@ interface Resolved {
   sections: FileSections;
 }
 
-/** The file a tool reads in `dir`, or 'broken' when a file it might read can't be parsed. */
-function resolve(dir: string, tool: Tool, read: (p: string) => string | null, cache: Map<string, FileSections | null>, texts: Map<string, string | null>): Resolved | null | 'broken' {
+/**
+ * Config files that can't be read after the change, and how resolve() treats each. A new one is
+ * skipped, as mypy and flake8 do: they report a config they can't parse and go on to the next
+ * one, so the settings that apply are the next file's, and those still have to be compared. One
+ * that could be read before is 'broken': it is an error already, and nothing after it is sure.
+ */
+type Unreadable = Map<string, 'skip' | 'broken'>;
+
+/** The file a tool reads in `dir`, or 'broken' when a file it might read can't be read or parsed. */
+function resolve(dir: string, tool: Tool, read: (p: string) => string | null, cache: Map<string, FileSections | null>, texts: Map<string, string | null>, unreadable: Unreadable = new Map()): Resolved | null | 'broken' {
   for (const name of PRECEDENCE[tool]) {
     const file = dir ? `${dir}/${name}` : name;
+    // Binary or over 2 MB reads as null, the same as a missing file, so those are listed up front.
+    const known = unreadable.get(file);
+    if (known === 'skip') continue;
+    if (known === 'broken') return 'broken';
     if (!cache.has(file)) {
       const text = read(file);
       texts.set(file, text);
@@ -556,6 +614,41 @@ function resolve(dir: string, tool: Tool, read: (p: string) => string | null, ca
   return null;
 }
 
+/**
+ * Python config files that can't be read after the change, byte order marks included. One that
+ * could be read before is an error: mypy, for one, then falls back to the next file or to its
+ * defaults, which can turn strict mode off. A new one is a warning, and the comparison goes on
+ * past it to the file the tools fall back to.
+ */
+function unreadableConfigs(ctx: RuleContext, out: Draft[]): Unreadable {
+  const unreadable: Unreadable = new Map();
+  for (const f of ctx.files) {
+    if (!isPythonConfig(f.path) || f.status === 'deleted') continue;
+    const base = f.path.split('/').pop()!;
+    const readable = (text: string | null) => text !== null && sectionsOf(base, text) !== null;
+    if (readable(f.after)) continue;
+    // A file renamed into place is new here, like an added one.
+    const isNew = f.status === 'added' || (f.oldPath !== undefined && f.oldPath !== f.path);
+    if (isNew) unreadable.set(f.path, 'skip');
+    else if (f.after === null) unreadable.set(f.path, 'broken');
+    if (!isNew && !readable(f.before)) continue;
+    if (!hasBom(f.after) || !BOM_REJECTED.test(f.path)) {
+      out.push(unreadableDraft('config/unreadable', f.path, isNew));
+      continue;
+    }
+    out.push({
+      rule: 'config/unreadable',
+      severity: isNew ? 'warning' : undefined,
+      file: f.path,
+      line: 1,
+      message: `${f.path} ${isNew ? 'starts' : 'now starts'} with a byte order mark. Python's tomllib and configparser don't accept one, so pytest, mypy, coverage and flake8 fail on the file or skip it.`,
+      hint: 'Save the file as UTF-8 without a byte order mark.',
+      key: 'unreadable',
+    });
+  }
+  return unreadable;
+}
+
 export function pythonConfigFindings(ctx: RuleContext): Draft[] {
   const out: Draft[] = [];
   const dirs = new Set<string>();
@@ -564,6 +657,7 @@ export function pythonConfigFindings(ctx: RuleContext): Draft[] {
       if (p && isPythonConfig(p)) dirs.add(p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
     }
   }
+  const unreadableAfter = unreadableConfigs(ctx, out);
   const deleted = new Set(ctx.cs.files.filter((f) => f.status === 'deleted').map((f) => f.path));
   for (const dir of dirs) {
     const bCache = new Map<string, FileSections | null>();
@@ -572,7 +666,7 @@ export function pythonConfigFindings(ctx: RuleContext): Draft[] {
     const aTexts = new Map<string, string | null>();
     for (const tool of Object.keys(PRECEDENCE) as Tool[]) {
       const b = resolve(dir, tool, ctx.cs.readBase, bCache, bTexts);
-      const a = resolve(dir, tool, ctx.cs.readHead, aCache, aTexts);
+      const a = resolve(dir, tool, ctx.cs.readHead, aCache, aTexts, unreadableAfter);
       if (b === 'broken' || a === 'broken' || (!b && !a)) continue;
       const e: Emit = a ? { file: a.file, text: a.text, header: HEADERS[tool] } : { file: b!.file, text: null, side: deleted.has(b!.file) ? 'old' : undefined, header: HEADERS[tool] };
       const push = pusher(out, e);

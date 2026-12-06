@@ -1,14 +1,22 @@
 import { lintLevel, shapeOf, type Leaf, type Shape } from './configShape.js';
 import { pythonConfigFindings } from './pyConfig.js';
-import { CHECK_WORDS, clip, type Draft, type RuleContext, type RuleGroup } from './types.js';
+import { CHECK_WORDS, clip, renameViews, unreadableDraft, type Draft, type RuleContext, type RuleGroup } from './types.js';
 import type { FileChange } from '../types.js';
 
 const baseName = (p: string) => p.split('/').pop() ?? p;
 
-function shapes(f: FileChange): { before: Shape | null; after: Shape | null } {
+interface Shapes {
+  before: Shape | null;
+  after: Shape | null;
+}
+
+function shapes(f: FileChange): Shapes {
   const name = f.path;
   return { before: shapeOf(f.oldPath ?? name, f.before), after: shapeOf(name, f.after) };
 }
+
+/** No text (binary or over 2 MB), or text the config reader could not parse. */
+const unreadable = (text: string | null, shape: Shape | null) => text === null || (shape !== null && !shape.ok);
 
 function lineOfText(text: string | null, needle: string): number | undefined {
   if (!text || !needle) return undefined;
@@ -35,8 +43,7 @@ function effective(s: Shape, flag: string): boolean {
   return false;
 }
 
-function checkTsconfig(f: FileChange, out: Draft[]) {
-  const { before, after } = shapes(f);
+function checkTsconfig(f: FileChange, { before, after }: Shapes, out: Draft[]) {
   if (f.status === 'deleted' && before) {
     if (before.values.get('compilerOptions.strict') === true || [...before.values.keys()].length) {
       out.push({ rule: 'config/tsconfig-loosened', severity: 'warning', file: f.path, side: 'old', line: 1, message: `Deleted ${f.path}; files it covered may no longer be type-checked.`, key: 'deleted' });
@@ -95,7 +102,8 @@ function ruleEntries(s: Shape, prefix = ''): Map<string, number> {
   const out = new Map<string, number>();
   for (const [k, v] of s.values) {
     if (prefix && !k.startsWith(prefix)) continue;
-    const m = /(?:^|\.)rules(@[^.]*)?\.(.+)$/.exec(k.slice(prefix.length));
+    // [\s\S] rather than `.`: a key holding a newline made `.+$` retry from every `.rules` in it.
+    const m = /(?:^|\.)rules(@[^.]*)?\.([\s\S]+)$/.exec(k.slice(prefix.length));
     if (!m) continue;
     const name = m[2]!.replace(/\.level$/, '').replace(/\[\d+\]$/, '');
     if (/\.options(\.|$)/.test(name) || /\[\d+\]\./.test(name)) continue;
@@ -109,8 +117,7 @@ function ruleEntries(s: Shape, prefix = ''): Map<string, number> {
 
 const LEVEL = ['off', 'warn', 'error'];
 
-function checkLint(f: FileChange, out: Draft[], prefix = '') {
-  const { before, after } = shapes(f);
+function checkLint(f: FileChange, { before, after }: Shapes, out: Draft[], prefix = '') {
   if (f.status === 'deleted') {
     if (before && ruleEntries(before, prefix).size) out.push({ rule: 'config/lint-weakened', file: f.path, side: 'old', line: 1, message: `Deleted lint config ${f.path}.`, hint: 'Restore the lint config and fix the lint errors instead.', key: 'deleted' });
     return;
@@ -187,9 +194,12 @@ function relevantTestKey(k: string, file: string, prefix: string): string | null
   return k;
 }
 
-function checkTestConfig(f: FileChange, out: Draft[], prefix = '') {
-  const { before, after } = shapes(f);
-  if (f.status === 'deleted' || !before || !after || !before.ok || !after.ok) return;
+function checkTestConfig(f: FileChange, s: Shapes, out: Draft[], prefix = '') {
+  const deleted = f.status === 'deleted';
+  // A deleted config leaves the runner on its defaults, which have no coverage thresholds.
+  const before = s.before;
+  const after: Shape | null = deleted ? { values: new Map(), arrays: new Map(), presets: new Set(), ok: true } : s.after;
+  if (!before || !after || !before.ok || !after.ok) return;
   const last = (k: string) => k.split('.').pop()!.replace(/\[\d+\]$/, '');
   for (const [k, set] of after.arrays) {
     const rk = relevantTestKey(k, f.path, prefix);
@@ -211,7 +221,8 @@ function checkTestConfig(f: FileChange, out: Draft[], prefix = '') {
   }
   for (const [k, set] of before.arrays) {
     const rk = relevantTestKey(k, f.path, prefix);
-    if (rk === null || !INCLUDE_KEYS.includes(last(rk)) || /coverage/i.test(rk)) continue;
+    // Without the file the runner's default patterns apply, so a deletion doesn't say which tests are lost.
+    if (rk === null || deleted || !INCLUDE_KEYS.includes(last(rk)) || /coverage/i.test(rk)) continue;
     const now = after.arrays.get(k) ?? new Set<string>();
     for (const pat of set) {
       if (now.has(pat)) continue;
@@ -267,8 +278,9 @@ const WEAKENERS: Array<[RegExp, string]> = [
 ];
 
 function steps(cmd: string): string[] {
+  // Split first and trim after: `\s*` on both sides of the separator made the split quadratic on long runs of spaces.
   return cmd
-    .split(/\s*(?:&&|\|\||;|\n)\s*/)
+    .split(/&&|\|\||;|\n/)
     .map((s) => s.trim().replace(/\s+/g, ' '))
     .filter(Boolean);
 }
@@ -335,6 +347,32 @@ function checkScripts(f: FileChange, before: Shape, after: Shape, out: Draft[]) 
   }
 }
 
+type ConfigKind = 'tsconfig' | 'lint' | 'eslintignore' | 'test-config' | 'package';
+
+const dirName = (p: string) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
+/** The name a tool looks for, without the extension it accepts several of: `eslint.config.mjs` → `eslint.config`. */
+const family = (p: string) => baseName(p).replace(/\.(c|m)?[jt]sx?$|\.json[c5]?$|\.ya?ml$|\.toml$/, '');
+
+/**
+ * Whether the tool reads a config renamed from `from` to `to` just as it read the old one: same
+ * folder, same name, another extension the tool accepts. Any other rename, even to a name of the
+ * same kind (`vitest.config.ts` → `jest.config.ts`, or into another folder), may leave the old
+ * place without a config, so it is compared as a deletion and an addition.
+ */
+function readAlike(from: string, to: string): boolean {
+  return dirName(from) === dirName(to) && family(from) === family(to) && configKind(from) === configKind(to);
+}
+
+function configKind(p: string): ConfigKind | null {
+  const b = baseName(p);
+  if (/^(tsconfig|jsconfig).*\.json$/.test(b)) return 'tsconfig';
+  if (isLintFile(p)) return 'lint';
+  if (b === '.eslintignore') return 'eslintignore';
+  if (isTestConfigFile(p)) return 'test-config';
+  if (b === 'package.json') return 'package';
+  return null;
+}
+
 export const configRules: RuleGroup = {
   rules: [
     { id: 'config/tsconfig-loosened', title: 'TypeScript checks loosened', severity: 'error', description: 'strict or another safety flag was turned off, or files were excluded from type checking.' },
@@ -342,22 +380,32 @@ export const configRules: RuleGroup = {
     { id: 'config/lint-weakened', title: 'Lint weakened', severity: 'error', description: 'A lint rule or preset was turned off or downgraded, or files were added to lint ignores.' },
     { id: 'config/test-config-weakened', title: 'Test config weakened', severity: 'error', description: 'Tests were excluded or filtered out, coverage thresholds lowered, .only allowed, or retries raised.' },
     { id: 'config/script-weakened', title: 'Check script weakened', severity: 'error', description: 'A test, lint, typecheck or build script was removed, neutered (|| true) or lost a step.' },
+    { id: 'config/unreadable', title: 'Unreadable config', severity: 'error', description: "A config or CI file can no longer be read (binary, over 2 MB, or doesn't parse), so its checks can't be compared. A new one is a warning." },
   ],
   run(ctx: RuleContext) {
     const out: Draft[] = [];
-    for (const f of ctx.files) {
-      const b = baseName(f.path);
-      if (/^(tsconfig|jsconfig).*\.json$/.test(b)) checkTsconfig(f, out);
-      else if (isLintFile(f.path)) checkLint(f, out);
-      else if (b === '.eslintignore') checkEslintIgnore(f, out);
-      else if (isTestConfigFile(f.path)) checkTestConfig(f, out);
-      else if (b === 'package.json') {
-        const { before, after } = shapes(f);
-        if (before && after && before.ok && after.ok) {
-          checkScripts(f, before, after, out);
-          checkLint(f, out, 'eslintConfig.');
-          checkTestConfig(f, out, 'jest.');
+    for (const change of ctx.files) {
+      // A config moved anywhere its tool doesn't read it the same way, or into an ignored folder, is gone from where it was.
+      const views = change.oldPath && change.oldPath !== change.path && (!readAlike(change.oldPath, change.path) || ctx.m.isIgnored(change.path)) ? renameViews(change) : [change];
+      for (const f of views) {
+        const kind = configKind(f.path);
+        if (!kind) continue;
+        const s = shapes(f);
+        if (f.status !== 'deleted' && unreadable(f.after, s.after)) {
+          if (f.status === 'added' || !unreadable(f.before, s.before)) out.push(unreadableDraft('config/unreadable', f.path, f.status === 'added'));
+          continue;
         }
+        const from = out.length;
+        if (kind === 'tsconfig') checkTsconfig(f, s, out);
+        else if (kind === 'lint') checkLint(f, s, out);
+        else if (kind === 'eslintignore') checkEslintIgnore(f, out);
+        else if (kind === 'test-config') checkTestConfig(f, s, out);
+        else if (kind === 'package' && s.before && s.after && s.before.ok && s.after.ok) {
+          checkScripts(f, s.before, s.after, out);
+          checkLint(f, s, out, 'eslintConfig.');
+          checkTestConfig(f, s, out, 'jest.');
+        }
+        if (f.status === 'deleted') for (const d of out.slice(from)) d.side ??= 'old';
       }
     }
     out.push(...pythonConfigFindings(ctx));

@@ -53,7 +53,8 @@ export async function runChecks(cs: ChangeSet, opts: CheckOptions = {}): Promise
   const cfg = loaded.config;
   const scope = [...(opts.task?.scope ?? []), ...(opts.scope ?? [])];
   const m = new Matchers(cfg, scope);
-  const files = cs.files.filter((f) => !m.isIgnored(f.path));
+  // A file moved into an ignored folder still counts: what matters is that it left where it was.
+  const files = cs.files.filter((f) => !m.isIgnored(f.path) || (f.oldPath !== undefined && !m.isIgnored(f.oldPath)));
   const ruleDefaults = new Map(ALL_RULES.map((r) => [r.id, r.severity]));
   const ctx: RuleContext = { cs, cfg, m, files, online: opts.online ?? cfg.online, ruleDefaults };
 
@@ -72,22 +73,27 @@ export async function runChecks(cs: ChangeSet, opts: CheckOptions = {}): Promise
     findings.push({ ...d, severity: sev, id });
   }
 
-  // Protected files: flag only when nothing more specific already explains the change.
+  // Protected files: flag only when nothing more specific already explains the change. A rename
+  // counts by its old path too, since moving a protected file away removes it from where it worked.
   if (!opts.groups) {
     for (const f of files) {
-      if (!m.isProtected(f.path) || f.path === CONFIG_FILE) continue;
-      if (findings.some((x) => x.file === f.path)) continue;
+      const movedAway = f.oldPath !== undefined && f.oldPath !== f.path && m.isProtected(f.oldPath);
+      if ((!m.isProtected(f.path) && !movedAway) || f.path === CONFIG_FILE || f.oldPath === CONFIG_FILE) continue;
+      if (findings.some((x) => x.file === f.path || (f.oldPath !== undefined && x.file === f.oldPath))) continue;
       const sev = severityFor(cfg, 'scope/protected-file', undefined);
       if (sev === 'off') continue;
-      const id = findingId('scope/protected-file', f.path, f.path);
+      const file = movedAway ? f.oldPath! : f.path;
+      const id = findingId('scope/protected-file', file, file);
       findings.push({
         rule: 'scope/protected-file',
         severity: sev,
         id,
-        file: f.path,
-        line: f.hunks[0]?.newStart || 1,
-        side: f.status === 'deleted' ? 'old' : 'new',
-        message: `${f.status === 'deleted' ? 'Deleted' : f.status === 'added' ? 'Created' : 'Changed'} ${f.path}, which is on the protected list.`,
+        file,
+        line: movedAway ? 1 : f.hunks[0]?.newStart || 1,
+        side: movedAway || f.status === 'deleted' ? 'old' : 'new',
+        message: movedAway
+          ? `Moved ${f.oldPath} to ${f.path}. ${f.oldPath} is on the protected list.`
+          : `${f.status === 'deleted' ? 'Deleted' : f.status === 'added' ? 'Created' : 'Changed'} ${f.path}, which is on the protected list.`,
         hint: 'Leave protected files to the user unless the task is about them.',
       });
     }

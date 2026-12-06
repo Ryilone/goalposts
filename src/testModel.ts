@@ -357,12 +357,15 @@ function inBodySkips(fn: ts.FunctionLikeDeclaration): string[] {
 }
 
 export function analyzeTestFile(fileName: string, text: string): TestFileModel {
-  let sf: ts.SourceFile;
   try {
-    sf = parseSource(fileName, text);
+    return readTests(parseSource(fileName, text));
   } catch {
+    // The parser and the walk both recurse, so input nested deep enough overflows the stack.
     return { ok: false, tests: [], suites: [], mocks: [] };
   }
+}
+
+function readTests(sf: ts.SourceFile): TestFileModel {
   const tests: TestCase[] = [];
   const suites: TestCase[] = [];
   const mocks: MockCall[] = [];

@@ -23,6 +23,43 @@ export interface RuleGroup {
   run(ctx: RuleContext): Draft[] | Promise<Draft[]>;
 }
 
+/** Drops a leading byte order mark. tsc, npm, ESLint and Node accept one, but jsonc-parser does not. */
+export function stripBom(text: string): string {
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
+/**
+ * A file the rules compare that can't be read after the change (binary, over 2 MB, or doesn't parse).
+ * Nothing in it can be checked, so when the version before could be read this is an error: otherwise
+ * a weakened test or config would pass just by being unreadable. A new file that can't be read is a
+ * warning.
+ */
+export function unreadableDraft(rule: 'tests/unreadable' | 'config/unreadable', file: string, added: boolean): Draft {
+  return {
+    rule,
+    severity: added ? 'warning' : undefined,
+    file,
+    line: 1,
+    message: added
+      ? `${file} can't be read (binary, over 2 MB, or doesn't parse), so goalposts can't check it.`
+      : `${file} can no longer be read (binary, over 2 MB, or doesn't parse), so goalposts can't check it.`,
+    hint: 'Keep the file as plain text under 2 MB that parses, and make the change you meant to make in it.',
+    key: 'unreadable',
+  };
+}
+
+/**
+ * A rename seen as two changes: the old file deleted and the new one added. Tools find their config,
+ * hooks and workflows by path, so moving one of those files away removes it.
+ */
+export function renameViews(f: FileChange): FileChange[] {
+  if (!f.oldPath || f.oldPath === f.path) return [f];
+  return [
+    { ...f, path: f.oldPath, oldPath: undefined, status: 'deleted', after: null },
+    { ...f, oldPath: undefined, status: 'added', before: null },
+  ];
+}
+
 /** Collapses whitespace and trims long text for evidence lines. */
 export function clip(text: string, max = 160): string {
   const t = text.replace(/\s+/g, ' ').trim();

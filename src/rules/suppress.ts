@@ -35,8 +35,31 @@ const PATTERNS: Pattern[] = [
 const JS = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|astro)$/;
 const COMMENTABLE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|astro|py|pyi)$/;
 
+/**
+ * Replaces each quoted string in a line with "". Scanned by hand in one pass: the regex this replaced
+ * took exponential time on a quote followed by many backslashes. A quote with no closing match stays
+ * as it is, and so does every later quote of its kind, since each of those was escaped in the scan
+ * that failed and would fail the same way.
+ */
 function stripStrings(line: string): string {
-  return line.replace(/(["'`])(?:\\.|(?!\1).)*\1/g, '""');
+  const parts: string[] = [];
+  const unclosed = new Set<string>();
+  let from = 0;
+  for (let i = 0; i < line.length; i++) {
+    const q = line[i]!;
+    if ((q !== '"' && q !== "'" && q !== '`') || unclosed.has(q)) continue;
+    let j = i + 1;
+    while (j < line.length && line[j] !== q) j += line[j] === '\\' ? 2 : 1;
+    if (j >= line.length) {
+      unclosed.add(q);
+      continue;
+    }
+    parts.push(line.slice(from, i), '""');
+    i = j;
+    from = j + 1;
+  }
+  parts.push(line.slice(from));
+  return parts.join('');
 }
 
 function count(text: string | null, p: Pattern): number {

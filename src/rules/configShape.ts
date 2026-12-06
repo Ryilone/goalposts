@@ -2,6 +2,7 @@ import ts from 'typescript';
 import { parse as parseJsonc } from 'jsonc-parser';
 import YAML from 'yaml';
 import { parseSource } from '../testModel.js';
+import { stripBom } from './types.js';
 
 export type Leaf = string | number | boolean | null;
 
@@ -59,14 +60,19 @@ export function shapeFromObject(obj: unknown, shape: Shape = emptyShape(true), p
 
 export function shapeFromJson(text: string): Shape {
   const errors: unknown[] = [];
-  const obj = parseJsonc(text, errors as never, { allowTrailingComma: true });
+  const obj = parseJsonc(stripBom(text), errors as never, { allowTrailingComma: true });
   if (errors.length || obj === undefined) return emptyShape(false);
-  return shapeFromObject(obj);
+  try {
+    return shapeFromObject(obj);
+  } catch {
+    // Nested deeper than the stack allows.
+    return emptyShape(false);
+  }
 }
 
 export function shapeFromYaml(text: string): Shape {
   try {
-    return shapeFromObject(YAML.parse(text));
+    return shapeFromObject(YAML.parse(stripBom(text)));
   } catch {
     return emptyShape(false);
   }
@@ -95,12 +101,15 @@ function literal(expr: ts.Expression): Leaf | undefined {
  * ESLint flat-config `rules` objects are keyed by their sibling `files` glob, when there is one.
  */
 export function shapeFromScript(fileName: string, text: string): Shape {
-  let sf: ts.SourceFile;
   try {
-    sf = parseSource(fileName, text);
+    return walkScript(parseSource(fileName, text));
   } catch {
+    // The parser and the walk both recurse, so input nested deep enough overflows the stack.
     return emptyShape(false);
   }
+}
+
+function walkScript(sf: ts.SourceFile): Shape {
   const shape = emptyShape(true);
 
   const objectContext = (obj: ts.ObjectLiteralExpression): string => {
@@ -162,11 +171,14 @@ export function shapeFromScript(fileName: string, text: string): Shape {
       }
       if (!nested) walkObject(node, '');
     }
-    if (ts.isPropertyAccessExpression(node)) {
+    // Only `x.configs.y` and `x.configs['y']` are presets. Checking the shape first keeps a long
+    // `a.b.c.d…` chain from copying its text once per link.
+    const onConfigs = (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'configs';
+    if (onConfigs && ts.isPropertyAccessExpression(node)) {
       const text = node.getText(sf).replace(/\s+/g, '');
       if (/\.configs\.[\w-]+$/.test(text) || /\.configs\[['"][^'"]+['"]\]$/.test(text)) shape.presets.add(text);
     }
-    if (ts.isElementAccessExpression(node)) {
+    if (onConfigs && ts.isElementAccessExpression(node)) {
       const text = node.getText(sf).replace(/\s+/g, '');
       if (/\.configs\[['"][^'"]+['"]\]$/.test(text)) shape.presets.add(text);
     }
