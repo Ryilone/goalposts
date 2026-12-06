@@ -178,7 +178,9 @@ function checkEslintIgnore(f: FileChange, out: Draft[]) {
 // ---------------------------------------------------------------- test runner config
 
 function isTestConfigFile(p: string): boolean {
-  return /^(vitest|vite|jest|playwright)\.config\.(js|mjs|cjs|ts|mts|cts|json)$/.test(baseName(p)) || /^vitest\.workspace\./.test(baseName(p));
+  // Vitest, Vite and Playwright don't load a .json config; Jest does.
+  const b = baseName(p);
+  return /^(vitest|vite|playwright)\.config\.(js|mjs|cjs|ts|mts|cts)$/.test(b) || /^jest\.config\.(js|mjs|cjs|ts|mts|cts|json)$/.test(b) || /^vitest\.workspace\./.test(b);
 }
 
 const EXCLUDE_KEYS = ['exclude', 'testPathIgnorePatterns', 'modulePathIgnorePatterns', 'testIgnore'];
@@ -350,17 +352,32 @@ function checkScripts(f: FileChange, before: Shape, after: Shape, out: Draft[]) 
 type ConfigKind = 'tsconfig' | 'lint' | 'eslintignore' | 'test-config' | 'package';
 
 const dirName = (p: string) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
-/** The name a tool looks for, without the extension it accepts several of: `eslint.config.mjs` → `eslint.config`. */
-const family = (p: string) => baseName(p).replace(/\.(c|m)?[jt]sx?$|\.json[c5]?$|\.ya?ml$|\.toml$/, '');
+
+const SCRIPT_EXTS = ['js', 'mjs', 'cjs', 'ts', 'mts', 'cts'];
+/**
+ * The names one tool finds on its own in a folder, one list per tool. Only names a tool is known
+ * to load are listed: Jest takes jest.config.json, Vitest and Playwright take no JSON at all, and
+ * Jest's support for .mts and .cts depends on its version, so those are left out.
+ */
+const READ_ALIKE: string[][] = [
+  ...['eslint', 'vitest', 'vite', 'playwright'].map((tool) => SCRIPT_EXTS.map((ext) => `${tool}.config.${ext}`)),
+  ['js', 'mjs', 'cjs', 'ts', 'json'].map((ext) => `jest.config.${ext}`),
+  [...SCRIPT_EXTS, 'json'].map((ext) => `vitest.workspace.${ext}`),
+  ['.eslintrc', '.eslintrc.js', '.eslintrc.cjs', '.eslintrc.yaml', '.eslintrc.yml', '.eslintrc.json'],
+  ['biome.json', 'biome.jsonc'],
+];
 
 /**
  * Whether the tool reads a config renamed from `from` to `to` just as it read the old one: same
- * folder, same name, another extension the tool accepts. Any other rename, even to a name of the
- * same kind (`vitest.config.ts` → `jest.config.ts`, or into another folder), may leave the old
- * place without a config, so it is compared as a deletion and an addition.
+ * folder, and both names in one tool's list. Any other rename, even to a name of the same kind
+ * (`vitest.config.ts` → `jest.config.ts`, or into another folder), may leave the old place
+ * without a config, so it is compared as a deletion and an addition.
  */
 function readAlike(from: string, to: string): boolean {
-  return dirName(from) === dirName(to) && family(from) === family(to) && configKind(from) === configKind(to);
+  if (dirName(from) !== dirName(to)) return false;
+  const a = baseName(from);
+  const b = baseName(to);
+  return READ_ALIKE.some((names) => names.includes(a) && names.includes(b));
 }
 
 function configKind(p: string): ConfigKind | null {
