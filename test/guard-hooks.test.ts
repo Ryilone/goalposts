@@ -199,6 +199,14 @@ describe("goalposts' hooks moved, narrowed, cut short or changed", () => {
     c.hooks.stop[0].loop_limit = null;
     r.write({ '.cursor/hooks.json': json(c) });
     expect(await guard(r)).toEqual([]);
+    // An odd value already committed can't shield a real limit set later.
+    const odd = installed();
+    const o = read(odd, '.cursor/hooks.json');
+    o.hooks.stop[0].loop_limit = -1;
+    odd.write({ '.cursor/hooks.json': json(o) }).commit('odd limit');
+    o.hooks.stop[0].loop_limit = 1;
+    odd.write({ '.cursor/hooks.json': json(o) });
+    expect((await guard(odd)).map(([sev]) => sev)).toEqual(['error']);
   });
 
   it('flags a short timeout added to the stop hook, and not a longer one', async () => {

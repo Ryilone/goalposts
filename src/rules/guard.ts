@@ -142,8 +142,9 @@ function timeoutCut(before: unknown, after: unknown): boolean {
 
 /** Cursor's loop_limit: null is no limit, a missing one is Cursor's default of 5, and anything else that isn't a plain number counts as none. */
 function loopLimitCut(before: unknown, after: unknown, maxBlocks: number): boolean {
-  const n = (v: unknown) => (v === null ? Infinity : v === undefined ? 5 : plainNumber(v) ? v : -1);
-  return n(after) < n(before) && n(after) < maxBlocks;
+  // An odd value before counts as no limit, so any real limit set now is judged; an odd value now counts as none.
+  const n = (v: unknown, odd: number) => (v === null ? Infinity : v === undefined ? 5 : plainNumber(v) ? v : odd);
+  return n(after, -1) < n(before, Infinity) && n(after, -1) < maxBlocks;
 }
 
 /**
