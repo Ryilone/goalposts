@@ -1,0 +1,83 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { postEdit, sessionStart, stop } from '../src/hooks/claude.js';
+import { runInit } from '../src/init.js';
+import { formatHtml } from '../src/output/html.js';
+import { formatMarkdown } from '../src/output/markdown.js';
+import { formatSarif } from '../src/output/sarif.js';
+import { repo } from './helpers.js';
+
+const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
+const SKIPPED = TEST.replace("it('works'", "it.skip('works'");
+
+describe('Claude Code hooks', () => {
+  it('blocks a stop while a check is weakened, then gives the turn back to the user', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    const input = (extra: object = {}) => JSON.stringify({ session_id: 's1', cwd: r.root, ...extra });
+    expect(await sessionStart(input({ source: 'startup' }))).toContain('goalposts is checking this session');
+
+    r.write({ 'a.test.ts': SKIPPED });
+    const edit = JSON.parse(await postEdit(input({ tool_name: 'Edit', tool_input: { file_path: path.join(r.root, 'a.test.ts') } })));
+    expect(edit.hookSpecificOutput.additionalContext).toContain('is now skipped');
+
+    const outputs = [];
+    for (let i = 0; i < 4; i++) outputs.push(JSON.parse(await stop(input({ stop_hook_active: i > 0 }))));
+    expect(outputs.slice(0, 3).map((o) => o.decision)).toEqual(['block', 'block', 'block']);
+    expect(outputs[0].reason).toContain('only the user can accept a finding');
+    expect(outputs[3].decision).toBeUndefined();
+    expect(outputs[3].systemMessage).toContain('after 3 attempts');
+
+    r.write({ 'a.test.ts': TEST });
+    expect(await stop(input())).toBe('');
+  });
+
+  it('sees changes made after the session started, not ones already in the working tree', async () => {
+    const r = repo({ 'a.test.ts': TEST }).write({ 'a.test.ts': SKIPPED });
+    const input = JSON.stringify({ session_id: 's2', cwd: r.root, source: 'startup' });
+    await sessionStart(input);
+    expect(await stop(JSON.stringify({ session_id: 's2', cwd: r.root }))).toBe('');
+  });
+
+  it('stays quiet outside a git repository', async () => {
+    expect(await stop(JSON.stringify({ session_id: 'x', cwd: '/' }))).toBe('');
+  });
+});
+
+describe('init', () => {
+  it('installs the three Claude hooks once and keeps existing settings', async () => {
+    const r = repo({ '.claude/settings.json': JSON.stringify({ permissions: { allow: ['Bash(ls)'] } }) });
+    runInit(r.root, { claude: true, command: 'goalposts' });
+    const again = runInit(r.root, { claude: true, command: 'goalposts' });
+    const settings = JSON.parse(readFileSync(path.join(r.root, '.claude/settings.json'), 'utf8'));
+    expect(settings.permissions.allow).toEqual(['Bash(ls)']);
+    expect(Object.keys(settings.hooks).sort()).toEqual(['PostToolUse', 'SessionStart', 'Stop']);
+    expect(settings.hooks.Stop).toHaveLength(1);
+    expect(again.every((s) => s.status === 'unchanged')).toBe(true);
+  });
+});
+
+describe('output', () => {
+  const failing = async () => {
+    const r = repo({ 'a.test.ts': TEST.replace("'works'", "'renders <b>tags</b>'") }).write({ 'a.test.ts': SKIPPED.replace("'works'", "'renders <b>tags</b>'") });
+    return r.check();
+  };
+
+  it('writes valid SARIF', async () => {
+    const sarif = JSON.parse(formatSarif(await failing()));
+    expect(sarif.version).toBe('2.1.0');
+    expect(sarif.runs[0].results[0].ruleId).toBe('tests/skipped-test');
+    expect(sarif.runs[0].results[0].level).toBe('error');
+  });
+
+  it('writes a markdown summary', async () => {
+    expect(formatMarkdown(await failing())).toContain('tests/skipped-test');
+  });
+
+  it('escapes code and names in the HTML report', async () => {
+    const html = formatHtml(await failing());
+    expect(html).toContain('renders &lt;b&gt;tags&lt;/b&gt;');
+    expect(html).not.toContain('<b>tags</b>');
+    expect(html).toContain('1 change weakens tests or checks');
+  });
+});

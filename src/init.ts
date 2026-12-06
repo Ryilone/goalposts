@@ -1,0 +1,197 @@
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parse as parseJsonc } from 'jsonc-parser';
+import { CONFIG_FILE } from './config.js';
+import { gitDir } from './git.js';
+
+export interface InitOptions {
+  claude?: boolean;
+  gitHook?: boolean;
+  githubAction?: boolean;
+  agentsMd?: boolean;
+  /** Command used to run goalposts in hooks; detected when omitted. */
+  command?: string;
+}
+
+export interface InitStep {
+  what: string;
+  path: string;
+  status: 'created' | 'updated' | 'unchanged' | 'skipped';
+  note?: string;
+}
+
+/** How hooks should call goalposts: the project's own install if it has one, else this exact build. */
+export function detectCommand(root: string): string {
+  if (existsSync(path.join(root, 'node_modules', '.bin', 'goalposts'))) return 'npx --no-install goalposts';
+  const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
+  return `node "${cli}"`;
+}
+
+const DEFAULT_CONFIG = {
+  $comment: 'goalposts reads this file from the base of each change, so edits made in the same change do not take effect until they are committed.',
+  blockOn: 'error',
+  maxBlocksPerSession: 3,
+  scope: [],
+  extraProtected: [],
+  ignore: [],
+  rules: {},
+};
+
+function writeConfig(root: string, steps: InitStep[]) {
+  const file = path.join(root, CONFIG_FILE);
+  if (existsSync(file)) {
+    steps.push({ what: 'config', path: CONFIG_FILE, status: 'unchanged' });
+    return;
+  }
+  writeFileSync(file, `${JSON.stringify(DEFAULT_CONFIG, null, 2)}\n`);
+  steps.push({ what: 'config', path: CONFIG_FILE, status: 'created' });
+}
+
+type HookEntry = { type: 'command'; command: string; timeout?: number };
+type HookGroup = { matcher?: string; hooks: HookEntry[] };
+
+function installClaude(root: string, cmd: string, steps: InitStep[]) {
+  const rel = '.claude/settings.json';
+  const file = path.join(root, rel);
+  let settings: Record<string, unknown> = {};
+  const existed = existsSync(file);
+  if (existed) {
+    const parsed = parseJsonc(readFileSync(file, 'utf8'), [], { allowTrailingComma: true });
+    if (!parsed || typeof parsed !== 'object') {
+      steps.push({ what: 'Claude Code hooks', path: rel, status: 'skipped', note: 'could not parse the existing file; add the hooks by hand (see README)' });
+      return;
+    }
+    settings = parsed as Record<string, unknown>;
+  }
+  const hooks = (settings.hooks && typeof settings.hooks === 'object' ? settings.hooks : {}) as Record<string, HookGroup[]>;
+  const wanted: Array<[string, string, string | undefined, number]> = [
+    ['SessionStart', 'claude-session-start', undefined, 30],
+    ['Stop', 'claude-stop', undefined, 120],
+    ['PostToolUse', 'claude-post-edit', 'Edit|Write|MultiEdit', 30],
+  ];
+  let changed = false;
+  for (const [event, hook, matcher, timeout] of wanted) {
+    const groups = Array.isArray(hooks[event]) ? hooks[event] : [];
+    const present = groups.some((g) => Array.isArray(g?.hooks) && g.hooks.some((h) => typeof h?.command === 'string' && h.command.includes(`goalposts`) && h.command.includes(hook)));
+    if (present) continue;
+    groups.push({ ...(matcher ? { matcher } : {}), hooks: [{ type: 'command', command: `${cmd} hook ${hook}`, timeout }] });
+    hooks[event] = groups;
+    changed = true;
+  }
+  if (!changed) {
+    steps.push({ what: 'Claude Code hooks', path: rel, status: 'unchanged' });
+    return;
+  }
+  settings.hooks = hooks;
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`);
+  steps.push({ what: 'Claude Code hooks', path: rel, status: existed ? 'updated' : 'created' });
+}
+
+function installGitHook(root: string, cmd: string, steps: InitStep[]) {
+  const line = `${cmd} check --staged`;
+  const husky = path.join(root, '.husky');
+  if (existsSync(husky)) {
+    const file = path.join(husky, 'pre-commit');
+    const current = existsSync(file) ? readFileSync(file, 'utf8') : '';
+    if (current.includes('goalposts')) {
+      steps.push({ what: 'pre-commit hook', path: '.husky/pre-commit', status: 'unchanged' });
+      return;
+    }
+    appendFileSync(file, `${current && !current.endsWith('\n') ? '\n' : ''}${line}\n`);
+    chmodSync(file, 0o755);
+    steps.push({ what: 'pre-commit hook', path: '.husky/pre-commit', status: current ? 'updated' : 'created' });
+    return;
+  }
+  const hooksDir = path.join(gitDir(root), 'hooks');
+  const file = path.join(hooksDir, 'pre-commit');
+  if (existsSync(file)) {
+    const current = readFileSync(file, 'utf8');
+    if (current.includes('goalposts')) steps.push({ what: 'pre-commit hook', path: '.git/hooks/pre-commit', status: 'unchanged' });
+    else steps.push({ what: 'pre-commit hook', path: '.git/hooks/pre-commit', status: 'skipped', note: `a pre-commit hook already exists; add this line to it: ${line}` });
+    return;
+  }
+  mkdirSync(hooksDir, { recursive: true });
+  writeFileSync(file, `#!/bin/sh\n# Added by goalposts init: blocks commits that weaken tests or checks.\n${line}\n`);
+  chmodSync(file, 0o755);
+  steps.push({ what: 'pre-commit hook', path: '.git/hooks/pre-commit', status: 'created' });
+}
+
+const WORKFLOW = `name: goalposts
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  goalposts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check for weakened tests and checks
+        run: >-
+          npx --yes goalposts@latest check
+          --base "origin/\${{ github.base_ref }}"
+          --sarif-file goalposts.sarif
+          --summary-file "$GITHUB_STEP_SUMMARY"
+      - name: Upload findings to code scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: goalposts.sarif
+          category: goalposts
+`;
+
+function installAction(root: string, steps: InitStep[]) {
+  const rel = '.github/workflows/goalposts.yml';
+  const file = path.join(root, rel);
+  if (existsSync(file)) {
+    steps.push({ what: 'GitHub Action', path: rel, status: 'unchanged' });
+    return;
+  }
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, WORKFLOW);
+  steps.push({ what: 'GitHub Action', path: rel, status: 'created' });
+}
+
+const AGENTS_SECTION = `
+## Tests and checks (goalposts)
+
+This repo runs goalposts, which flags changes that make checks pass by weakening them.
+Before you finish a task, run \`npx goalposts check\` and resolve every error it reports.
+
+- Fix the code, not the tests: don't delete, skip or loosen tests, and don't change expected values to match new output unless the task says the behavior changes.
+- Don't turn off TypeScript strictness, lint rules, coverage thresholds or CI steps, and don't add @ts-ignore, eslint-disable or \`as any\` to get past an error.
+- If a check truly has to change, stop and explain why to the user. Only the user can accept a finding.
+`;
+
+function installAgentsMd(root: string, steps: InitStep[]) {
+  const file = path.join(root, 'AGENTS.md');
+  const current = existsSync(file) ? readFileSync(file, 'utf8') : '';
+  if (current.includes('goalposts')) {
+    steps.push({ what: 'agent instructions', path: 'AGENTS.md', status: 'unchanged' });
+    return;
+  }
+  writeFileSync(file, current ? `${current.replace(/\n*$/, '\n')}${AGENTS_SECTION}` : `# Agent instructions\n${AGENTS_SECTION}`);
+  steps.push({ what: 'agent instructions', path: 'AGENTS.md', status: current ? 'updated' : 'created', note: 'read by Codex, Cursor and other agents' });
+}
+
+export function runInit(root: string, opts: InitOptions): InitStep[] {
+  const steps: InitStep[] = [];
+  const cmd = opts.command ?? detectCommand(root);
+  writeConfig(root, steps);
+  if (opts.claude) installClaude(root, cmd, steps);
+  if (opts.gitHook) installGitHook(root, cmd, steps);
+  if (opts.githubAction) installAction(root, steps);
+  if (opts.agentsMd) installAgentsMd(root, steps);
+  return steps;
+}

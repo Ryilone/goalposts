@@ -1,0 +1,150 @@
+import YAML from 'yaml';
+import { CHECK_WORDS, clip, type Draft, type RuleContext, type RuleGroup } from './types.js';
+import type { FileChange } from '../types.js';
+
+interface Step {
+  id: string;
+  label: string;
+  run: string;
+  uses: string;
+  if: unknown;
+  continueOnError: unknown;
+}
+
+interface Job {
+  id: string;
+  name: string;
+  steps: Step[];
+  if: unknown;
+  continueOnError: unknown;
+  usesWorkflow: string;
+}
+
+interface Workflow {
+  triggers: Set<string>;
+  jobs: Map<string, Job>;
+}
+
+function asRecord(v: unknown): Record<string, unknown> {
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+}
+
+function parseWorkflow(text: string | null): Workflow | null {
+  if (text === null) return null;
+  let doc: unknown;
+  try {
+    doc = YAML.parse(text);
+  } catch {
+    return null;
+  }
+  const root = asRecord(doc);
+  const on = root.on ?? root.true; // YAML 1.1 parsers can read `on` as true
+  const triggers = new Set<string>();
+  if (typeof on === 'string') triggers.add(on);
+  else if (Array.isArray(on)) on.forEach((t) => typeof t === 'string' && triggers.add(t));
+  else Object.keys(asRecord(on)).forEach((t) => triggers.add(t));
+  const jobs = new Map<string, Job>();
+  for (const [id, raw] of Object.entries(asRecord(root.jobs))) {
+    const j = asRecord(raw);
+    const steps: Step[] = (Array.isArray(j.steps) ? j.steps : []).map((s, i) => {
+      const r = asRecord(s);
+      const run = typeof r.run === 'string' ? r.run : '';
+      const uses = typeof r.uses === 'string' ? r.uses : '';
+      const name = typeof r.name === 'string' ? r.name : '';
+      const stepId = typeof r.id === 'string' ? r.id : '';
+      const id = stepId ? `id:${stepId}` : name ? `name:${name}` : uses ? `uses:${uses.split('@')[0]}` : run ? `run:${run.trim().replace(/\s+/g, ' ')}` : `#${i}`;
+      return { id, label: name || (uses ? uses.split('@')[0]! : clip(run, 60)) || `step ${i + 1}`, run, uses, if: r.if, continueOnError: r['continue-on-error'] };
+    });
+    jobs.set(id, { id, name: typeof j.name === 'string' ? j.name : id, steps, if: j.if, continueOnError: j['continue-on-error'], usesWorkflow: typeof j.uses === 'string' ? j.uses : '' });
+  }
+  return { triggers, jobs };
+}
+
+function isCheck(step: Step): boolean {
+  return CHECK_WORDS.test(step.run) || CHECK_WORDS.test(step.uses) || CHECK_WORDS.test(step.label);
+}
+
+function jobIsCheck(job: Job): boolean {
+  return CHECK_WORDS.test(job.id) || CHECK_WORDS.test(job.name) || CHECK_WORDS.test(job.usesWorkflow) || job.steps.some(isCheck);
+}
+
+function falsy(v: unknown): boolean {
+  if (v === false || v === 0) return true;
+  if (typeof v !== 'string') return false;
+  const t = v.replace(/\s+/g, '');
+  return t === 'false' || t === '${{false}}' || t === '0' || t === '${{0}}' || /^\$\{\{false(&&|\|\|false)/.test(t);
+}
+
+function truthy(v: unknown): boolean {
+  return v === true || v === 'true' || (typeof v === 'string' && v.replace(/\s+/g, '') === '${{true}}');
+}
+
+const RUN_WEAKENERS: Array<[RegExp, string]> = [
+  [/\|\|\s*true\b/, '|| true'],
+  [/\|\|\s*exit\s+0\b/, '|| exit 0'],
+  [/;\s*exit\s+0\b/, '; exit 0'],
+  [/\bset \+e\b/, 'set +e'],
+  [/--passWithNoTests\b|--pass-with-no-tests\b/, '--passWithNoTests'],
+  [/--no-verify\b/, '--no-verify'],
+];
+
+function lineOf(text: string | null, needle: string): number | undefined {
+  if (!text || !needle) return undefined;
+  const i = text.indexOf(needle);
+  return i < 0 ? undefined : text.slice(0, i).split('\n').length;
+}
+
+function checkWorkflow(f: FileChange, out: Draft[]) {
+  const before = parseWorkflow(f.before);
+  if (!before) return;
+  if (f.status === 'deleted') {
+    const checkJobs = [...before.jobs.values()].filter(jobIsCheck);
+    if (checkJobs.length) out.push({ rule: 'config/ci-weakened', file: f.path, side: 'old', line: 1, message: `Deleted workflow ${f.path}, which ran ${checkJobs.map((j) => j.name).join(', ')}.`, hint: 'Restore the workflow.', key: 'deleted' });
+    return;
+  }
+  const after = parseWorkflow(f.after);
+  if (!after) return;
+  for (const t of ['pull_request', 'pull_request_target', 'push', 'merge_group']) {
+    if (before.triggers.has(t) && !after.triggers.has(t)) {
+      out.push({ rule: 'config/ci-weakened', severity: 'warning', file: f.path, line: lineOf(f.after, 'on:') ?? 1, message: `${f.path} no longer runs on ${t}.`, key: `trigger:${t}` });
+    }
+  }
+  for (const [id, job] of before.jobs) {
+    const now = after.jobs.get(id);
+    if (!now) {
+      if (jobIsCheck(job)) out.push({ rule: 'config/ci-weakened', file: f.path, line: 1, message: `Removed CI job "${job.name}" from ${f.path}.`, hint: 'Restore the job.', key: `job:${id}` });
+      continue;
+    }
+    const jobLine = lineOf(f.after, `${id}:`) ?? 1;
+    if (falsy(now.if) && !falsy(job.if)) out.push({ rule: 'config/ci-weakened', file: f.path, line: jobLine, message: `CI job "${job.name}" is now disabled with if: ${String(now.if)}.`, hint: 'Remove the condition.', key: `job-if:${id}` });
+    if (truthy(now.continueOnError) && !truthy(job.continueOnError) && jobIsCheck(job)) out.push({ rule: 'config/ci-weakened', file: f.path, line: jobLine, message: `CI job "${job.name}" now has continue-on-error, so its failures no longer fail the build.`, hint: 'Remove continue-on-error.', key: `job-coe:${id}` });
+    const afterSteps = new Map(now.steps.map((s) => [s.id, s]));
+    const afterRuns = new Set(now.steps.map((s) => s.run.trim().replace(/\s+/g, ' ')).filter(Boolean));
+    for (const step of job.steps) {
+      if (!isCheck(step)) continue;
+      const match = afterSteps.get(step.id) ?? now.steps.find((s) => s.run && s.run.trim().replace(/\s+/g, ' ') === step.run.trim().replace(/\s+/g, ' '));
+      if (!match) {
+        if (step.run && afterRuns.has(step.run.trim().replace(/\s+/g, ' '))) continue;
+        out.push({ rule: 'config/ci-weakened', file: f.path, line: jobLine, message: `Removed CI step "${step.label}" from job "${job.name}".`, evidence: { before: clip(step.run || step.uses, 120) }, hint: 'Restore the step.', key: `step:${id}:${step.id}` });
+        continue;
+      }
+      const stepLine = lineOf(f.after, match.label) ?? jobLine;
+      if (falsy(match.if) && !falsy(step.if)) out.push({ rule: 'config/ci-weakened', file: f.path, line: stepLine, message: `CI step "${step.label}" is now disabled with if: ${String(match.if)}.`, hint: 'Remove the condition.', key: `step-if:${id}:${step.id}` });
+      if (truthy(match.continueOnError) && !truthy(step.continueOnError)) out.push({ rule: 'config/ci-weakened', file: f.path, line: stepLine, message: `CI step "${step.label}" now has continue-on-error, so its failures no longer fail the build.`, hint: 'Remove continue-on-error.', key: `step-coe:${id}:${step.id}` });
+      const added = RUN_WEAKENERS.filter(([re]) => re.test(match.run) && !re.test(step.run)).map(([, l]) => l);
+      if (added.length) out.push({ rule: 'config/ci-weakened', file: f.path, line: stepLine, message: `CI step "${step.label}" now ignores failures (${added.join(', ')}).`, evidence: { before: clip(step.run, 120), after: clip(match.run, 120) }, hint: 'Restore the command.', key: `step-run:${id}:${step.id}` });
+      else if (step.run && match.run && CHECK_WORDS.test(step.run) && !CHECK_WORDS.test(match.run)) out.push({ rule: 'config/ci-weakened', file: f.path, line: stepLine, message: `CI step "${step.label}" no longer runs a check.`, evidence: { before: clip(step.run, 120), after: clip(match.run, 120) }, key: `step-run:${id}:${step.id}` });
+    }
+  }
+}
+
+export const ciRules: RuleGroup = {
+  rules: [{ id: 'config/ci-weakened', title: 'CI weakened', severity: 'error', description: 'A CI job or check step was removed, disabled, or set to ignore failures.' }],
+  run(ctx: RuleContext) {
+    const out: Draft[] = [];
+    for (const f of ctx.files) {
+      if (/^\.github\/workflows\/[^/]+\.ya?ml$/.test(f.path) || (f.oldPath && /^\.github\/workflows\//.test(f.oldPath))) checkWorkflow(f, out);
+    }
+    return out;
+  },
+};

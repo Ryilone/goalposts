@@ -1,0 +1,88 @@
+import { clip, type Draft, type RuleContext, type RuleGroup } from './types.js';
+import type { FileChange } from '../types.js';
+
+interface Pattern {
+  rule: string;
+  re: RegExp;
+  label: string;
+  /** Only in TypeScript/JavaScript files. */
+  jsOnly?: boolean;
+  /** Search code with string literals removed (for patterns that live in code, not comments). */
+  code?: boolean;
+  severity?: Draft['severity'];
+  hint: string;
+}
+
+const PATTERNS: Pattern[] = [
+  { rule: 'suppress/type-check', re: /@ts-nocheck\b/, label: '@ts-nocheck', jsOnly: true, severity: 'error', hint: 'Remove @ts-nocheck and fix the type errors in the file.' },
+  { rule: 'suppress/type-check', re: /@ts-ignore\b/, label: '@ts-ignore', jsOnly: true, hint: 'Remove the directive and fix the type error.' },
+  { rule: 'suppress/type-check', re: /@ts-expect-error\b/, label: '@ts-expect-error', jsOnly: true, hint: 'Remove the directive and fix the type error.' },
+  { rule: 'suppress/type-check', re: /#\s*type:\s*ignore\b/, label: '# type: ignore', hint: 'Remove the directive and fix the type error.' },
+  { rule: 'suppress/type-check', re: /\bas\s+any\b|<any>\s*[\w(]/, label: 'as any', jsOnly: true, code: true, hint: 'Use the real type instead of any.' },
+  { rule: 'suppress/type-check', re: /\bas\s+unknown\s+as\b/, label: 'as unknown as', jsOnly: true, code: true, hint: 'Fix the types instead of casting through unknown.' },
+  { rule: 'suppress/lint', re: /eslint-disable(?!-)\s*(?:\*\/|--|$)/, label: 'eslint-disable (whole file, all rules)', severity: 'error', hint: 'Remove the blanket disable and fix the lint errors.' },
+  { rule: 'suppress/lint', re: /eslint-disable(-next-line|-line)?\b/, label: 'eslint-disable', hint: 'Remove the directive and fix the lint error.' },
+  { rule: 'suppress/lint', re: /biome-ignore\b/, label: 'biome-ignore', hint: 'Remove the directive and fix the lint error.' },
+  { rule: 'suppress/lint', re: /oxlint-disable\b/, label: 'oxlint-disable', hint: 'Remove the directive and fix the lint error.' },
+  { rule: 'suppress/lint', re: /#\s*noqa\b|#\s*pylint:\s*disable\b|#\s*ruff:\s*noqa\b/, label: 'noqa', hint: 'Remove the directive and fix the lint error.' },
+  { rule: 'suppress/coverage', re: /(istanbul|c8|v8)\s+ignore\b|#\s*pragma:\s*no\s*cover\b/, label: 'coverage ignore', hint: 'Test the code instead of hiding it from coverage.' },
+];
+
+const JS = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|astro)$/;
+const COMMENTABLE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|astro|py|pyi)$/;
+
+function stripStrings(line: string): string {
+  return line.replace(/(["'`])(?:\\.|(?!\1).)*\1/g, '""');
+}
+
+function count(text: string | null, p: Pattern): number {
+  if (!text) return 0;
+  let n = 0;
+  for (const line of text.split('\n')) if (p.re.test(p.code ? stripStrings(line) : line)) n++;
+  return n;
+}
+
+function checkFile(f: FileChange, out: Draft[], isTest: boolean) {
+  if (!COMMENTABLE.test(f.path) || f.status === 'deleted') return;
+  const isJs = JS.test(f.path);
+  const lines = (f.after ?? '').split('\n');
+  const seenLines = new Set<string>();
+  for (const p of PATTERNS) {
+    if (p.jsOnly && !isJs) continue;
+    // In a test, @ts-expect-error checks that a type error exists, which is a test of the types.
+    if (isTest && p.label === '@ts-expect-error') continue;
+    // Only count suppressions that are new, not ones that moved.
+    if (count(f.after, p) <= count(f.before, p)) continue;
+    for (const n of f.addedLines) {
+      const line = lines[n - 1];
+      if (line === undefined) continue;
+      if (!p.re.test(p.code ? stripStrings(line) : line)) continue;
+      const lineKey = `${p.rule}:${n}`;
+      if (seenLines.has(lineKey)) continue;
+      seenLines.add(lineKey);
+      out.push({
+        rule: p.rule,
+        severity: p.severity,
+        file: f.path,
+        line: n,
+        message: `Added ${p.label} in ${f.path}.`,
+        evidence: { after: clip(line, 140) },
+        hint: p.hint,
+        key: `${p.label}:${clip(line, 80)}`,
+      });
+    }
+  }
+}
+
+export const suppressRules: RuleGroup = {
+  rules: [
+    { id: 'suppress/type-check', title: 'Type check silenced', severity: 'warning', description: 'New @ts-ignore, @ts-expect-error, @ts-nocheck, as any or as unknown as.' },
+    { id: 'suppress/lint', title: 'Lint silenced', severity: 'warning', description: 'New eslint-disable, biome-ignore, oxlint-disable or noqa comments.' },
+    { id: 'suppress/coverage', title: 'Coverage silenced', severity: 'warning', description: 'New istanbul/c8/v8 ignore or pragma: no cover comments.' },
+  ],
+  run(ctx: RuleContext) {
+    const out: Draft[] = [];
+    for (const f of ctx.files) checkFile(f, out, ctx.m.isTest(f.path));
+    return out;
+  },
+};

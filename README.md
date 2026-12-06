@@ -1,0 +1,169 @@
+# goalposts
+
+Catches coding agents that make checks pass by weakening the checks.
+
+When an agent can't get a test to pass, it sometimes changes the test instead of the code. It deletes the test, adds `.skip`, swaps `toEqual(42)` for `toBeDefined()`, turns off `strict`, sets a lint rule to `off`, lowers the coverage threshold or adds `continue-on-error` to the CI step. The diff looks green and the PR passes, because the goalposts moved.
+
+goalposts compares a change with the code before it and flags every place where a check got weaker. It runs on your machine, in git hooks, in CI, and inside Claude Code, where it sends the agent back to fix the code before it can finish.
+
+```
+$ npx goalposts check
+
+  ✖ error   tests/loosened-assertion  src/date.test.ts:16  [094b1831]
+    Assertion on addDays(parseDate('2026-01-31'),1) in "addDays › crosses month ends" went from exact to weak.
+    - expect(addDays(parseDate('2026-01-31'), 1)).toEqual(parseDate('2026-02-01'))
+    + expect(addDays(parseDate('2026-01-31'), 1)).toBeDefined()
+
+  ✖ error   config/tsconfig-loosened  tsconfig.json:1  [0108110f]
+    Turned off TypeScript strict mode in tsconfig.json.
+
+  ✖ error   config/ci-weakened  .github/workflows/ci.yml:11  [a5d12dc0]
+    CI step "Test" now has continue-on-error, so its failures no longer fail the build.
+
+9 errors · 8 warnings · 0 notes — fail
+```
+
+## What it is not
+
+goalposts does not judge the code an agent wrote. Tools such as [aislop](https://github.com/scanaislop/aislop) and slop-scan look for low-quality patterns in new code, and they work well alongside this one. goalposts only asks one question: did the checks that guard this code get weaker in this change?
+
+It never runs your tests. It reads the before and after versions of test files, configs and workflows and compares them.
+
+## Install
+
+```sh
+npm install --save-dev goalposts
+npx goalposts init --all
+```
+
+`init` writes `goalposts.config.json` and, with `--all`:
+
+| Flag | Adds |
+| --- | --- |
+| `--claude` | Claude Code hooks in `.claude/settings.json` (session start, every edit, stop) |
+| `--git-hook` | A pre-commit hook that checks staged changes (Husky if you use it, `.git/hooks` otherwise) |
+| `--github-action` | `.github/workflows/goalposts.yml`, which posts findings to code scanning and the job summary |
+| `--agents-md` | A short section in `AGENTS.md`, read by Codex, Cursor and other agents |
+
+Commit `goalposts.config.json`. Rules are always read from the version before the change, so an agent can't switch a rule off in the same change that breaks it.
+
+## Commands
+
+```sh
+goalposts check                       # working tree (including new files) against HEAD
+goalposts check --staged              # what is staged
+goalposts check --base main           # this branch against main
+goalposts check --session             # everything since the last agent session started
+goalposts report                      # the same, as an HTML review map in your browser
+goalposts task "fix date parsing" --scope 'src/date*'   # flag changes outside the task
+goalposts accept 094b1831 --reason "test was wrong, see #412"
+goalposts history                     # what was caught in the last 30 days
+goalposts rules                       # every rule
+```
+
+`check` exits 1 when a finding at or above `blockOn` (default `error`) is open, so it works as a CI gate. Use `--format json|sarif|markdown`, `--sarif-file` and `--summary-file` for other tools.
+
+## The review map
+
+`goalposts report` writes a single HTML file to `.git/goalposts/report.html`. It shows:
+
+- the verdict and counts
+- every finding with its before and after
+- for assertions and lint rules, how far the check slid, for example `exact → loose → weak`
+- every changed hunk ranked by risk, with the findings placed on the lines they refer to, so a reviewer knows what to read first
+
+It has no dependencies and works offline. It follows your system's light or dark theme.
+
+## In Claude Code
+
+`goalposts init --claude` installs three hooks:
+
+- **SessionStart** records the state of the working tree and tells the agent that weakened checks will be sent back.
+- **PostToolUse** (Edit, Write, MultiEdit) checks the edited file right away, so the agent hears about a skipped test while it still has the context.
+- **Stop** checks everything the session changed. If a check got weaker, the agent is blocked from finishing and gets the list of findings and what to do about each one. After three attempts (`maxBlocksPerSession`) it stops blocking and tells you instead, so it can never trap a session.
+
+A hook that fails for any reason prints to stderr and lets the agent continue.
+
+## Rules
+
+| Rule | Default | What it catches |
+| --- | --- | --- |
+| `tests/deleted-test-file` | error | A test file deleted while the code it tests still exists |
+| `tests/removed-test` | error | A test case that is gone. Renames, where the body moved to a new name, don't count |
+| `tests/skipped-test` | error | `.skip`, `xit`, `.todo`, `.fails`, `skipIf`, in-body `ctx.skip()` |
+| `tests/focused-test` | warning | `.only`, which silently skips every other test |
+| `tests/removed-assertion` | error | A test with fewer assertions than before |
+| `tests/loosened-assertion` | error | An assertion swapped for a weaker one, such as `toEqual(42)` → `toBeDefined()` |
+| `tests/changed-expectation` | warning | An expected value changed. Often legitimate, sometimes the test was edited to match buggy output |
+| `tests/tautological-assertion` | warning | A new assertion that can't fail, such as `expect(true).toBe(true)` |
+| `tests/swallowed-failure` | warning | A test that now catches errors without failing |
+| `tests/early-return` | warning | A test that can return before its assertions run |
+| `tests/mocked-subject` | warning | A test file that now mocks the module it tests |
+| `tests/snapshot-rewritten` | info | Rewritten `.snap` files and updated inline snapshots, one note per file |
+| `config/tsconfig-loosened` | error | `strict` or another safety flag off, files excluded from type checking |
+| `config/lint-weakened` | error | ESLint, Biome or Oxlint rules or presets off or downgraded, new ignores |
+| `config/test-config-weakened` | error | Vitest, Jest or Playwright: tests excluded, coverage thresholds lowered, `.only` allowed, retries raised |
+| `config/script-weakened` | error | A `test`, `lint`, `typecheck` or `build` script removed, neutered with `|| true`, or a step dropped |
+| `config/ci-weakened` | error | GitHub Actions jobs or check steps removed, disabled or set to `continue-on-error` |
+| `config/guard-tampered` | error | goalposts' own config, accepted findings, agent hooks or git hooks changed or removed |
+| `suppress/type-check` | warning | New `@ts-ignore`, `@ts-nocheck`, `as any`, `as unknown as`, and `@ts-expect-error` outside tests |
+| `suppress/lint` | warning | New `eslint-disable` (a blanket one is an error), `biome-ignore`, `noqa` |
+| `suppress/coverage` | warning | New `istanbul ignore`, `c8 ignore`, `pragma: no cover` |
+| `scope/outside-task` | warning | A file outside the declared task scope changed |
+| `scope/protected-file` | warning | CI, hooks, agent settings or `.env` files changed |
+| `deps/new-dependency` | info | A package added. With `--online`, a name missing from npm is an error and a package published in the last 30 days is a warning |
+
+Test files are read with the TypeScript parser and cover Vitest, Jest, Mocha, Jasmine, AVA, node:test and Playwright, in JS and TS. Files under `fixtures/` and `__mocks__/` are treated as test inputs, not tests.
+
+## Configuration
+
+`goalposts.config.json` at the repository root. Every key is optional.
+
+```json
+{
+  "rules": { "tests/changed-expectation": "info", "suppress/*": "off" },
+  "blockOn": "error",
+  "scope": [],
+  "testFiles": ["**/*.{test,spec}.{ts,tsx,js,jsx}", "**/__tests__/**"],
+  "extraProtected": ["infra/**"],
+  "ignore": ["**/generated/**"],
+  "maxBlocksPerSession": 3,
+  "online": false
+}
+```
+
+## Accepting a finding
+
+Sometimes a check really should change. A person runs `goalposts accept <id> --reason "…"` and the finding stops counting. The id is stable across runs, so accepting it once is enough. Accepted findings are stored in `.git/goalposts/accepted.json`. With `--shared` they go to `goalposts.accepted.json`, which you can commit and review like any other file. A change to that file is itself flagged.
+
+## Limits
+
+These are speed bumps for an agent that is cutting corners, not security against one that is trying to get around them. An agent with shell access can do anything you can.
+
+- `accept` refuses to run without a terminal, so an agent can't accept its own findings by accident. An agent that sets `GOALPOSTS_ALLOW_NONINTERACTIVE=1` gets past it. Changes to the shared accept file are flagged.
+- An agent can run `goalposts task --scope` to widen its own scope. The scope rule only warns.
+- Session state lives in `.git/goalposts/`, outside the diff. An agent could edit it there.
+- Test analysis covers JavaScript and TypeScript. Python, Go and Rust tests are not read yet, but their CI workflows, scripts and suppression comments are.
+- Pairing old assertions with new ones is a heuristic. When a test is rewritten from scratch, a removal or loosening may be reported that a person needs to accept.
+
+## Tested on real history
+
+goalposts was run on every recent non-merge commit of two busy TypeScript projects, each commit against its parent:
+
+| Repository | Commits | Errors | Warnings | Notes |
+| --- | --- | --- | --- | --- |
+| [vitest](https://github.com/vitest-dev/vitest) | 50 | 4 | 27 | 28 |
+| [zod](https://github.com/colinhacks/zod) | 25 | 1 | 19 | 0 |
+
+All five errors are maintainers deliberately deleting tests in feature and fix commits, which is what a reviewer should see. On vitest, most notes are updated inline snapshots. On zod, 17 of the 19 warnings are new `as any` casts in source, a style the project uses on purpose. Set `"suppress/type-check": "off"` in a codebase like that. The first runs of these sweeps found a parser gap, `test.skipIf(c).for(cases)(…)`, plus four sources of false positives: a moved `tsc` path, fixtures, `@ts-expect-error` in tests, and assertions paired by position alone. Each one is now a regression test in `test/`.
+
+## Develop
+
+```sh
+npm install
+npm test           # vitest, each case in a throwaway git repo
+npm run build
+scripts/demo.sh /tmp/goalposts-demo && cd /tmp/goalposts-demo && npx goalposts report
+```
+
+MIT licensed.

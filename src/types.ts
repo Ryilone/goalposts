@@ -1,0 +1,114 @@
+export type Severity = 'error' | 'warning' | 'info';
+
+export const SEVERITY_RANK: Record<Severity, number> = { error: 3, warning: 2, info: 1 };
+
+export type FileStatus = 'added' | 'modified' | 'deleted' | 'renamed';
+
+export interface DiffLine {
+  kind: 'ctx' | 'add' | 'del';
+  text: string;
+  oldNo?: number;
+  newNo?: number;
+}
+
+export interface Hunk {
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  header: string;
+  lines: DiffLine[];
+}
+
+export interface FileChange {
+  path: string;
+  oldPath?: string;
+  status: FileStatus;
+  /** File contents before the change; null when added, binary or too large. */
+  before: string | null;
+  /** File contents after the change; null when deleted, binary or too large. */
+  after: string | null;
+  binary: boolean;
+  hunks: Hunk[];
+  /** New-side line numbers that were added. */
+  addedLines: Set<number>;
+  /** Old-side line numbers that were deleted. */
+  deletedLines: Set<number>;
+  additions: number;
+  deletions: number;
+}
+
+export interface ChangeSet {
+  root: string;
+  baseLabel: string;
+  headLabel: string;
+  baseTree: string;
+  headTree: string;
+  files: FileChange[];
+  /** Reads a file from the base tree (null when absent). */
+  readBase(path: string): string | null;
+  /** Reads a file from the head tree (null when absent). */
+  readHead(path: string): string | null;
+}
+
+export interface Evidence {
+  before?: string;
+  after?: string;
+}
+
+export interface Finding {
+  rule: string;
+  severity: Severity;
+  file: string;
+  /** Line in the new version of the file (or old version when side is 'old'). */
+  line?: number;
+  side?: 'new' | 'old';
+  message: string;
+  evidence?: Evidence;
+  /** What the agent (or person) should do about it. */
+  hint?: string;
+  /** For a check that slid down a scale (assertion strength, lint level): the scale, low to high, and both positions. */
+  levels?: { scale: string[]; before: number; after: number };
+  /** Stable key used to accept a finding. Filled in by the engine. */
+  id: string;
+  /** Extra text folded into the id so two findings on one line stay distinct. */
+  key?: string;
+  accepted?: { reason: string; at: string };
+}
+
+export interface RuleMeta {
+  id: string;
+  title: string;
+  severity: Severity;
+  description: string;
+}
+
+export interface HunkRisk {
+  file: string;
+  hunkIndex: number;
+  header: string;
+  newStart: number;
+  oldStart: number;
+  score: number;
+  reasons: string[];
+  findingIds: string[];
+}
+
+export interface Report {
+  version: 1;
+  tool: { name: 'goalposts'; version: string };
+  root: string;
+  base: string;
+  head: string;
+  createdAt: string;
+  scope: string[];
+  task?: { description: string; scope: string[]; at: string };
+  files: Array<{ path: string; oldPath?: string; status: FileStatus; additions: number; deletions: number; kind: FileKind }>;
+  findings: Finding[];
+  reviewMap: HunkRisk[];
+  counts: Record<Severity, number>;
+  accepted: number;
+  verdict: 'pass' | 'warn' | 'fail';
+}
+
+export type FileKind = 'test' | 'snapshot' | 'config' | 'ci' | 'guard' | 'source' | 'docs' | 'other';
