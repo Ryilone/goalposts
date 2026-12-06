@@ -8,12 +8,13 @@ import { guardRules } from './rules/guard.js';
 import { scopeRules } from './rules/scope.js';
 import { suppressRules } from './rules/suppress.js';
 import { testRules } from './rules/tests.js';
+import { integrityRules } from './rules/integrity.js';
 import type { Draft, RuleContext, RuleGroup } from './rules/types.js';
 import type { AcceptedEntry, Task } from './store.js';
 import { SEVERITY_RANK, type ChangeSet, type Finding, type Report, type RuleMeta, type Severity } from './types.js';
 import { VERSION } from './version.js';
 
-export const RULE_GROUPS: RuleGroup[] = [testRules, configRules, ciRules, guardRules, suppressRules, scopeRules, depRules];
+export const RULE_GROUPS: RuleGroup[] = [testRules, configRules, ciRules, guardRules, suppressRules, scopeRules, depRules, integrityRules];
 
 export const ALL_RULES: RuleMeta[] = RULE_GROUPS.flatMap((g) => g.rules);
 const RULE_BY_ID = new Map(ALL_RULES.map((r) => [r.id, r]));

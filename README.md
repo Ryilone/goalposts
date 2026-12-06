@@ -54,7 +54,7 @@ Commit `goalposts.config.json`. Rules are always read from the version before th
 ```sh
 goalposts check                       # working tree (including new files) against HEAD
 goalposts check --staged              # what is staged
-goalposts check --base main           # this branch against main
+goalposts check --base main           # what merging this branch into main would change
 goalposts check --session             # everything since the last agent session started
 goalposts report                      # the same, as an HTML review map in your browser
 goalposts task "fix date parsing" --scope 'src/date*'   # flag changes outside the task
@@ -152,6 +152,7 @@ EOF
 | `config/ci-weakened` | error | GitHub Actions jobs or check steps removed, disabled or set to `continue-on-error`, or a workflow moved out of `.github/workflows` |
 | `config/unreadable` | error | A config or workflow file that could be read before and now can't, because it is binary, over 2 MB or doesn't parse. A new file that can't be read is a warning, except a Python config, which is an error because the settings behind it can't be compared. A Python config that starts with a byte order mark is passed over, as Python's `tomllib` and `configparser` reject one, and the file the tools fall back to is compared instead; the mark itself is an error on a file that was read before and a warning on a new one |
 | `config/guard-tampered` | error | goalposts' own config, accepted findings, agent hooks or git hooks changed, moved or removed. A goalposts hook moved to another event, given a timeout under a minute or one that isn't a plain number of seconds, given a matcher other than a plain list of tool names that keeps every old one, or with any other field added or changed (such as `async` or `type`), counts too, as does a hook file that no longer parses as plain JSON |
+| `integrity/replaced-by-link` | error | A test, a config goalposts reads or a protected file replaced by a symlink or a submodule, whose contents goalposts can't read. A warning for other files, and for a link that becomes a test, config or protected file, which is checked as all new |
 | `suppress/type-check` | warning | New `@ts-ignore`, `@ts-nocheck`, `as any`, `as unknown as`, `@ts-expect-error` outside tests, `# type: ignore` and `# pyright: ignore` |
 | `suppress/lint` | warning | New `eslint-disable` (a blanket one is an error), `biome-ignore`, `noqa` (a file-wide `# ruff: noqa` is an error) |
 | `suppress/coverage` | warning | New `istanbul ignore`, `c8 ignore`, `pragma: no cover`, `pragma: no branch` |
@@ -190,7 +191,7 @@ In a pull request, a person accepts by approving it; see [In a pull request](#in
 
 ## Where state lives
 
-What goalposts trusts, meaning session records, accepted findings and the task scope, lives outside the repository, one folder per working copy:
+What goalposts trusts, meaning session records, accepted findings, the task scope and its own git folder, lives outside the repository, one folder per working copy. Snapshots of the working tree are taken in that git folder, with its own index and object store, instead of the repository's `.git`, which the agent can write: a file the agent marks `assume-unchanged` or `skip-worktree`, or whose index entry it rewrites, is still read, and an object planted in `.git/objects` under the id of an edited file is never what goalposts reads back. Only the list of tracked files comes from the repository's index. The first snapshot of a working copy reads and stores every file, like a first `git add`.
 
 | System | Folder |
 | --- | --- |
@@ -208,6 +209,12 @@ Without the sandbox, these are speed bumps for an agent that is cutting corners,
 - `accept` refuses to run without a terminal, so an agent can't accept its own findings in passing. Without the sandbox, an agent can still fake a terminal or edit the accepted file, which is why the Stop hook tells you about every accept made during a session.
 - Without the sandbox, an agent can run `goalposts task --scope` to widen its own scope. The scope rule only warns.
 - Without the sandbox, an agent could edit its session record. If the record goes missing, the Stop hook says so and reports every accept on the machine, but a careful edit is not detected.
+- goalposts never runs a command named in the repository's own git config, which the agent can edit and which goalposts' hooks would run outside the sandbox. The git that reads files and merges runs in goalposts' own git folder and never reads `.git/config`, its includes or `.git/hooks`, so a filter, merge driver, diff driver, fsmonitor hook or config-defined hook set there is ignored, not run. It takes only the settings that change how files are stored: line endings, symlinks, the executable bit and file name case. Filters in your global or system config, such as git-lfs, work as usual; a filter set in the repository's config, such as `git lfs install --local` or git-crypt, is not applied, so those files read as changed against a commit. goalposts stops with an error when the repository's `core.worktree` points git at another folder. Its git calls never fetch, so in a partial clone, fetch the commits you compare first.
+- `.gitattributes` can't hide a diff: a file counts as binary only when its contents are.
+- With `--base`, goalposts compares the base with what merging the change into it would produce (`git merge-tree`, git 2.38 or later), so history can't hide a removal. When the merge has conflicts it compares with the branch point instead, since the change can't merge until it is updated. With an older git it does the same, and stops with an error when the branches have more than one merge base.
+- A session snapshot also records ignored files that test tools read anyway, inside ignored folders too: `conftest.py`, the Python, TypeScript, ESLint, Vitest and Jest configs, and the protected files such as `.claude/settings.local.json` and `.env`. Other ignored files, and anything in `node_modules`, are not checked. goalposts' own object store keeps every version of a file that a snapshot recorded; it is not pruned yet.
+- In a sparse checkout, a check against a commit takes a file outside the checkout that git marks `skip-worktree` and that is not on disk as unchanged. A session leaves such files out at both ends instead, so one that leaves the disk during the session reads as deleted.
+- On Windows, git can't see a same-size edit whose modified time was set back, since Windows has no change time that every write updates.
 - Turning hooks off is flagged when it happens in a file in the repo: removing a goalposts hook from `.claude/settings.json`, `.cursor/hooks.json`, `.codex/hooks.json` or `.codex/config.toml`, moving it to another event, narrowing its matcher, giving it a timeout under a minute, changing any other field on it, renaming the file or breaking its JSON, or setting `[features] hooks = false` in `.codex/config.toml`. Turning hooks off in a user-level setting, or in Cursor's settings, is not seen.
 - Files over 2 MB and files with a NUL byte near the start are not read. When a test, config or workflow file that was read before can't be read after, that is an error, so it can't be used to hide a change, but a person has to look at the file itself.
 - In Cursor, the agent hears about a single edit only if Cursor passes `additional_context` on to the model, and you hear about accepts only through the agent's follow-up (see In Cursor). Cursor cloud agents don't run `sessionStart`, so they are checked against the last commit.

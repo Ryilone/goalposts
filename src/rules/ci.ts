@@ -1,5 +1,5 @@
 import YAML from 'yaml';
-import { CHECK_WORDS, clip, renameViews, stripBom, unreadableDraft, type Draft, type RuleContext, type RuleGroup } from './types.js';
+import { CHECK_WORDS, clip, nowLink, renameViews, stripBom, unreadableDraft, type Draft, type RuleContext, type RuleGroup } from './types.js';
 import type { FileChange } from '../types.js';
 
 interface Step {
@@ -101,7 +101,7 @@ function checkWorkflow(f: FileChange, out: Draft[], movedTo?: string) {
   const after = f.status === 'deleted' ? null : parseWorkflow(f.after);
   // A workflow that can't be read (binary, over 2 MB, or not YAML) can't be compared, so it fails closed.
   if (f.status !== 'deleted' && !after && (before || f.status === 'added')) {
-    out.push(unreadableDraft('config/unreadable', f.path, f.status === 'added'));
+    if (!nowLink(f)) out.push(unreadableDraft('config/unreadable', f.path, f.status === 'added'));
     return;
   }
   if (!before) return;

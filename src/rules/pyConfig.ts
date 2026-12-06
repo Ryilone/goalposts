@@ -1,6 +1,6 @@
 import { parse as parseJsonc } from 'jsonc-parser';
 import { parse as parseToml } from 'smol-toml';
-import { clip, stripBom, unreadableDraft, type Draft, type RuleContext } from './types.js';
+import { clip, nowLink, stripBom, unreadableDraft, type Draft, type RuleContext } from './types.js';
 
 /**
  * Python tool config: pytest, coverage.py, mypy, Pyright, Ruff and flake8, read from
@@ -636,6 +636,7 @@ function unreadableConfigs(ctx: RuleContext, out: Draft[]): { base: Set<string>;
     // A file renamed into place is new here, like an added one.
     const isNew = f.status === 'added' || (f.oldPath !== undefined && f.oldPath !== f.path);
     if (!isNew && !readable(f.before)) continue;
+    if (nowLink(f)) continue;
     if (!rejectedByPython(name, f.after)) {
       out.push({ ...unreadableDraft('config/unreadable', f.path, isNew), severity: undefined });
       continue;

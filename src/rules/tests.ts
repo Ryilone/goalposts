@@ -2,7 +2,7 @@ import path from 'node:path';
 import { analyzePythonTestFile, FILE_SUITE } from '../pyTestModel.js';
 import { analyzeTestFile, isExpectedFail, isSkipped, STRENGTH_LABEL, type Assertion, type TestCase, type TestFileModel } from '../testModel.js';
 import type { FileChange } from '../types.js';
-import { clip, unreadableDraft, type Draft, type RuleContext, type RuleGroup } from './types.js';
+import { clip, nowLink, unreadableDraft, type Draft, type RuleContext, type RuleGroup } from './types.js';
 
 const PARSEABLE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|py)$/;
 const PYTHON = /\.py$/;
@@ -528,7 +528,7 @@ export const testRules: RuleGroup = {
           continue;
         }
         if (unreadable.has(f)) {
-          out.push(unreadableDraft('tests/unreadable', f.path, f.status === 'added'));
+          if (!nowLink(f)) out.push(unreadableDraft('tests/unreadable', f.path, f.status === 'added'));
           continue;
         }
         checkTestFile(ctx, f, out, models.get(f)!, news);

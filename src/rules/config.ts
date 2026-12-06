@@ -1,6 +1,6 @@
 import { lintLevel, shapeOf, type Leaf, type Shape } from './configShape.js';
 import { pythonConfigFindings } from './pyConfig.js';
-import { CHECK_WORDS, clip, renameViews, unreadableDraft, type Draft, type RuleContext, type RuleGroup } from './types.js';
+import { CHECK_WORDS, clip, nowLink, renameViews, unreadableDraft, type Draft, type RuleContext, type RuleGroup } from './types.js';
 import type { FileChange } from '../types.js';
 
 const baseName = (p: string) => p.split('/').pop() ?? p;
@@ -409,7 +409,7 @@ export const configRules: RuleGroup = {
         if (!kind) continue;
         const s = shapes(f);
         if (f.status !== 'deleted' && unreadable(f.after, s.after)) {
-          if (f.status === 'added' || !unreadable(f.before, s.before)) out.push(unreadableDraft('config/unreadable', f.path, f.status === 'added'));
+          if (!nowLink(f) && (f.status === 'added' || !unreadable(f.before, s.before))) out.push(unreadableDraft('config/unreadable', f.path, f.status === 'added'));
           continue;
         }
         const from = out.length;

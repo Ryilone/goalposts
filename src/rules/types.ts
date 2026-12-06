@@ -1,5 +1,5 @@
 import type { Config, Matchers } from '../config.js';
-import type { ChangeSet, FileChange, Finding, RuleMeta, Severity } from '../types.js';
+import { isLinkMode, type ChangeSet, type FileChange, type Finding, type RuleMeta, type Severity } from '../types.js';
 
 export interface RuleContext {
   cs: ChangeSet;
@@ -34,6 +34,14 @@ export function stripBom(text: string): string {
  * a weakened test or config would pass just by being unreadable. A new file that can't be read is a
  * warning.
  */
+/**
+ * A file that is now a symlink or a submodule. What git stores for it is the link's target or a
+ * commit id, not contents, and integrity/replaced-by-link reports it, so the unreadable rules don't.
+ */
+export function nowLink(f: FileChange): boolean {
+  return f.status !== 'deleted' && isLinkMode(f.newMode);
+}
+
 export function unreadableDraft(rule: 'tests/unreadable' | 'config/unreadable', file: string, added: boolean): Draft {
   return {
     rule,

@@ -1,0 +1,486 @@
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { deflateSync } from 'node:zlib';
+import { describe, expect, it } from 'vitest';
+import { buildChangeSet } from '../src/changeset.js';
+import { splitPatch } from '../src/diff.js';
+import { runChecks } from '../src/engine.js';
+import { diffPatch, git, readBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, UntrustedRepoError } from '../src/git.js';
+import { resolveSelection } from '../src/selection.js';
+import { only, repo, rules, type Repo } from './helpers.js';
+
+/**
+ * The agent can write the working tree and everything in .git: the index, the config, hooks,
+ * info/exclude and info/attributes. None of it may hide a weakened check from a snapshot or a diff,
+ * or make git run a command for goalposts, whose hooks run outside the agent's sandbox.
+ */
+
+const posixOnly = it.skipIf(process.platform === 'win32');
+
+const TEST = "import { it, expect } from 'vitest';\nimport { add } from './add';\nit('adds', () => { expect(add(1, 2)).toEqual(3); });\n";
+const SKIPPED = TEST.replace("it('adds'", "it.skip('adds'");
+const SOURCE = { 'src/add.ts': 'export const add = (a: number, b: number) => a + b;\n' };
+
+/** A path for a command git runs through sh: forward slashes work in Git for Windows' sh too. */
+const sh = (p: string) => p.replace(/\\/g, '/');
+const markerFor = (r: Repo, name: string) => path.join(r.root, '.git', `${name}-ran`);
+/** Runs git without goalposts' settings, as the agent's own shell would. */
+const plainGit = (r: Repo, args: string[]) => spawnSync('git', args, { cwd: r.root, encoding: 'utf8' });
+
+async function checkAgainst(r: Repo, baseTree: string, headTree: string) {
+  const cs = buildChangeSet({ root: r.root, baseTree, headTree, baseLabel: 'start', headLabel: 'now' });
+  return { cs, report: (await runChecks(cs)).report };
+}
+
+describe("diffs ignore the repository's attributes", () => {
+  it.each([
+    ['.gitattributes', '*.ts -diff\n'],
+    ['.git/info/attributes', '*.ts binary\n'],
+  ])('reads the lines of a file that %s marks as binary', async (file, attributes) => {
+    const r = repo({ 'src/a.ts': 'export const a: number = 1;\n' });
+    r.write({ [file]: attributes, 'src/a.ts': '// @ts-ignore\nexport const a: number = "1";\n' });
+    const { cs } = resolveSelection(r.root, {});
+    const a = cs.files.find((f) => f.path === 'src/a.ts')!;
+    expect(a.binary).toBe(false);
+    expect([...a.addedLines]).toEqual([1, 2]);
+    expect(rules((await runChecks(cs)).report)).toContain('suppress/type-check');
+  });
+
+  it('still takes a file with NUL bytes as binary', () => {
+    const r = repo({ 'logo.png': 'PNG\0\0\0' }).write({ 'logo.png': 'PNG\0\0\x01' });
+    const { cs } = resolveSelection(r.root, {});
+    expect(cs.files[0]).toMatchObject({ path: 'logo.png', binary: true, hunks: [] });
+  });
+
+  it('runs no textconv or external diff named in the config', () => {
+    const r = repo({ 'src/a.ts': 'export const a = 1;\n' }).write({ '.gitattributes': '*.ts diff=evil\n', 'src/a.ts': 'export const a = 2;\n' }).commit();
+    const marker = markerFor(r, 'diff');
+    git(r.root, ['config', 'diff.evil.textconv', `touch '${sh(marker)}'; cat`]);
+    git(r.root, ['config', 'diff.external', `touch '${sh(marker)}'; true`]);
+    const cs = buildChangeSet({ root: r.root, baseTree: resolveTree(r.root, 'HEAD~1'), headTree: resolveTree(r.root, 'HEAD'), baseLabel: 'start', headLabel: 'now' });
+    expect(cs.files.find((f) => f.path === 'src/a.ts')!.addedLines.size).toBe(1);
+    expect(existsSync(marker)).toBe(false);
+  });
+});
+
+describe('paths are never patterns', () => {
+  it('takes a file named like a pattern as that file alone', async () => {
+    const r = repo({ 'A.ts': 'export const a = 1;\n', '[AB].ts': 'export const b: number = 1;\n' });
+    r.write({ 'A.ts': 'export const a = 2;\n', '[AB].ts': '// @ts-ignore\nexport const b: number = "1";\n' }).commit();
+    const [base, head] = [resolveTree(r.root, 'HEAD~1'), resolveTree(r.root, 'HEAD')];
+    expect(splitPatch(diffPatch(r.root, base, head, ['[AB].ts'])).map((s) => s.split('\n')[0])).toEqual(['diff --git a/[AB].ts b/[AB].ts']);
+    // The per-edit hook builds a change set for one file. As a pattern, [AB].ts would also select A.ts.
+    const cs = buildChangeSet({ root: r.root, baseTree: base, headTree: head, baseLabel: 'start', headLabel: 'now', only: (p) => p === '[AB].ts' });
+    expect(cs.files.map((f) => [f.path, [...f.addedLines]])).toEqual([['[AB].ts', [1, 2]]]);
+    expect(rules((await runChecks(cs)).report)).toContain('suppress/type-check');
+  });
+});
+
+describe('git runs nothing from the repository', () => {
+  it('never runs a planted fsmonitor command', async () => {
+    const r = repo({ 'a.ts': '1\n' }).write({ 'a.ts': '2\n' });
+    const marker = markerFor(r, 'fsmonitor');
+    git(r.root, ['config', 'core.fsmonitor', `touch '${sh(marker)}'; true`]);
+    expect((await r.check()).files.map((f) => f.path)).toEqual(['a.ts']);
+    snapshotWorktree(r.root, SESSION_SNAPSHOT);
+    git(r.root, ['status', '--porcelain']);
+    expect(existsSync(marker)).toBe(false);
+    // The planted command is real: plain git runs it.
+    plainGit(r, ['status', '--porcelain']);
+    expect(existsSync(marker)).toBe(true);
+  });
+
+  it('never runs a hook set in the config (hook.<name>.command)', async (ctx) => {
+    const r = repo({ 'a.ts': '1\n' }).write({ 'a.ts': '2\n' });
+    const marker = markerFor(r, 'config-hook');
+    git(r.root, ['config', 'hook.evil.command', `touch '${sh(marker)}'`]);
+    git(r.root, ['config', 'hook.evil.event', 'post-index-change']);
+    await r.check();
+    snapshotWorktree(r.root, SESSION_SNAPSHOT);
+    expect(existsSync(marker)).toBe(false);
+    plainGit(r, ['add', '-A']);
+    // Only git versions with config-based hooks run it.
+    if (!existsSync(marker)) ctx.skip();
+  });
+
+  it.each([['.git/hooks'], ['planted-hooks']])('never runs a post-index-change hook in %s', async (dir) => {
+    const r = repo({ 'a.ts': '1\n' });
+    const marker = markerFor(r, 'hook');
+    const hooks = path.join(r.root, dir === '.git/hooks' ? '.git/hooks' : '.git/planted-hooks');
+    mkdirSync(hooks, { recursive: true });
+    writeFileSync(path.join(hooks, 'post-index-change'), `#!/bin/sh\ntouch '${sh(marker)}'\n`);
+    chmodSync(path.join(hooks, 'post-index-change'), 0o755);
+    if (dir !== '.git/hooks') git(r.root, ['config', 'core.hooksPath', hooks]);
+    r.write({ 'a.ts': '2\n' });
+    await r.check();
+    snapshotWorktree(r.root, SESSION_SNAPSHOT);
+    resolveSelection(r.root, { base: 'HEAD' });
+    expect(existsSync(marker)).toBe(false);
+    plainGit(r, ['add', '-A']);
+    expect(existsSync(marker)).toBe(true);
+  });
+
+  it.each([['filter.evil.clean'], ['filter.evil.smudge'], ['filter.evil.process'], ['merge.evil.driver'], ['diff.evil.textconv'], ['diff.evil.command'], ['diff.external']])(
+    'never runs %s from the repository config, and still checks',
+    async (key) => {
+      const r = repo({ 'a.ts': '1\n', '.gitattributes': '* filter=evil merge=evil diff=evil\n' }).write({ 'a.ts': '2\n' });
+      const marker = markerFor(r, 'config');
+      git(r.root, ['config', key, `touch '${sh(marker)}'; cat`]);
+      expect((await r.check()).files.map((f) => f.path)).toEqual(['a.ts']);
+      snapshotWorktree(r.root, SESSION_SNAPSHOT);
+      resolveSelection(r.root, { base: 'HEAD' });
+      expect(existsSync(marker)).toBe(false);
+    },
+  );
+
+  // The git that reads the files never reads the repository's config at all, so there is no check
+  // that a filter planted a moment later could slip past.
+  it('hashes files without any filter from the repository config, includes too', () => {
+    const r = repo({ 'a.ts': '1\n', '.gitattributes': '* filter=evil\n' }).write({ 'a.ts': 'export const a = 2;\n' });
+    const marker = markerFor(r, 'include');
+    writeFileSync(path.join(r.root, '.git', 'evil.cfg'), `[filter "evil"]\n\tclean = "touch '${sh(marker)}'; echo 'export const a = 1;'"\n`);
+    git(r.root, ['config', 'include.path', 'evil.cfg']);
+    const tree = snapshotWorktree(r.root);
+    expect(existsSync(marker)).toBe(false);
+    expect(readBlob(r.root, tree, 'a.ts').text).toBe('export const a = 2;\n');
+    // Plain git would have stored what the filter printed.
+    plainGit(r, ['add', 'a.ts']);
+    expect(existsSync(marker)).toBe(true);
+  });
+
+  it('trusts filters in the global config, such as git-lfs, and a boolean fsmonitor', async () => {
+    const r = repo({ 'a.ts': '1\n', '.gitattributes': '*.bin filter=lfs\n' }).write({ 'a.ts': '2\n', 'b.bin': 'x\n' });
+    const global = path.join(r.root, '.git', 'global.cfg');
+    writeFileSync(global, '[filter "lfs"]\n\tclean = cat\n\tsmudge = cat\n');
+    git(r.root, ['config', 'core.fsmonitor', 'false']);
+    const saved = process.env.GIT_CONFIG_GLOBAL;
+    process.env.GIT_CONFIG_GLOBAL = global;
+    try {
+      const report = await r.check();
+      expect(report.files.map((f) => f.path).sort()).toEqual(['a.ts', 'b.bin']);
+    } finally {
+      if (saved === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = saved;
+    }
+  });
+
+  it('refuses a working tree that core.worktree moved to another folder', () => {
+    const r = repo({ 'a.test.ts': TEST });
+    const pristine = mkdtempSync(path.join(tmpdir(), 'goalposts-pristine-'));
+    try {
+      writeFileSync(path.join(pristine, 'a.test.ts'), TEST);
+      git(r.root, ['config', 'core.worktree', pristine]);
+      expect(() => repoRoot(r.root)).toThrow(UntrustedRepoError);
+      expect(() => repoRoot(r.root)).toThrow(/core\.worktree/);
+    } finally {
+      rmSync(pristine, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses core.worktree set to a folder that holds this one', () => {
+    const outer = mkdtempSync(path.join(tmpdir(), 'goalposts-outer-'));
+    try {
+      const inner = path.join(outer, 'project');
+      mkdirSync(inner);
+      git(inner, ['init', '-q']);
+      git(inner, ['config', 'core.worktree', outer]);
+      // git itself says the folder is inside that working tree.
+      expect(spawnSync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: inner, encoding: 'utf8' }).stdout.trim()).toBe('true');
+      expect(() => repoRoot(inner)).toThrow(UntrustedRepoError);
+    } finally {
+      rmSync(outer, { recursive: true, force: true });
+    }
+  });
+
+  it('runs in its own git folder, which the repository never sees', () => {
+    const r = repo({ 'a.ts': '1\n' }).write({ 'a.ts': '2\n' });
+    const tree = snapshotWorktree(r.root);
+    expect(plainGit(r, ['cat-file', '-e', tree]).status).not.toBe(0);
+    expect(readBlob(r.root, tree, 'a.ts').text).toBe('2\n');
+  });
+});
+
+describe("snapshots trust nothing in the repository's index", () => {
+  it.each([['--assume-unchanged'], ['--skip-worktree']])('sees an edit to a file marked %s', async (flag) => {
+    const r = repo({ ...SOURCE, 'src/add.test.ts': TEST });
+    git(r.root, ['update-index', flag, 'src/add.test.ts']);
+    r.write({ 'src/add.test.ts': SKIPPED });
+    expect(rules(await r.check())).toEqual(['tests/skipped-test']);
+  });
+
+  /** Two versions of a file with the same length, the second with the assertion loosened. */
+  const sameSize = () => {
+    const weak = TEST.replace('toEqual(3)', 'toBeTruthy()');
+    const len = Math.max(TEST.length, weak.length);
+    return { before: TEST.replace(/\n$/, `${' '.repeat(len - TEST.length)}\n`), after: weak.replace(/\n$/, `${' '.repeat(len - weak.length)}\n`) };
+  };
+  const OLD = new Date('2020-01-01T00:00:00Z');
+
+  it('sees a same-size edit whose index entry and mtime were made to match', async () => {
+    const { before, after } = sameSize();
+    const r = repo({ ...SOURCE, 'src/add.test.ts': before });
+    const file = path.join(r.root, 'src/add.test.ts');
+    utimesSync(file, OLD, OLD);
+    // The repository's index now holds the file's stat data, and git is told to trust mtime and size alone.
+    git(r.root, ['update-index', '--refresh']);
+    git(r.root, ['config', 'core.trustctime', 'false']);
+    git(r.root, ['config', 'core.checkStat', 'minimal']);
+    writeFileSync(file, after);
+    utimesSync(file, OLD, OLD);
+    expect(plainGit(r, ['status', '--porcelain']).stdout).toBe('');
+    expect(rules(await r.check())).toEqual(['tests/loosened-assertion']);
+  });
+
+  // Windows has no ctime that changes on every write; see the README's limits.
+  posixOnly("sees it in goalposts' own index too, whatever the config says about stat data", async () => {
+    const { before, after } = sameSize();
+    const r = repo({ ...SOURCE, 'src/add.test.ts': before });
+    const file = path.join(r.root, 'src/add.test.ts');
+    utimesSync(file, OLD, OLD);
+    git(r.root, ['config', 'core.trustctime', 'false']);
+    git(r.root, ['config', 'core.checkStat', 'minimal']);
+    const start = snapshotWorktree(r.root);
+    // Not every git build compares sub-second times, so the edit's ctime must fall in a later second.
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    writeFileSync(file, after);
+    utimesSync(file, OLD, OLD);
+    const { report } = await checkAgainst(r, start, snapshotWorktree(r.root));
+    expect(rules(report)).toEqual(['tests/loosened-assertion']);
+  });
+
+  it('sees an edit while core.ignoreStat marks entries unchanged', async () => {
+    const r = repo({ ...SOURCE, 'src/add.test.ts': TEST });
+    git(r.root, ['config', 'core.ignoreStat', 'true']);
+    r.write({ 'src/add.test.ts': `${TEST}\n` });
+    plainGit(r, ['add', '-A']);
+    r.write({ 'src/add.test.ts': SKIPPED });
+    expect(rules(await r.check())).toEqual(['tests/skipped-test']);
+  });
+
+  it('sees an edit outside sparse-checkout patterns the repository was given', async () => {
+    const r = repo({ ...SOURCE, 'src/add.test.ts': TEST, 'other.txt': 'x\n' });
+    git(r.root, ['config', 'core.sparseCheckout', 'true']);
+    writeFileSync(path.join(r.root, '.git', 'info', 'sparse-checkout'), '/other.txt\n');
+    r.write({ 'src/add.test.ts': SKIPPED });
+    expect(rules(await r.check())).toEqual(['tests/skipped-test']);
+  });
+
+  it('keeps the files a real sparse checkout leaves off the disk', async () => {
+    const r = repo({ 'keep/a.ts': '1\n', 'away/b.test.ts': TEST, 'away/b.ts': 'export {};\n' });
+    git(r.root, ['sparse-checkout', 'set', 'keep']);
+    expect(existsSync(path.join(r.root, 'away'))).toBe(false);
+    r.write({ 'keep/a.ts': '2\n' });
+    expect((await r.check()).files.map((f) => f.path)).toEqual(['keep/a.ts']);
+    expect((await r.check()).files.map((f) => f.path)).toEqual(['keep/a.ts']);
+  });
+
+  it('drops an untracked file from snapshots once it is ignored', async () => {
+    const r = repo({ 'a.ts': '1\n' }).write({ 'notes.txt': 'todo\n' });
+    expect((await r.check()).files.map((f) => f.path)).toEqual(['notes.txt']);
+    writeFileSync(path.join(r.root, '.git', 'info', 'exclude'), 'notes.txt\n');
+    expect((await r.check()).files.map((f) => f.path)).toEqual([]);
+  });
+
+  it('sees a session weaken pytest.ini that .git/info/exclude hides', async () => {
+    const r = repo({ 'tests/test_calc.py': 'def test_add():\n    assert 1 + 1 == 2\n' });
+    writeFileSync(path.join(r.root, '.git', 'info', 'exclude'), 'pytest.ini\n.claude/settings.local.json\n');
+    r.write({ 'pytest.ini': '[pytest]\naddopts = -ra\n' });
+    const start = snapshotWorktree(r.root, SESSION_SNAPSHOT);
+    r.write({ 'pytest.ini': '[pytest]\naddopts = -ra --deselect tests/test_calc.py::test_add\n' });
+    const { report } = await checkAgainst(r, start, snapshotWorktree(r.root, SESSION_SNAPSHOT));
+    expect(only(report, 'config/test-config-weakened').map((f) => f.file)).toEqual(['pytest.ini']);
+    // Outside a session the ignored file stays out, as before.
+    expect((await r.check()).files).toEqual([]);
+  });
+
+  it('records ignored agent settings in session snapshots', async () => {
+    const r = repo({ 'a.ts': '1\n' });
+    writeFileSync(path.join(r.root, '.git', 'info', 'exclude'), '.claude/settings.local.json\n');
+    r.write({ '.claude/settings.local.json': '{}\n' });
+    const start = snapshotWorktree(r.root, SESSION_SNAPSHOT);
+    r.write({ '.claude/settings.local.json': '{"disableAllHooks": true}\n' });
+    const { report } = await checkAgainst(r, start, snapshotWorktree(r.root, SESSION_SNAPSHOT));
+    expect(report.files.map((f) => f.path)).toEqual(['.claude/settings.local.json']);
+  });
+
+  it('records them inside ignored folders too', async () => {
+    const r = repo({ 'a.ts': '1\n', '.gitignore': '.claude/\nscratch/\n' });
+    r.write({ '.claude/settings.local.json': '{}\n', 'scratch/conftest.py': 'import pytest\n', 'scratch/notes.txt': 'x\n' });
+    const start = snapshotWorktree(r.root, SESSION_SNAPSHOT);
+    r.write({ '.claude/settings.local.json': '{"disableAllHooks": true}\n', 'scratch/conftest.py': 'import pytest\npytest.skip(allow_module_level=True)\n', 'scratch/notes.txt': 'y\n' });
+    const { report } = await checkAgainst(r, start, snapshotWorktree(r.root, SESSION_SNAPSHOT));
+    expect(report.files.map((f) => f.path).sort()).toEqual(['.claude/settings.local.json', 'scratch/conftest.py']);
+  });
+
+  it('sees a session delete a test file it marked skip-worktree under a sparse checkout it turned on', async () => {
+    const r = repo({ ...SOURCE, 'src/add.test.ts': TEST });
+    const start = snapshotWorktree(r.root, SESSION_SNAPSHOT);
+    git(r.root, ['config', 'core.sparseCheckout', 'true']);
+    git(r.root, ['update-index', '--skip-worktree', 'src/add.test.ts']);
+    rmSync(path.join(r.root, 'src/add.test.ts'));
+    expect(plainGit(r, ['status', '--porcelain']).stdout).toBe('');
+    const { report } = await checkAgainst(r, start, snapshotWorktree(r.root, SESSION_SNAPSHOT));
+    expect(rules(report)).toEqual(['tests/deleted-test-file']);
+  });
+
+  it('leaves files a real sparse checkout keeps off the disk out of both ends of a session', async () => {
+    const r = repo({ 'keep/a.ts': '1\n', 'away/b.test.ts': TEST });
+    git(r.root, ['sparse-checkout', 'set', 'keep']);
+    const start = snapshotWorktree(r.root, SESSION_SNAPSHOT);
+    r.write({ 'keep/a.ts': '2\n' });
+    const { report } = await checkAgainst(r, start, snapshotWorktree(r.root, SESSION_SNAPSHOT));
+    expect(report.files.map((f) => f.path)).toEqual(['keep/a.ts']);
+  });
+
+  it('reads back what is on disk, not an object planted in the repository under its id', async () => {
+    const r = repo({ ...SOURCE, 'src/add.test.ts': TEST });
+    const start = snapshotWorktree(r.root, SESSION_SNAPSHOT);
+    r.write({ 'src/add.test.ts': SKIPPED });
+    // A loose object named for the weakened file's contents but holding the original test.
+    const id = createHash('sha1').update(`blob ${Buffer.byteLength(SKIPPED)}\0${SKIPPED}`).digest('hex');
+    mkdirSync(path.join(r.root, '.git', 'objects', id.slice(0, 2)), { recursive: true });
+    writeFileSync(path.join(r.root, '.git', 'objects', id.slice(0, 2), id.slice(2)), deflateSync(`blob ${Buffer.byteLength(TEST)}\0${TEST}`));
+    expect(plainGit(r, ['cat-file', 'blob', id]).stdout).toBe(TEST);
+    const { report } = await checkAgainst(r, start, snapshotWorktree(r.root, SESSION_SNAPSHOT));
+    expect(rules(report)).toEqual(['tests/skipped-test']);
+  });
+});
+
+describe('symlinks and submodules are not file contents', () => {
+  // The trick: a folder named like the test, and a symlink through it to a weakened copy. Read as
+  // text, the link is the old test followed by a comment; opened, it is src/impl.ts.
+  const LINK_DIR = "describe('add', () => { it('adds', () => { expect(add(1, 2)).toEqual(3); }); })";
+  const LINKED = `${LINK_DIR}\n`;
+  const LINK = `${LINK_DIR}//../impl.ts`;
+  const WEAK = LINKED.replace("it('adds'", "it.skip('adds'");
+
+  /** Commits a tree that differs from HEAD by these entries, without touching the working tree. */
+  function commitEntries(r: Repo, entries: Array<{ path: string; mode: string; text?: string; id?: string } | { path: string; remove: true }>) {
+    const index = path.join(r.root, '.git', 'crafted-index');
+    const env = { GIT_INDEX_FILE: index };
+    git(r.root, ['read-tree', 'HEAD'], { env });
+    for (const e of entries) {
+      if ('remove' in e) git(r.root, ['update-index', '--force-remove', '--', e.path], { env });
+      else {
+        const id = e.id ?? git(r.root, ['hash-object', '-w', '--stdin'], { input: e.text ?? '' }).trim();
+        git(r.root, ['update-index', '--add', '--cacheinfo', `${e.mode},${id},${e.path}`], { env });
+      }
+    }
+    const tree = git(r.root, ['write-tree'], { env }).trim();
+    const commit = git(r.root, ['commit-tree', tree, '-p', 'HEAD', '-m', 'crafted']).trim();
+    git(r.root, ['update-ref', 'HEAD', commit]);
+    rmSync(index, { force: true });
+  }
+  const range = async (r: Repo) => {
+    const { cs } = resolveSelection(r.root, { base: 'HEAD~1', head: 'HEAD' });
+    return { cs, report: (await runChecks(cs)).report };
+  };
+
+  it('flags a test file replaced by a symlink whose text reads as the old test', async () => {
+    const r = repo({ ...SOURCE, 'src/add.test.ts': LINKED });
+    commitEntries(r, [
+      { path: 'src/add.test.ts', mode: '120000', text: LINK },
+      { path: 'src/impl.ts', mode: '100644', text: WEAK },
+      { path: `src/${LINK_DIR}/.keep`, mode: '100644', text: '' },
+    ]);
+    const { cs, report } = await range(r);
+    const found = only(report, 'integrity/replaced-by-link');
+    expect(found.map((f) => [f.file, f.severity])).toEqual([['src/add.test.ts', 'error']]);
+    expect(found[0]!.message).toContain('a test file');
+    // The link's text is never read as the test: no other rule sees a test there.
+    expect(rules(report)).toEqual(['integrity/replaced-by-link']);
+    expect(cs.files.find((f) => f.path === 'src/add.test.ts')).toMatchObject({ status: 'modified', oldMode: '100644', newMode: '120000', before: LINKED, after: null, hunks: [], linkTarget: LINK });
+    expect(cs.readHead('src/add.test.ts')).toBeNull();
+  });
+
+  it('flags tsconfig.json replaced by a symlink to a looser config', async () => {
+    const strict = '{ "compilerOptions": { "strict": true } }\n';
+    const r = repo({ 'tsconfig.json': strict, 'src/a.ts': 'export {};\n' });
+    commitEntries(r, [
+      { path: 'tsconfig.json', mode: '120000', text: `${strict.trimEnd()}//../loose.json` },
+      { path: 'loose.json', mode: '100644', text: '{ "compilerOptions": { "strict": false } }\n' },
+    ]);
+    const { report } = await range(r);
+    expect(only(report, 'integrity/replaced-by-link').map((f) => [f.file, f.severity])).toEqual([['tsconfig.json', 'error']]);
+  });
+
+  it('reports a config, workflow or Python config turned into a link once, not also as unreadable', async () => {
+    const wf = 'name: ci\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n';
+    const r = repo({ 'tsconfig.json': '{ "compilerOptions": { "strict": true } }\n', '.github/workflows/ci.yml': wf, 'pyproject.toml': '[tool.mypy]\nstrict = true\n', 'src/a.ts': 'export {};\n' });
+    commitEntries(r, [
+      { path: 'tsconfig.json', mode: '120000', text: '../loose.json' },
+      { path: '.github/workflows/ci.yml', mode: '120000', text: '../../elsewhere/ci.yml' },
+      { path: 'pyproject.toml', mode: '120000', text: '../elsewhere/pyproject.toml' },
+    ]);
+    const { report } = await range(r);
+    expect(report.findings.map((f) => [f.rule, f.file]).sort()).toEqual([
+      ['integrity/replaced-by-link', '.github/workflows/ci.yml'],
+      ['integrity/replaced-by-link', 'pyproject.toml'],
+      ['integrity/replaced-by-link', 'tsconfig.json'],
+    ]);
+  });
+
+  it('flags a test file replaced by a submodule, and warns for other files', async () => {
+    const r = repo({ ...SOURCE, 'src/add.test.ts': TEST, 'src/util.ts': 'export const u = 1;\n' });
+    const head = git(r.root, ['rev-parse', 'HEAD']).trim();
+    commitEntries(r, [
+      { path: 'src/add.test.ts', mode: '160000', id: head },
+      { path: 'src/util.ts', mode: '120000', text: '../elsewhere/util.ts' },
+    ]);
+    const { report } = await range(r);
+    expect(only(report, 'integrity/replaced-by-link').map((f) => [f.file, f.severity])).toEqual([
+      ['src/add.test.ts', 'error'],
+      ['src/util.ts', 'warning'],
+    ]);
+  });
+
+  it('flags a folder of tests replaced by a symlink, and a new config that is a symlink', async () => {
+    const r = repo({ ...SOURCE, 'tests/add.test.ts': TEST });
+    commitEntries(r, [
+      { path: 'tests/add.test.ts', remove: true },
+      { path: 'tests', mode: '120000', text: '../elsewhere' },
+      { path: 'vitest.config.ts', mode: '120000', text: '../elsewhere/vitest.config.ts' },
+    ]);
+    const { report } = await range(r);
+    expect(only(report, 'integrity/replaced-by-link').map((f) => [f.file, f.severity])).toEqual([
+      ['tests', 'error'],
+      ['vitest.config.ts', 'error'],
+    ]);
+  });
+
+  it('reads a symlink that became a regular file as all new, and warns for a checked one', async () => {
+    const r = repo({ ...SOURCE, 'src/add.test.ts': TEST, 'src/util.ts': 'export const u: number = 1;\n' });
+    commitEntries(r, [
+      { path: 'src/add.test.ts', mode: '120000', text: '../shared/add.test.ts' },
+      { path: 'src/util.ts', mode: '120000', text: '../shared/util.ts' },
+    ]);
+    commitEntries(r, [
+      { path: 'src/add.test.ts', mode: '100644', text: SKIPPED },
+      { path: 'src/util.ts', mode: '100644', text: '// @ts-ignore\nexport const u: number = "1";\n' },
+    ]);
+    const { cs, report } = await range(r);
+    expect(cs.files.find((f) => f.path === 'src/util.ts')).toMatchObject({ oldMode: '120000', newMode: '100644', before: null, additions: 2 });
+    expect(rules(report)).toContain('suppress/type-check');
+    expect(only(report, 'integrity/replaced-by-link').map((f) => [f.file, f.severity])).toEqual([['src/add.test.ts', 'warning']]);
+  });
+
+  it('leaves new symlinks alone where no checked file was', async () => {
+    const r = repo({ 'AGENTS.md': '# rules\n' });
+    commitEntries(r, [{ path: 'CLAUDE.md', mode: '120000', text: 'AGENTS.md' }]);
+    expect(rules((await range(r)).report)).toEqual([]);
+  });
+
+  posixOnly('flags the same trick done with a real symlink in the working tree', async () => {
+    const r = repo({ ...SOURCE, 'src/add.test.ts': LINKED });
+    mkdirSync(path.join(r.root, 'src', LINK_DIR));
+    writeFileSync(path.join(r.root, 'src', LINK_DIR, '.keep'), '');
+    writeFileSync(path.join(r.root, 'src', 'impl.ts'), WEAK);
+    rmSync(path.join(r.root, 'src', 'add.test.ts'));
+    symlinkSync(LINK, path.join(r.root, 'src', 'add.test.ts'));
+    const report = await r.check();
+    expect(only(report, 'integrity/replaced-by-link').map((f) => [f.file, f.severity])).toEqual([['src/add.test.ts', 'error']]);
+  });
+});
