@@ -56,14 +56,23 @@ describe('a leading byte order mark', () => {
     expect(report.verdict).toBe('fail');
   });
 
-  it('compares past a new Python config that does not parse', async () => {
-    const report = await repo({ 'setup.cfg': '[mypy]\nstrict = True\n' })
-      .write({ 'pyproject.toml': '[tool.mypy\nstrict = true\n', 'setup.cfg': '[mypy]\n' })
-      .check();
-    expect(report.findings.map((f) => [f.rule, f.severity, f.file])).toEqual([
-      ['config/typecheck-loosened', 'error', 'setup.cfg'],
-      ['config/unreadable', 'warning', 'pyproject.toml'],
+  it('fails a new Python config that goalposts cannot read, since nothing behind it can be compared', async () => {
+    const before = { 'setup.cfg': '[mypy]\nstrict = True\n' };
+    const broken = await repo(before).write({ 'pyproject.toml': '[tool.mypy\nstrict = true\n', 'setup.cfg': '[mypy]\n' }).check();
+    expect(only(broken, 'config/unreadable').map((f) => [f.severity, f.file, f.message])).toEqual([
+      ['error', 'pyproject.toml', "pyproject.toml can't be read (binary, over 2 MB, or doesn't parse), so goalposts can't check it."],
     ]);
+    const binary = await repo(before).write({ 'mypy.ini': '[mypy]\0\nstrict = True\n', 'setup.cfg': '[mypy]\n' }).check();
+    expect(only(binary, 'config/unreadable').map((f) => [f.severity, f.file])).toEqual([['error', 'mypy.ini']]);
+    expect([broken.verdict, binary.verdict]).toEqual(['fail', 'fail']);
+  });
+
+  it('passes over a base config with a byte order mark as the tools do, instead of skipping the comparison', async () => {
+    // Python never read mypy.ini, so mypy used setup.cfg, which now loses strict.
+    const report = await repo({ 'mypy.ini': `${BOM}[mypy]\nstrict = True\n`, 'setup.cfg': '[mypy]\nstrict = True\n' })
+      .write({ 'setup.cfg': '[mypy]\n' })
+      .check();
+    expect(report.findings.map((f) => [f.rule, f.severity, f.file])).toEqual([['config/typecheck-loosened', 'error', 'setup.cfg']]);
   });
 
   it('warns about a new pyproject.toml with a byte order mark', async () => {

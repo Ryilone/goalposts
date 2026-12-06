@@ -586,54 +586,58 @@ interface Resolved {
   sections: FileSections;
 }
 
-/**
- * Config files that can't be read after the change, and how resolve() treats each. A new one is
- * skipped, as mypy and flake8 do: they report a config they can't parse and go on to the next
- * one, so the settings that apply are the next file's, and those still have to be compared. One
- * that could be read before is 'broken': it is an error already, and nothing after it is sure.
- */
-type Unreadable = Map<string, 'skip' | 'broken'>;
+/** A file Python's tomllib or configparser fails on, so none of the Python tools can read it. */
+const rejectedByPython = (name: string, text: string | null) => hasBom(text) && BOM_REJECTED.test(name);
 
-/** The file a tool reads in `dir`, or 'broken' when a file it might read can't be read or parsed. */
-function resolve(dir: string, tool: Tool, read: (p: string) => string | null, cache: Map<string, FileSections | null>, texts: Map<string, string | null>, unreadable: Unreadable = new Map()): Resolved | null | 'broken' {
+/**
+ * The file a tool reads in `dir`, or 'broken' when a file it might read can't be read or parsed.
+ * `unreadable` lists files that are there but read as null (binary or over 2 MB), which would
+ * otherwise look missing. A file Python itself rejects is passed over, as mypy and flake8 do:
+ * they report it and go on to the next file (pytest and coverage stop with an error, which is
+ * loud already). The base and the change are resolved the same way, so a file the tools pass
+ * over can't be used to stop the comparison on either side.
+ */
+function resolve(dir: string, tool: Tool, read: (p: string) => string | null, cache: Map<string, FileSections | null>, texts: Map<string, string | null>, unreadable: Set<string>): Resolved | null | 'broken' {
   for (const name of PRECEDENCE[tool]) {
     const file = dir ? `${dir}/${name}` : name;
-    // Binary or over 2 MB reads as null, the same as a missing file, so those are listed up front.
-    const known = unreadable.get(file);
-    if (known === 'skip') continue;
-    if (known === 'broken') return 'broken';
+    if (unreadable.has(file)) return 'broken';
     if (!cache.has(file)) {
       const text = read(file);
       texts.set(file, text);
       cache.set(file, sectionsOf(name, text));
     }
+    const text = texts.get(file) ?? null;
+    if (rejectedByPython(name, text)) continue;
     const s = cache.get(file);
-    if (s === null && texts.get(file) !== null) return 'broken';
-    if (s && s[tool] !== undefined) return { file, text: texts.get(file) ?? null, sections: s };
+    if (s === null && text !== null) return 'broken';
+    if (s && s[tool] !== undefined) return { file, text, sections: s };
   }
   return null;
 }
 
 /**
- * Python config files that can't be read after the change, byte order marks included. One that
- * could be read before is an error: mypy, for one, then falls back to the next file or to its
- * defaults, which can turn strict mode off. A new one is a warning, and the comparison goes on
- * past it to the file the tools fall back to.
+ * Python config files that can't be read after the change, and the files on each side that are
+ * there but read as null. A file goalposts can't read (binary, over 2 MB, or not parsed) stops the
+ * comparison for every tool that might read it, so it is an error even when new. A byte order
+ * mark is one Python rejects, so the comparison goes on to the file the tools fall back to: a new
+ * file with one is a warning, and one added to a file that was read is an error.
  */
-function unreadableConfigs(ctx: RuleContext, out: Draft[]): Unreadable {
-  const unreadable: Unreadable = new Map();
+function unreadableConfigs(ctx: RuleContext, out: Draft[]): { base: Set<string>; head: Set<string> } {
+  const base = new Set<string>();
+  const head = new Set<string>();
   for (const f of ctx.files) {
+    const old = f.oldPath ?? f.path;
+    if (isPythonConfig(old) && f.status !== 'added' && f.before === null) base.add(old);
     if (!isPythonConfig(f.path) || f.status === 'deleted') continue;
-    const base = f.path.split('/').pop()!;
-    const readable = (text: string | null) => text !== null && sectionsOf(base, text) !== null;
+    if (f.after === null) head.add(f.path);
+    const name = f.path.split('/').pop()!;
+    const readable = (text: string | null) => text !== null && !rejectedByPython(name, text) && sectionsOf(name, text) !== null;
     if (readable(f.after)) continue;
     // A file renamed into place is new here, like an added one.
     const isNew = f.status === 'added' || (f.oldPath !== undefined && f.oldPath !== f.path);
-    if (isNew) unreadable.set(f.path, 'skip');
-    else if (f.after === null) unreadable.set(f.path, 'broken');
     if (!isNew && !readable(f.before)) continue;
-    if (!hasBom(f.after) || !BOM_REJECTED.test(f.path)) {
-      out.push(unreadableDraft('config/unreadable', f.path, isNew));
+    if (!rejectedByPython(name, f.after)) {
+      out.push({ ...unreadableDraft('config/unreadable', f.path, isNew), severity: undefined });
       continue;
     }
     out.push({
@@ -646,7 +650,7 @@ function unreadableConfigs(ctx: RuleContext, out: Draft[]): Unreadable {
       key: 'unreadable',
     });
   }
-  return unreadable;
+  return { base, head };
 }
 
 export function pythonConfigFindings(ctx: RuleContext): Draft[] {
@@ -657,7 +661,7 @@ export function pythonConfigFindings(ctx: RuleContext): Draft[] {
       if (p && isPythonConfig(p)) dirs.add(p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
     }
   }
-  const unreadableAfter = unreadableConfigs(ctx, out);
+  const unreadable = unreadableConfigs(ctx, out);
   const deleted = new Set(ctx.cs.files.filter((f) => f.status === 'deleted').map((f) => f.path));
   for (const dir of dirs) {
     const bCache = new Map<string, FileSections | null>();
@@ -665,8 +669,8 @@ export function pythonConfigFindings(ctx: RuleContext): Draft[] {
     const bTexts = new Map<string, string | null>();
     const aTexts = new Map<string, string | null>();
     for (const tool of Object.keys(PRECEDENCE) as Tool[]) {
-      const b = resolve(dir, tool, ctx.cs.readBase, bCache, bTexts);
-      const a = resolve(dir, tool, ctx.cs.readHead, aCache, aTexts, unreadableAfter);
+      const b = resolve(dir, tool, ctx.cs.readBase, bCache, bTexts, unreadable.base);
+      const a = resolve(dir, tool, ctx.cs.readHead, aCache, aTexts, unreadable.head);
       if (b === 'broken' || a === 'broken' || (!b && !a)) continue;
       const e: Emit = a ? { file: a.file, text: a.text, header: HEADERS[tool] } : { file: b!.file, text: null, side: deleted.has(b!.file) ? 'old' : undefined, header: HEADERS[tool] };
       const push = pusher(out, e);
