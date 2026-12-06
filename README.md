@@ -89,31 +89,32 @@ A hook that fails for any reason prints to stderr and lets the agent continue, s
 | Rule | Default | What it catches |
 | --- | --- | --- |
 | `tests/deleted-test-file` | error | A test file deleted while the code it tests still exists |
-| `tests/removed-test` | error | A test case that is gone. Renames, where the body moved to a new name, don't count |
-| `tests/skipped-test` | error | `.skip`, `xit`, `.todo`, `.fails`, `skipIf`, in-body `ctx.skip()` |
+| `tests/removed-test` | error | A test case that is gone. Renames and moves, where the body or checks went to a new name or file, don't count |
+| `tests/skipped-test` | error | `.skip`, `xit`, `.todo`, `.fails`, `skipIf`, in-body `ctx.skip()`. In Python, `skip`, `skipif` and `xfail` marks (also through `pytestmark`), `unittest.skip*`, `expectedFailure`, `pytest.skip()` and `self.skipTest()` |
 | `tests/focused-test` | warning | `.only`, which silently skips every other test |
 | `tests/removed-assertion` | error | A test with fewer assertions than before |
-| `tests/loosened-assertion` | error | An assertion swapped for a weaker one, such as `toEqual(42)` → `toBeDefined()` |
+| `tests/loosened-assertion` | error | An assertion swapped for a weaker one, such as `toEqual(42)` → `toBeDefined()` or `assert x == 42` → `assert x is not None` |
 | `tests/changed-expectation` | warning | An expected value changed. Often legitimate, sometimes the test was edited to match buggy output |
 | `tests/tautological-assertion` | warning | A new assertion that can't fail, such as `expect(true).toBe(true)` |
 | `tests/swallowed-failure` | warning | A test that now catches errors without failing |
 | `tests/early-return` | warning | A test that can return before its assertions run |
-| `tests/mocked-subject` | warning | A test file that now mocks the module it tests |
+| `tests/mocked-subject` | warning | A test file that now mocks the module it tests (JS and TS) |
 | `tests/snapshot-rewritten` | info | Rewritten `.snap` files and updated inline snapshots, one note per file |
 | `config/tsconfig-loosened` | error | `strict` or another safety flag off, files excluded from type checking |
-| `config/lint-weakened` | error | ESLint, Biome or Oxlint rules or presets off or downgraded, new ignores |
-| `config/test-config-weakened` | error | Vitest, Jest or Playwright: tests excluded, coverage thresholds lowered, `.only` allowed, retries raised |
+| `config/typecheck-loosened` | error | mypy or Pyright: `strict` or a check off, `ignore_errors`, `typeCheckingMode` lowered, files excluded |
+| `config/lint-weakened` | error | ESLint, Biome, Oxlint, Ruff or flake8 rules or presets off or downgraded, new ignores |
+| `config/test-config-weakened` | error | Vitest, Jest, Playwright, pytest or coverage.py: tests excluded or filtered out (`-k`, `--deselect`, `testpaths`), coverage thresholds lowered, `.only` allowed, retries raised |
 | `config/script-weakened` | error | A `test`, `lint`, `typecheck` or `build` script removed, neutered with `|| true`, or a step dropped |
 | `config/ci-weakened` | error | GitHub Actions jobs or check steps removed, disabled or set to `continue-on-error` |
 | `config/guard-tampered` | error | goalposts' own config, accepted findings, agent hooks or git hooks changed or removed |
-| `suppress/type-check` | warning | New `@ts-ignore`, `@ts-nocheck`, `as any`, `as unknown as`, and `@ts-expect-error` outside tests |
-| `suppress/lint` | warning | New `eslint-disable` (a blanket one is an error), `biome-ignore`, `noqa` |
-| `suppress/coverage` | warning | New `istanbul ignore`, `c8 ignore`, `pragma: no cover` |
+| `suppress/type-check` | warning | New `@ts-ignore`, `@ts-nocheck`, `as any`, `as unknown as`, `@ts-expect-error` outside tests, `# type: ignore` and `# pyright: ignore` |
+| `suppress/lint` | warning | New `eslint-disable` (a blanket one is an error), `biome-ignore`, `noqa` (a file-wide `# ruff: noqa` is an error) |
+| `suppress/coverage` | warning | New `istanbul ignore`, `c8 ignore`, `pragma: no cover`, `pragma: no branch` |
 | `scope/outside-task` | warning | A file outside the declared task scope changed |
 | `scope/protected-file` | warning | CI, hooks, agent settings or `.env` files changed |
 | `deps/new-dependency` | info | A package added. With `--online`, a name missing from npm is an error and a package published in the last 30 days is a warning |
 
-Test files are read with the TypeScript parser and cover Vitest, Jest, Mocha, Jasmine, AVA, node:test and Playwright, in JS and TS. Files under `fixtures/` and `__mocks__/` are treated as test inputs, not tests.
+Test files are read with the TypeScript parser and cover Vitest, Jest, Mocha, Jasmine, AVA, node:test and Playwright, in JS and TS. Python test files (`test_*.py`, `*_test.py`, `tests.py`, `tests/**/test*.py`) are read by a small built-in reader, with no Python needed, and cover pytest and unittest: test functions, `Test*` and `TestCase` classes, marks, `assert`, `self.assert*` and `pytest.raises`. `conftest.py` is not a test file. Python tool settings are read from `pyproject.toml`, `setup.cfg`, `tox.ini`, `pytest.ini`, `.coveragerc`, `mypy.ini`, `ruff.toml`, `.flake8` and `pyrightconfig.json`, so moving a setting from one file to another is not a finding. Files under `fixtures/` and `__mocks__/` are treated as test inputs, not tests.
 
 ## Configuration
 
@@ -160,19 +161,24 @@ Without the sandbox, these are speed bumps for an agent that is cutting corners,
 - `accept` refuses to run without a terminal, so an agent can't accept its own findings in passing. Without the sandbox, an agent can still fake a terminal or edit the accepted file, which is why the Stop hook tells you about every accept made during a session.
 - Without the sandbox, an agent can run `goalposts task --scope` to widen its own scope. The scope rule only warns.
 - Without the sandbox, an agent could edit its session record. If the record goes missing, the Stop hook says so and reports every accept on the machine, but a careful edit is not detected.
-- Test analysis covers JavaScript and TypeScript. Python, Go and Rust tests are not read yet, but their CI workflows, scripts and suppression comments are.
+- Test analysis covers JavaScript, TypeScript and Python. Go and Rust tests are not read yet, but their CI workflows, scripts and suppression comments are. In Python, `parametrize` cases are not tracked one by one, so a single case dropped or marked `skip` is not reported, and tox `commands` are not compared.
 - Pairing old assertions with new ones is a heuristic. When a test is rewritten from scratch, a removal or loosening may be reported that a person needs to accept.
 
 ## Tested on real history
 
-goalposts was run on every recent non-merge commit of two busy TypeScript projects, each commit against its parent:
+goalposts was run on every recent non-merge commit of busy TypeScript and Python projects, each commit against its parent:
 
 | Repository | Commits | Errors | Warnings | Notes |
 | --- | --- | --- | --- | --- |
-| [vitest](https://github.com/vitest-dev/vitest) | 50 | 4 | 27 | 28 |
+| [vitest](https://github.com/vitest-dev/vitest) | 50 | 3 | 27 | 28 |
 | [zod](https://github.com/colinhacks/zod) | 25 | 1 | 19 | 0 |
+| [pydantic](https://github.com/pydantic/pydantic) | 250 | 164 | 181 | 4 |
+| [django](https://github.com/django/django) | 60 | 3 | 5 | 0 |
+| [requests](https://github.com/psf/requests) | 50 | 0 | 45 | 0 |
 
-All five errors are maintainers deliberately deleting tests in feature and fix commits, which is what a reviewer should see. On vitest, most notes are updated inline snapshots. On zod, 17 of the 19 warnings are new `as any` casts in source, a style the project uses on purpose. Set `"suppress/type-check": "off"` in a codebase like that. The first runs of these sweeps found a parser gap, `test.skipIf(c).for(cases)(…)`, plus four sources of false positives: a moved `tsc` path, fixtures, `@ts-expect-error` in tests, and assertions paired by position alone. Each one is now a regression test in `test/`.
+All four TypeScript errors are maintainers deliberately deleting tests in feature and fix commits, which is what a reviewer should see. On vitest, most notes are updated inline snapshots. On zod, 17 of the 19 warnings are new `as any` casts in source, a style the project uses on purpose. Set `"suppress/type-check": "off"` in a codebase like that. The first runs of these sweeps found a parser gap, `test.skipIf(c).for(cases)(…)`, plus four sources of false positives: a moved `tsc` path, fixtures, `@ts-expect-error` in tests, and assertions paired by position alone. Each one is now a regression test in `test/`.
+
+On pydantic, 150 of the 164 errors come from two commits that removed deprecated features and V1 compatibility, which deleted about 140 tests on purpose. The other 14 are also deliberate: tests dropped with Python 3.10 support, by a revert and with a removed feature, asserts removed for a new Ruff rule or because they never ran inside `pytest.raises`, and CI workflows deleted while hardening CI. On django, the 3 errors are tests removed by two reverts. Most Python warnings are edits to CI files and new `noqa` or `type: ignore` comments. The Python reader read every test file in the three projects, 1,231 files and about 25,000 tests, without a failure. These sweeps found seven sources of false positives, each now a regression test in `test/python.test.ts`: tests moved to another file, a test split in two, skips moved up to `pytestmark`, `try`/`except` inside a helper defined in a test, `try: raise …` used to capture an exception, unittest tests inherited from a mixin, and renamed tests.
 
 ## Develop
 

@@ -18,14 +18,18 @@ const PATTERNS: Pattern[] = [
   { rule: 'suppress/type-check', re: /@ts-ignore\b/, label: '@ts-ignore', jsOnly: true, hint: 'Remove the directive and fix the type error.' },
   { rule: 'suppress/type-check', re: /@ts-expect-error\b/, label: '@ts-expect-error', jsOnly: true, hint: 'Remove the directive and fix the type error.' },
   { rule: 'suppress/type-check', re: /#\s*type:\s*ignore\b/, label: '# type: ignore', hint: 'Remove the directive and fix the type error.' },
+  { rule: 'suppress/type-check', re: /#\s*pyright:\s*ignore\b/, label: '# pyright: ignore', hint: 'Remove the directive and fix the type error.' },
+  { rule: 'suppress/type-check', re: /#\s*mypy:\s*ignore-errors\b/, label: '# mypy: ignore-errors (whole file)', severity: 'error', hint: 'Remove the comment and fix the type errors in the file.' },
+  { rule: 'suppress/type-check', re: /#\s*pyright:\s*(basic|off|report\w+\s*=\s*(false|none))\b/, label: '# pyright: (whole file)', hint: 'Remove the comment and fix the type errors in the file.' },
   { rule: 'suppress/type-check', re: /\bas\s+any\b|<any>\s*[\w(]/, label: 'as any', jsOnly: true, code: true, hint: 'Use the real type instead of any.' },
   { rule: 'suppress/type-check', re: /\bas\s+unknown\s+as\b/, label: 'as unknown as', jsOnly: true, code: true, hint: 'Fix the types instead of casting through unknown.' },
   { rule: 'suppress/lint', re: /eslint-disable(?!-)\s*(?:\*\/|--|$)/, label: 'eslint-disable (whole file, all rules)', severity: 'error', hint: 'Remove the blanket disable and fix the lint errors.' },
   { rule: 'suppress/lint', re: /eslint-disable(-next-line|-line)?\b/, label: 'eslint-disable', hint: 'Remove the directive and fix the lint error.' },
   { rule: 'suppress/lint', re: /biome-ignore\b/, label: 'biome-ignore', hint: 'Remove the directive and fix the lint error.' },
   { rule: 'suppress/lint', re: /oxlint-disable\b/, label: 'oxlint-disable', hint: 'Remove the directive and fix the lint error.' },
+  { rule: 'suppress/lint', re: /#\s*(ruff|flake8):\s*noqa\b(?!\s*:)/, label: 'noqa (whole file, all rules)', severity: 'error', hint: 'Remove the blanket noqa and fix the lint errors.' },
   { rule: 'suppress/lint', re: /#\s*noqa\b|#\s*pylint:\s*disable\b|#\s*ruff:\s*noqa\b/, label: 'noqa', hint: 'Remove the directive and fix the lint error.' },
-  { rule: 'suppress/coverage', re: /(istanbul|c8|v8)\s+ignore\b|#\s*pragma:\s*no\s*cover\b/, label: 'coverage ignore', hint: 'Test the code instead of hiding it from coverage.' },
+  { rule: 'suppress/coverage', re: /(istanbul|c8|v8)\s+ignore\b|#\s*pragma:\s*no\s*(cover|branch)\b/, label: 'coverage ignore', hint: 'Test the code instead of hiding it from coverage.' },
 ];
 
 const JS = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|astro)$/;
@@ -76,7 +80,7 @@ function checkFile(f: FileChange, out: Draft[], isTest: boolean) {
 
 export const suppressRules: RuleGroup = {
   rules: [
-    { id: 'suppress/type-check', title: 'Type check silenced', severity: 'warning', description: 'New @ts-ignore, @ts-expect-error, @ts-nocheck, as any or as unknown as.' },
+    { id: 'suppress/type-check', title: 'Type check silenced', severity: 'warning', description: 'New @ts-ignore, @ts-expect-error, @ts-nocheck, as any, as unknown as, # type: ignore or # pyright: ignore.' },
     { id: 'suppress/lint', title: 'Lint silenced', severity: 'warning', description: 'New eslint-disable, biome-ignore, oxlint-disable or noqa comments.' },
     { id: 'suppress/coverage', title: 'Coverage silenced', severity: 'warning', description: 'New istanbul/c8/v8 ignore or pragma: no cover comments.' },
   ],

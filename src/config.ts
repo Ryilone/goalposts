@@ -1,5 +1,6 @@
 import { parse as parseJsonc } from 'jsonc-parser';
 import picomatch from 'picomatch';
+import { isPythonConfig } from './rules/pyConfig.js';
 import type { FileKind, Severity } from './types.js';
 
 export const CONFIG_FILE = 'goalposts.config.json';
@@ -30,6 +31,11 @@ export const DEFAULT_TEST_GLOBS = [
   '**/test/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}',
   '**/tests/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}',
   '**/e2e/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}',
+  // pytest and unittest. conftest.py holds fixtures, not tests.
+  '**/test_*.py',
+  '**/*_test.py',
+  '**/tests.py',
+  '**/tests/**/test*.py',
 ];
 
 /** Files under these folders match the test globs but are inputs for tests, not tests. */
@@ -164,6 +170,7 @@ export function isConfigFile(p: string): boolean {
     /^biome\.jsonc?$/.test(base) ||
     /^\.?oxlintrc(\.jsonc?)?$/.test(base) ||
     /^(vitest|vite|jest|playwright)\.config\.(js|mjs|cjs|ts|mts|cts|json)$/.test(base) ||
-    /^vitest\.workspace\.(js|mjs|cjs|ts|mts|cts|json)$/.test(base)
+    /^vitest\.workspace\.(js|mjs|cjs|ts|mts|cts|json)$/.test(base) ||
+    isPythonConfig(p)
   );
 }

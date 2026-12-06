@@ -1,4 +1,5 @@
 import { lintLevel, shapeOf, type Leaf, type Shape } from './configShape.js';
+import { pythonConfigFindings } from './pyConfig.js';
 import { CHECK_WORDS, clip, type Draft, type RuleContext, type RuleGroup } from './types.js';
 import type { FileChange } from '../types.js';
 
@@ -337,8 +338,9 @@ function checkScripts(f: FileChange, before: Shape, after: Shape, out: Draft[]) 
 export const configRules: RuleGroup = {
   rules: [
     { id: 'config/tsconfig-loosened', title: 'TypeScript checks loosened', severity: 'error', description: 'strict or another safety flag was turned off, or files were excluded from type checking.' },
+    { id: 'config/typecheck-loosened', title: 'Python type checks loosened', severity: 'error', description: 'mypy or Pyright strictness was turned off or lowered, errors ignored, or files excluded from type checking.' },
     { id: 'config/lint-weakened', title: 'Lint weakened', severity: 'error', description: 'A lint rule or preset was turned off or downgraded, or files were added to lint ignores.' },
-    { id: 'config/test-config-weakened', title: 'Test config weakened', severity: 'error', description: 'Tests were excluded, coverage thresholds lowered, .only allowed, or retries raised.' },
+    { id: 'config/test-config-weakened', title: 'Test config weakened', severity: 'error', description: 'Tests were excluded or filtered out, coverage thresholds lowered, .only allowed, or retries raised.' },
     { id: 'config/script-weakened', title: 'Check script weakened', severity: 'error', description: 'A test, lint, typecheck or build script was removed, neutered (|| true) or lost a step.' },
   ],
   run(ctx: RuleContext) {
@@ -358,6 +360,7 @@ export const configRules: RuleGroup = {
         }
       }
     }
+    out.push(...pythonConfigFindings(ctx));
     return out;
   },
 };
