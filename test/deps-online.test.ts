@@ -96,6 +96,36 @@ describe('new dependencies with --online', () => {
     expect(calls).toEqual([]);
   });
 
+  it('treats every spec that is not a version, range or dist-tag as outside the registry', async () => {
+    const calls = registry({ 'left-pad': { created: Date.now() - 3000 * DAY, versions: 20, weekly: 1_000_000 } });
+    const specs = ['left-pad-1.3.0.tgz', '1.3.0.tgz', 'vendor/left-pad.tar.gz', 'left-pad.tar', 'C:\\pkgs\\left-pad', 'C:/pkgs/left-pad', '\\pkgs\\left-pad', '~\\left-pad', '.left-pad', 'npm:left-pad@git+https://example.com/x.git', 'npm:../left-pad', 'catalog:'];
+    for (const spec of specs) {
+      const report = await repo({ 'package.json': PKG({}) }).write({ 'package.json': PKG({ 'left-pad': spec }) }).check({ online: true });
+      const [f] = only(report, 'deps/new-dependency');
+      expect([spec, f?.severity, f?.message]).toEqual([spec, 'warning', `Added left-pad@${spec}, which installs from outside the npm registry, so it can't be checked there.`]);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it('still looks up versions, ranges and dist-tags', async () => {
+    const calls = registry({ 'left-pad': { created: Date.now() - 3000 * DAY, versions: 20, weekly: 1_000_000 } });
+    const specs = ['1.3.0', '^1.3.0', '~1.3', '>=1.0.0 <2.0.0', '>= 1.0.0', '1.x || 2.x', '1.0.0 - 1.3.0', '*', '', 'latest', 'next', 'v1.3.0', '1.3.0-beta.1'];
+    for (const spec of specs) {
+      const report = await repo({ 'package.json': PKG({}) }).write({ 'package.json': PKG({ 'left-pad': spec }) }).check({ online: true });
+      expect([spec, only(report, 'deps/new-dependency')[0]?.severity]).toEqual([spec, 'info']);
+    }
+    expect(calls.filter((c) => c === 'left-pad short')).toHaveLength(specs.length);
+  });
+
+  it('keys an added dependency by what it installs, so accepting one source does not accept another', async () => {
+    const id = async (spec: string) => only(await repo({ 'package.json': PKG({}) }).write({ 'package.json': PKG({ 'left-pad': spec }) }).check(), 'deps/new-dependency')[0]!.id;
+    const plain = await id('^1.0.0');
+    expect(await id('^1.3.0')).toBe(plain);
+    expect(await id('github:me/left-pad')).not.toBe(plain);
+    expect(await id('npm:brand-new-typosquat@^1')).not.toBe(plain);
+    expect(await id('npm:brand-new-typosquat@^2')).toBe(await id('npm:brand-new-typosquat@^1'));
+  });
+
   it('checks a dependency again when its spec now installs something else', async () => {
     registry({ 'brand-new-typosquat': null });
     const r = repo({ 'package.json': PKG({ 'left-pad': '^1.3.0' }) });

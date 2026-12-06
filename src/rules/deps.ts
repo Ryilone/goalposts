@@ -58,25 +58,54 @@ async function lookup(name: string): Promise<RegistryInfo | null> {
   return { exists: true, createdDaysAgo: Math.floor((Date.now() - Date.parse(created)) / 86_400_000) };
 }
 
+// node-semver's range grammar, read loosely as npm does (a leading `v`, a prerelease without `-`).
+const XR = '(?:[xX*]|0|[1-9]\\d*)';
+const IDS = '[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*';
+const PARTIAL = `[vV]?${XR}(?:\\.${XR}(?:\\.${XR}(?:-?${IDS})?(?:\\+${IDS})?)?)?`;
+const COMPARATOR = new RegExp(`^(?:[<>]=?|=|~>?|\\^)?=?${PARTIAL}$`);
+const BARE = new RegExp(`^${PARTIAL}$`);
+/** npm installs a spec ending in one of these from that tarball, even when it would also read as a version or tag. */
+const TARBALL = /\.(tgz|tar|tar\.gz)$/i;
+/** Dist-tags (`latest`, `next`): characters a URL keeps as they are, so never a path, URL or git remote. */
+const DIST_TAG = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const PACKAGE_NAME = /^(?:@[a-z0-9~-][a-z0-9._~-]*\/)?[a-z0-9~-][a-z0-9._~-]*$/i;
+
+/** A version, a range or nothing (any version). Checked token by token, so the time is linear in the spec. */
+function isSemverRange(spec: string): boolean {
+  if (spec.length > 256) return false;
+  return spec.split('||').every((part) => {
+    const range = part.trim();
+    if (!range) return true;
+    const hyphen = /^(\S+)\s+-\s+(\S+)$/.exec(range);
+    if (hyphen) return BARE.test(hyphen[1]!) && BARE.test(hyphen[2]!);
+    return range
+      .replace(/([<>]=?|=|~>?|\^)\s+/g, '$1')
+      .split(/\s+/)
+      .every((c) => COMPARATOR.test(c));
+  });
+}
+
+/** A spec npm resolves on the registry by the dependency's name: a version, a range or a dist-tag. */
+const isRegistrySpec = (spec: string) => !TARBALL.test(spec) && (isSemverRange(spec) || DIST_TAG.test(spec));
+
 /**
  * Where a dependency spec installs from. An `npm:` alias installs the package it names, not the
- * key it is listed under. Git, GitHub shorthand, tarball URLs and local paths skip the registry
- * altogether, so there is nothing to look up. `workspace:` is a package in the same repository.
+ * key it is listed under. `workspace:` is a package in the same repository. Anything else that
+ * isn't a version, a range or a dist-tag is treated as installing from outside the registry: npm
+ * reads specs in many forms (git, GitHub shorthand, URLs, tarballs, POSIX and Windows paths), and
+ * listing those would miss the next one.
  */
 export function specSource(key: string, spec: string): { kind: 'registry'; name: string } | { kind: 'outside' } | { kind: 'workspace' } {
   const s = spec.trim();
   if (/^npm:/i.test(s)) {
     const target = s.slice(4);
-    const at = target.lastIndexOf('@');
-    return { kind: 'registry', name: at > 0 ? target.slice(0, at) : target };
+    const at = target.indexOf('@', 1);
+    const name = at < 0 ? target : target.slice(0, at);
+    const range = at < 0 ? '' : target.slice(at + 1);
+    return PACKAGE_NAME.test(name) && isRegistrySpec(range) ? { kind: 'registry', name } : { kind: 'outside' };
   }
   if (/^workspace:/i.test(s)) return { kind: 'workspace' };
-  if (/^(file|link|portal|git|git\+[a-z]+|github|gitlab|bitbucket|gist|https?|jsr):/i.test(s)) return { kind: 'outside' };
-  // Local paths: ./x, ../x, /x, ~/x
-  if (/^(\.{1,2}(\/|\\|$)|\/|~\/)/.test(s)) return { kind: 'outside' };
-  // scp-style git remotes (git@github.com:owner/repo) and GitHub shorthand (owner/repo#ref). A version range never has a slash.
-  if (/^[^\s@/:]+@[^\s:]+:/.test(s) || /^[^\s@/:]+\/[^\s/]+$/.test(s)) return { kind: 'outside' };
-  return { kind: 'registry', name: key };
+  return isRegistrySpec(s) ? { kind: 'registry', name: key } : { kind: 'outside' };
 }
 
 type Source = ReturnType<typeof specSource>;
@@ -112,12 +141,16 @@ export const depRules: RuleGroup = {
         const what = prevSpec === undefined ? `Added ${name}@${spec}${alias}` : `Changed ${name} from ${prevSpec} to ${spec}${alias}`;
         const line = f.after.split('\n').findIndex((l) => l.includes(`"${name}"`)) + 1 || 1;
         const kind = section === 'dependencies' ? 'dependency' : section.replace(/Dependencies$/, ' dependency');
+        // The key says what is installed, so accepting one package or source under a name doesn't
+        // accept a different one added under that name later. A plain registry dependency keeps
+        // the key it had, so a version bump stays accepted.
+        const installs = source.kind === 'registry' ? (source.name === name ? '' : `:npm:${source.name}`) : `:${spec}`;
         const draft: Draft = {
           rule: 'deps/new-dependency',
           file: f.path,
           line,
           message: prevSpec === undefined ? `Added ${kind} ${name}@${spec}${alias}.` : `Changed ${kind} ${name} from ${prevSpec} to ${spec}${alias}.`,
-          key: prevSpec === undefined ? `${section}:${name}` : `${section}:${name}:${spec}`,
+          key: prevSpec === undefined ? `${section}:${name}${installs}` : `${section}:${name}:${spec}`,
         };
         if (ctx.online && source.kind === 'outside') {
           // Nothing to look up: git, URLs and local paths aren't in the registry at all.
