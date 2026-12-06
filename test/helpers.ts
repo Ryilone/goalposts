@@ -58,5 +58,12 @@ export function repo(files: Record<string, string>): Repo {
   return new Repo(root).write(files).commit('base');
 }
 
+/** A folder removed after the test. */
+export function tempDir(prefix = 'goalposts-tmp-'): string {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  made.push(dir);
+  return dir;
+}
+
 export const rules = (r: Report) => r.findings.map((f) => f.rule).sort();
 export const only = (r: Report, rule: string): Finding[] => r.findings.filter((f) => f.rule === rule);

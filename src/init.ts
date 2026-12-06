@@ -1,9 +1,10 @@
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { CONFIG_FILE } from './config.js';
 import { gitDir } from './git.js';
+import { writeInside } from './store.js';
 import { VERSION } from './version.js';
 
 export interface InitOptions {
@@ -47,7 +48,7 @@ function writeConfig(root: string, steps: InitStep[]) {
     steps.push({ what: 'config', path: CONFIG_FILE, status: 'unchanged' });
     return;
   }
-  writeFileSync(file, `${JSON.stringify(DEFAULT_CONFIG, null, 2)}\n`);
+  writeInside(root, CONFIG_FILE, `${JSON.stringify(DEFAULT_CONFIG, null, 2)}\n`);
   steps.push({ what: 'config', path: CONFIG_FILE, status: 'created' });
 }
 
@@ -87,8 +88,7 @@ function installClaude(root: string, cmd: string, steps: InitStep[]) {
     return;
   }
   settings.hooks = hooks;
-  mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`);
+  writeInside(root, rel, `${JSON.stringify(settings, null, 2)}\n`);
   steps.push({ what: 'Claude Code hooks', path: rel, status: existed ? 'updated' : 'created' });
 }
 
@@ -135,8 +135,7 @@ function installCursor(root: string, cmd: string, steps: InitStep[]) {
     return;
   }
   const out = { version: typeof config.version === 'number' ? config.version : 1, ...config, hooks };
-  mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(file, `${JSON.stringify(out, null, 2)}\n`);
+  writeInside(root, rel, `${JSON.stringify(out, null, 2)}\n`);
   steps.push({ what: 'Cursor hooks', path: rel, status: existed ? 'updated' : 'created' });
 }
 
@@ -175,8 +174,7 @@ function installCodex(root: string, cmd: string, steps: InitStep[]) {
     return;
   }
   config.hooks = hooks;
-  mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`);
+  writeInside(root, rel, `${JSON.stringify(config, null, 2)}\n`);
   steps.push({ what: 'Codex hooks', path: rel, status: existed ? 'updated' : 'created', note: 'they run in a trusted project once you review them in Codex with /hooks' });
 }
 
@@ -190,22 +188,19 @@ function installGitHook(root: string, cmd: string, steps: InitStep[]) {
       steps.push({ what: 'pre-commit hook', path: '.husky/pre-commit', status: 'unchanged' });
       return;
     }
-    appendFileSync(file, `${current && !current.endsWith('\n') ? '\n' : ''}${line}\n`);
-    chmodSync(file, 0o755);
+    writeInside(root, '.husky/pre-commit', `${current}${current && !current.endsWith('\n') ? '\n' : ''}${line}\n`, { mode: 0o755 });
     steps.push({ what: 'pre-commit hook', path: '.husky/pre-commit', status: current ? 'updated' : 'created' });
     return;
   }
-  const hooksDir = path.join(gitDir(root), 'hooks');
-  const file = path.join(hooksDir, 'pre-commit');
+  const git = gitDir(root);
+  const file = path.join(git, 'hooks', 'pre-commit');
   if (existsSync(file)) {
     const current = readFileSync(file, 'utf8');
     if (current.includes('goalposts')) steps.push({ what: 'pre-commit hook', path: '.git/hooks/pre-commit', status: 'unchanged' });
     else steps.push({ what: 'pre-commit hook', path: '.git/hooks/pre-commit', status: 'skipped', note: `a pre-commit hook already exists; add this line to it: ${line}` });
     return;
   }
-  mkdirSync(hooksDir, { recursive: true });
-  writeFileSync(file, `#!/bin/sh\n# Added by goalposts init: blocks commits that weaken tests or checks.\n${line}\n`);
-  chmodSync(file, 0o755);
+  writeInside(git, 'hooks/pre-commit', `#!/bin/sh\n# Added by goalposts init: blocks commits that weaken tests or checks.\n${line}\n`, { mode: 0o755 });
   steps.push({ what: 'pre-commit hook', path: '.git/hooks/pre-commit', status: 'created' });
 }
 
@@ -317,8 +312,7 @@ function installAction(root: string, steps: InitStep[]) {
     steps.push({ what: 'GitHub Action', path: rel, status: 'unchanged' });
     return;
   }
-  mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(file, workflowFor(VERSION));
+  writeInside(root, rel, workflowFor(VERSION));
   steps.push({ what: 'GitHub Action', path: rel, status: 'created' });
 }
 
@@ -340,10 +334,14 @@ function installAgentsMd(root: string, steps: InitStep[]) {
     steps.push({ what: 'agent instructions', path: 'AGENTS.md', status: 'unchanged' });
     return;
   }
-  writeFileSync(file, current ? `${current.replace(/\n*$/, '\n')}${AGENTS_SECTION}` : `# Agent instructions\n${AGENTS_SECTION}`);
+  writeInside(root, 'AGENTS.md', current ? `${current.replace(/\n*$/, '\n')}${AGENTS_SECTION}` : `# Agent instructions\n${AGENTS_SECTION}`);
   steps.push({ what: 'agent instructions', path: 'AGENTS.md', status: current ? 'updated' : 'created', note: 'read by Codex, Cursor and other agents' });
 }
 
+/**
+ * Writes the config and the chosen hooks. Every file is written inside the repository without
+ * following links (writeInside), and a link in the way stops init with an UnsafePathError.
+ */
 export function runInit(root: string, opts: InitOptions): InitStep[] {
   const steps: InitStep[] = [];
   const cmd = opts.command ?? detectCommand(root);

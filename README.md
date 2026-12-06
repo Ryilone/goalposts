@@ -67,7 +67,7 @@ goalposts rules                       # every rule
 
 ## The review map
 
-`goalposts report` writes a single HTML file to `.git/goalposts/report.html`. It shows:
+`goalposts report` writes a single HTML file, `report.html` in the repository's state folder (see [Where state lives](#where-state-lives)), and prints its path. It shows:
 
 - the verdict and counts
 - every finding with its before and after
@@ -169,16 +169,18 @@ The workflow runs on `pull_request_target`, so GitHub uses the copy on the base 
 
 ## Where state lives
 
-What goalposts trusts, meaning session records, accepted findings and the task scope, lives outside the repository, one folder per working copy:
+Everything goalposts keeps lives outside the repository, in one folder per working copy: what it trusts (session records, accepted findings, the task scope) and its outputs (the last report, the HTML review map, history). It writes nothing inside the repository's `.git` folder, so an agent can't plant a link there for a hook to write through, and `accept` only reads findings from the report goalposts saved there.
 
 | System | Folder |
 | --- | --- |
 | macOS, Linux | `~/.local/state/goalposts/` (or `$XDG_STATE_HOME/goalposts/`) |
 | Windows | `%LOCALAPPDATA%\goalposts\` |
 
-Set `GOALPOSTS_STATE_HOME` to use another folder. Each repository's folder has a `repository.txt` that says which repository it belongs to. Outputs, meaning the last report, the HTML review map and history, stay in `.git/goalposts/`.
+Set `GOALPOSTS_STATE_HOME` to use another folder. Each repository's folder has a `repository.txt` that says which repository it belongs to.
 
-With [Claude Code's sandbox](https://code.claude.com/docs/en/sandboxing) on, the agent's shell can only write inside the project and the temp folder, so it can't edit that state, while goalposts' hooks run outside the sandbox and can. That makes the sandbox the setting to use with goalposts.
+With [Claude Code's sandbox](https://code.claude.com/docs/en/sandboxing) on, the agent's shell can only write inside the project and the temp folder, so it can't edit that state, while goalposts' hooks run outside the sandbox and can. That makes the sandbox the setting to use with goalposts. When goalposts runs inside the sandbox, as when the agent runs `goalposts check`, it can't save its outputs: it says so in one line on stderr and goes on, and `report` writes the review map to a new temp folder instead.
+
+The only files goalposts writes inside the repository are the ones `init` adds and `goalposts.accepted.json` (with `accept --shared`). It never writes them through a symbolic link: it stops with an error instead.
 
 ## Limits
 
