@@ -349,6 +349,20 @@ function checkScripts(f: FileChange, before: Shape, after: Shape, out: Draft[]) 
 
 type ConfigKind = 'tsconfig' | 'lint' | 'eslintignore' | 'test-config' | 'package';
 
+const dirName = (p: string) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
+/** The name a tool looks for, without the extension it accepts several of: `eslint.config.mjs` → `eslint.config`. */
+const family = (p: string) => baseName(p).replace(/\.(c|m)?[jt]sx?$|\.json[c5]?$|\.ya?ml$|\.toml$/, '');
+
+/**
+ * Whether the tool reads a config renamed from `from` to `to` just as it read the old one: same
+ * folder, same name, another extension the tool accepts. Any other rename, even to a name of the
+ * same kind (`vitest.config.ts` → `jest.config.ts`, or into another folder), may leave the old
+ * place without a config, so it is compared as a deletion and an addition.
+ */
+function readAlike(from: string, to: string): boolean {
+  return dirName(from) === dirName(to) && family(from) === family(to) && configKind(from) === configKind(to);
+}
+
 function configKind(p: string): ConfigKind | null {
   const b = baseName(p);
   if (/^(tsconfig|jsconfig).*\.json$/.test(b)) return 'tsconfig';
@@ -371,8 +385,8 @@ export const configRules: RuleGroup = {
   run(ctx: RuleContext) {
     const out: Draft[] = [];
     for (const change of ctx.files) {
-      // A config renamed to a name its tool doesn't read, or into an ignored folder, is gone as far as the tool is concerned.
-      const views = change.oldPath && (configKind(change.oldPath) !== configKind(change.path) || ctx.m.isIgnored(change.path)) ? renameViews(change) : [change];
+      // A config moved anywhere its tool doesn't read it the same way, or into an ignored folder, is gone from where it was.
+      const views = change.oldPath && change.oldPath !== change.path && (!readAlike(change.oldPath, change.path) || ctx.m.isIgnored(change.path)) ? renameViews(change) : [change];
       for (const f of views) {
         const kind = configKind(f.path);
         if (!kind) continue;

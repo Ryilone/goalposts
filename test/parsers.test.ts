@@ -39,8 +39,41 @@ describe('a leading byte order mark', () => {
     const ini = '[mypy]\nstrict = True\n';
     const report = await repo({ 'mypy.ini': ini }).write({ 'mypy.ini': `${BOM}${ini}` }).check();
     expect(only(report, 'config/unreadable').map((f) => [f.severity, f.message])).toEqual([
-      ['error', "mypy.ini now starts with a byte order mark. Python's tomllib and configparser don't accept one, so pytest, mypy and coverage may fail on the file or ignore its settings."],
+      ['error', "mypy.ini now starts with a byte order mark. Python's tomllib and configparser don't accept one, so pytest, mypy, coverage and flake8 fail on the file or skip it."],
     ]);
+  });
+
+  it('reads a new Python config with a byte order mark as Python does, and compares the file the tools fall back to', async () => {
+    // mypy skips a config it can't parse and reads the next one, here a setup.cfg that lost strict.
+    const report = await repo({ 'setup.cfg': '[mypy]\nstrict = True\n' })
+      .write({ 'mypy.ini': `${BOM}[mypy]\nstrict = True\n`, 'setup.cfg': '[mypy]\n' })
+      .check();
+    expect(report.findings.map((f) => [f.rule, f.severity, f.file])).toEqual([
+      ['config/typecheck-loosened', 'error', 'setup.cfg'],
+      ['config/unreadable', 'warning', 'mypy.ini'],
+    ]);
+    expect(only(report, 'config/unreadable')[0]?.message).toBe("mypy.ini starts with a byte order mark. Python's tomllib and configparser don't accept one, so pytest, mypy, coverage and flake8 fail on the file or skip it.");
+    expect(report.verdict).toBe('fail');
+  });
+
+  it('compares past a new Python config that does not parse', async () => {
+    const report = await repo({ 'setup.cfg': '[mypy]\nstrict = True\n' })
+      .write({ 'pyproject.toml': '[tool.mypy\nstrict = true\n', 'setup.cfg': '[mypy]\n' })
+      .check();
+    expect(report.findings.map((f) => [f.rule, f.severity, f.file])).toEqual([
+      ['config/typecheck-loosened', 'error', 'setup.cfg'],
+      ['config/unreadable', 'warning', 'pyproject.toml'],
+    ]);
+  });
+
+  it('warns about a new pyproject.toml with a byte order mark', async () => {
+    const report = await repo({ 'a.py': 'x = 1\n' }).write({ 'pyproject.toml': `${BOM}[tool.pytest.ini_options]\naddopts = "-q"\n` }).check();
+    expect(only(report, 'config/unreadable').map((f) => [f.severity, f.file])).toEqual([['warning', 'pyproject.toml']]);
+  });
+
+  it('still compares a ruff.toml with a byte order mark, which Ruff reads', async () => {
+    const report = await repo({ 'ruff.toml': '[lint]\nselect = ["E", "F"]\n' }).write({ 'ruff.toml': `${BOM}[lint]\nselect = ["E"]\n` }).check();
+    expect(report.findings.map((f) => [f.rule, f.severity])).toEqual([['config/lint-weakened', 'error']]);
   });
 
   it('reads a Python test file that starts with one', async () => {

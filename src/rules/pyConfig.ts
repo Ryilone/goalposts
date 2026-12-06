@@ -105,9 +105,17 @@ function overridesFromIni(ini: Map<string, Section>): Override[] {
   return out;
 }
 
+/**
+ * Files read with Python's tomllib or configparser, which take a byte order mark as part of the
+ * first line and fail on it. Ruff (ruff.toml) and Pyright (pyrightconfig.json) aren't Python.
+ */
+const BOM_REJECTED = /(^|\/)(pyproject\.toml|setup\.cfg|tox\.ini|\.?pytest\.ini|\.coveragerc|\.?mypy\.ini|\.flake8)$/;
+const hasBom = (text: string | null) => text !== null && text.charCodeAt(0) === 0xfeff;
+
 function sectionsOf(base: string, raw: string | null): FileSections | null {
   if (raw === null) return null;
-  // A new byte order mark is reported on its own (see BOM_REJECTED); the settings are still compared.
+  // Read as Python reads it: not at all, so that what is compared is what the tools see.
+  if (hasBom(raw) && BOM_REJECTED.test(base)) return null;
   const text = stripBom(raw);
   try {
     if (base === 'pyproject.toml' || base === 'ruff.toml' || base === '.ruff.toml') {
@@ -578,12 +586,22 @@ interface Resolved {
   sections: FileSections;
 }
 
+/**
+ * Config files that can't be read after the change, and how resolve() treats each. A new one is
+ * skipped, as mypy and flake8 do: they report a config they can't parse and go on to the next
+ * one, so the settings that apply are the next file's, and those still have to be compared. One
+ * that could be read before is 'broken': it is an error already, and nothing after it is sure.
+ */
+type Unreadable = Map<string, 'skip' | 'broken'>;
+
 /** The file a tool reads in `dir`, or 'broken' when a file it might read can't be read or parsed. */
-function resolve(dir: string, tool: Tool, read: (p: string) => string | null, cache: Map<string, FileSections | null>, texts: Map<string, string | null>, unreadable: Set<string> = new Set()): Resolved | null | 'broken' {
+function resolve(dir: string, tool: Tool, read: (p: string) => string | null, cache: Map<string, FileSections | null>, texts: Map<string, string | null>, unreadable: Unreadable = new Map()): Resolved | null | 'broken' {
   for (const name of PRECEDENCE[tool]) {
     const file = dir ? `${dir}/${name}` : name;
-    // Present but binary or over 2 MB: reading it gives null, the same as a missing file.
-    if (unreadable.has(file)) return 'broken';
+    // Binary or over 2 MB reads as null, the same as a missing file, so those are listed up front.
+    const known = unreadable.get(file);
+    if (known === 'skip') continue;
+    if (known === 'broken') return 'broken';
     if (!cache.has(file)) {
       const text = read(file);
       texts.set(file, text);
@@ -596,33 +614,37 @@ function resolve(dir: string, tool: Tool, read: (p: string) => string | null, ca
   return null;
 }
 
-/** Files read with Python's tomllib or configparser, which take a byte order mark as part of the first line. */
-const BOM_REJECTED = /(^|\/)(pyproject\.toml|\.?ruff\.toml|setup\.cfg|tox\.ini|\.?pytest\.ini|\.coveragerc|\.?mypy\.ini|\.flake8)$/;
-
 /**
- * Python config files that can't be read after the change. One that could be read before is an
- * error, a new one a warning. A new byte order mark is an error too: mypy reads a file it can't
- * parse as no config at all and falls back to its defaults, so it would turn strict mode off unseen.
+ * Python config files that can't be read after the change, byte order marks included. One that
+ * could be read before is an error: mypy, for one, then falls back to the next file or to its
+ * defaults, which can turn strict mode off. A new one is a warning, and the comparison goes on
+ * past it to the file the tools fall back to.
  */
-function unreadableConfigs(ctx: RuleContext, out: Draft[]): Set<string> {
-  const unreadable = new Set<string>();
+function unreadableConfigs(ctx: RuleContext, out: Draft[]): Unreadable {
+  const unreadable: Unreadable = new Map();
   for (const f of ctx.files) {
     if (!isPythonConfig(f.path) || f.status === 'deleted') continue;
     const base = f.path.split('/').pop()!;
     const readable = (text: string | null) => text !== null && sectionsOf(base, text) !== null;
-    if (f.after === null) unreadable.add(f.path);
-    if (!readable(f.after)) {
-      if (f.status === 'added' || readable(f.before)) out.push(unreadableDraft('config/unreadable', f.path, f.status === 'added'));
-    } else if (BOM_REJECTED.test(f.path) && f.after!.charCodeAt(0) === 0xfeff && f.before !== null && f.before.charCodeAt(0) !== 0xfeff) {
-      out.push({
-        rule: 'config/unreadable',
-        file: f.path,
-        line: 1,
-        message: `${f.path} now starts with a byte order mark. Python's tomllib and configparser don't accept one, so pytest, mypy and coverage may fail on the file or ignore its settings.`,
-        hint: 'Save the file as UTF-8 without a byte order mark.',
-        key: 'bom',
-      });
+    if (readable(f.after)) continue;
+    // A file renamed into place is new here, like an added one.
+    const isNew = f.status === 'added' || (f.oldPath !== undefined && f.oldPath !== f.path);
+    if (isNew) unreadable.set(f.path, 'skip');
+    else if (f.after === null) unreadable.set(f.path, 'broken');
+    if (!isNew && !readable(f.before)) continue;
+    if (!hasBom(f.after) || !BOM_REJECTED.test(f.path)) {
+      out.push(unreadableDraft('config/unreadable', f.path, isNew));
+      continue;
     }
+    out.push({
+      rule: 'config/unreadable',
+      severity: isNew ? 'warning' : undefined,
+      file: f.path,
+      line: 1,
+      message: `${f.path} ${isNew ? 'starts' : 'now starts'} with a byte order mark. Python's tomllib and configparser don't accept one, so pytest, mypy, coverage and flake8 fail on the file or skip it.`,
+      hint: 'Save the file as UTF-8 without a byte order mark.',
+      key: 'unreadable',
+    });
   }
   return unreadable;
 }

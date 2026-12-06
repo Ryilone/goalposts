@@ -30,6 +30,23 @@ describe('configs and workflows moved away', () => {
   it('still compares a lint config renamed to another name ESLint reads', async () => {
     const report = await repo({ 'eslint.config.js': ESLINT }).write({ 'eslint.config.js': null, 'eslint.config.mjs': ESLINT }).check();
     expect(report.findings).toEqual([]);
+    const weakened = await repo({ 'eslint.config.js': ESLINT }).write({ 'eslint.config.js': null, 'eslint.config.mjs': ESLINT.replace("'error'", "'off'") }).check();
+    expect(only(weakened, 'config/lint-weakened').map((f) => f.severity)).toEqual(['error']);
+  });
+
+  it('flags a config moved to a name of the same kind that another tool reads, or into another folder', async () => {
+    const moves: Array<[string, string, string]> = [
+      ['vitest.config.ts', 'jest.config.ts', 'config/test-config-weakened'],
+      ['vitest.config.ts', 'packages/a/vitest.config.ts', 'config/test-config-weakened'],
+      ['vitest.config.ts', 'vite.config.ts', 'config/test-config-weakened'],
+      ['eslint.config.js', 'packages/a/eslint.config.js', 'config/lint-weakened'],
+      ['eslint.config.js', '.eslintrc.js', 'config/lint-weakened'],
+    ];
+    for (const [from, to, rule] of moves) {
+      const text = from.startsWith('vitest') ? VITEST : ESLINT;
+      const report = await repo({ [from]: text }).write({ [from]: null, [to]: text }).check();
+      expect([from, to, only(report, rule).map((f) => [f.file, f.severity])]).toEqual([from, to, [[from, 'error']]]);
+    }
   });
 
   it('flags a workflow moved out of .github/workflows', async () => {
