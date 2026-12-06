@@ -1,20 +1,9 @@
-import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { appendFileSync, closeSync, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { gitDir } from './git.js';
 import { SHARED_ACCEPT_FILE } from './config.js';
 import type { Report, Severity } from './types.js';
-
-/**
- * Outputs (the last report, the HTML review map, history) live in .git/goalposts: never part of
- * a diff, never committed.
- */
-export function stateDir(root: string): string {
-  const dir = path.join(gitDir(root), 'goalposts');
-  mkdirSync(dir, { recursive: true });
-  return dir;
-}
 
 /**
  * One spelling per folder. Windows has several (C:/x and C:\\x, short 8.3 names like RUNNER~1, any
@@ -42,19 +31,240 @@ export function stateHome(): string {
 }
 
 /**
- * What goalposts trusts (session records, accepted findings, the task scope) lives outside the
- * repository, one folder per repository. With Claude Code's sandbox on, the agent's shell can only
- * write inside the project and the temp folder, so it cannot edit these; hooks run outside the
- * sandbox and can. Without the sandbox this is only out of the way, not out of reach.
+ * Everything goalposts keeps for a repository lives outside it, one folder per working copy: what
+ * it trusts (session records, accepted findings, the task scope) and its outputs (the last report,
+ * the HTML review map, history). Nothing goes inside the repository or its .git folder, where an
+ * agent could plant a link for an unsandboxed hook to write through. With Claude Code's sandbox on,
+ * the agent's shell can only write inside the project and the temp folder, so it cannot edit these;
+ * hooks run outside the sandbox and can. Without the sandbox this is only out of the way, not out
+ * of reach.
  */
 export function trustedDir(root: string): string {
   // Keyed on the working copy's real path, not on anything inside .git that the agent could redirect.
   const key = canonicalPath(root);
   const dir = path.join(stateHome(), createHash('sha1').update(key).digest('hex').slice(0, 16));
-  mkdirSync(dir, { recursive: true });
-  const label = path.join(dir, 'repository.txt');
-  if (!existsSync(label)) writeFileSync(label, `${key}\n`);
+  try {
+    mkdirSync(dir, { recursive: true });
+    const label = path.join(dir, 'repository.txt');
+    if (!existsSync(label)) writeFileSync(label, `${key}\n`);
+  } catch (e) {
+    // A sandboxed shell can't write here. Reading still works, and a write says why it failed.
+    if (!isReadOnlyError(e)) throw e;
+  }
   return dir;
+}
+
+const READ_ONLY_CODES = new Set(['EPERM', 'EACCES', 'EROFS']);
+
+/** The error a write gets in a folder this process may not write to, as from inside a sandbox. */
+export function isReadOnlyError(e: unknown): boolean {
+  const code = (e as NodeJS.ErrnoException | null)?.code;
+  return typeof code === 'string' && READ_ONLY_CODES.has(code);
+}
+
+let toldReadOnly = false;
+
+/**
+ * Writes (or appends to) one of the outputs, the last report, history or the review map, in the
+ * repository's state folder. Outputs are a convenience, so when that folder can't be written, as
+ * from inside a sandbox, goalposts says so once and carries on. Returns the file's path, or null
+ * when it was not saved.
+ */
+export function writeOutput(root: string, name: string, what: string, text: string, opts: { append?: boolean } = {}): string | null {
+  const file = path.join(trustedDir(root), name);
+  try {
+    mkdirSync(path.dirname(file), { recursive: true });
+    if (opts.append) appendFileSync(file, text);
+    else writeFileSync(file, text);
+    return file;
+  } catch (e) {
+    if (!isReadOnlyError(e)) throw e;
+    if (!toldReadOnly) {
+      toldReadOnly = true;
+      process.stderr.write(`goalposts: could not save ${what} in ${stateHome()} (${(e as NodeJS.ErrnoException).code}); continuing without it. This is expected inside a sandbox.\n`);
+    }
+    return null;
+  }
+}
+
+export class UnsafePathError extends Error {}
+
+const linkRefusal = (target: string, link: string) =>
+  `refusing to write ${target}: ${link === target ? 'it' : link} is a symbolic link, and goalposts does not write through links. Remove the link and run the command again.`;
+
+/** What makes a file the same file wherever it is reached from: its device and inode. */
+type FileId = { dev: bigint; ino: bigint };
+const sameFile = (a: FileId, b: FileId) => a.dev === b.dev && a.ino === b.ino;
+
+/**
+ * Writes base/rel, where base is a folder the agent controls (the working copy, .git), without
+ * following a link it may have planted. Every part of the path below base that exists must be a
+ * real folder or file, and the content goes to a new temp file that is then renamed over the
+ * target, so it lands at base/rel and nowhere else: not through a symbolic link, and not into a
+ * file outside that is hard-linked in.
+ *
+ * Only for the few files that have to be in the repository (init's files, the shared accept file)
+ * or where the user said (--out). Outputs go to the state folder, which the agent can't write.
+ */
+export function writeInside(base: string, rel: string, content: string, opts: { mode?: number; baseId?: FileId } = {}): void {
+  const parts = rel.split(/[\\/]+/).filter((p) => p && p !== '.');
+  const shown = parts.join('/');
+  if (!parts.length || parts.includes('..')) throw new UnsafePathError(`refusing to write ${rel}: not a path inside ${base}`);
+  // Git runs what is in there (hooks, config): nothing goalposts writes belongs in it.
+  if (parts.some(isGitName)) throw gitRefusal(shown);
+  const linkAt = (at: string) => new UnsafePathError(linkRefusal(shown, path.relative(base, at).split(path.sep).join('/')));
+  const moved = () => new UnsafePathError(`refusing to write ${shown}: a folder on its path changed while it was being written. Check for links and run the command again.`);
+  // base itself, as the caller found it (or now): the same folder must be there at the end.
+  const baseId = opts.baseId ?? statSync(base, { bigint: true });
+  let at = base;
+  let existingMode: number | undefined;
+  for (const part of parts) {
+    at = path.join(at, part);
+    let st;
+    try {
+      st = lstatSync(at);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') break;
+      throw e;
+    }
+    if (st.isSymbolicLink()) throw linkAt(at);
+    if (st.isDirectory() && isGitFolder(at)) throw gitRefusal(shown);
+    if (st.isFile()) existingMode = st.mode & 0o777;
+  }
+  const dirs = parts.slice(0, -1);
+  const dir = path.join(base, ...dirs);
+  const file = path.join(dir, parts[parts.length - 1]!);
+  mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.${parts[parts.length - 1]}.goalposts-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
+  // wx: a new file or an error, never an existing file or link at that name.
+  const fd = openSync(tmp, 'wx', 0o666);
+  const mode = opts.mode ?? existingMode;
+  let placed = false;
+  try {
+    // The folders were checked before they were used, and an agent could swap one for a link in
+    // between. So check again, once the temp file exists and just before it is renamed into place,
+    // that each folder below base is still a real folder and the temp file found through them is
+    // the one opened here. (Closing the gap entirely needs openat, which Node doesn't offer.)
+    const opened = fstatSync(fd, { bigint: true });
+    const stillInPlace = () => {
+      if (!sameFile(statSync(base, { bigint: true }), baseId)) throw moved();
+      let d = base;
+      for (const part of dirs) {
+        d = path.join(d, part);
+        const st = lstatSync(d);
+        if (st.isSymbolicLink()) throw linkAt(d);
+        if (!st.isDirectory()) throw moved();
+        if (isGitFolder(d)) throw gitRefusal(shown);
+      }
+      let st;
+      try {
+        st = lstatSync(tmp, { bigint: true });
+      } catch {
+        throw moved();
+      }
+      if (!sameFile(st, opened)) throw moved();
+    };
+    try {
+      stillInPlace();
+      if (mode !== undefined && process.platform !== 'win32') fchmodSync(fd, mode);
+      writeSync(fd, content);
+    } finally {
+      closeSync(fd);
+    }
+    stillInPlace();
+    renameSync(tmp, file);
+    placed = true;
+  } finally {
+    if (!placed) rmSync(tmp, { force: true });
+  }
+}
+
+const gitRefusal = (shown: string) => new UnsafePathError(`refusing to write ${shown}: goalposts does not write inside a git folder.`);
+
+/**
+ * A path part that names a git folder as the file system reads it: any case, on Windows with
+ * trailing dots and spaces dropped, or its short name (GIT~1). Other spellings that reach the same
+ * folder, such as names with characters the file system ignores, are caught by isGitFolder.
+ */
+function isGitName(part: string): boolean {
+  if (process.platform !== 'win32') return part.toLowerCase() === '.git';
+  const name = part.replace(/[. ]+$/, '').toLowerCase();
+  return name === '.git' || /^git~\d+$/.test(name);
+}
+
+/**
+ * A folder that holds a git repository's own files, whatever name it was reached by. Git runs what
+ * is in there (hooks, config), so goalposts writes nothing below one; the hooks folder of the
+ * repository's git folder is written with that folder as the base, which isn't checked.
+ */
+function isGitFolder(dir: string): boolean {
+  try {
+    return statSync(path.join(dir, 'HEAD')).isFile() && statSync(path.join(dir, 'objects')).isDirectory() && statSync(path.join(dir, 'refs')).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether p is dir or inside it. A name that only starts with two dots (`..foo`) is inside: only
+ * `..` itself, or `..` and a separator, climbs out.
+ */
+export function isWithin(dir: string, p: string): boolean {
+  const rel = path.relative(dir, p);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+/**
+ * Writes a file the user named (--out, --sarif-file) and returns where it went. The path is
+ * resolved one part at a time, from the top. Links are followed, as the user's own, only while
+ * the path so far is outside the repository. Once it reaches the repository's root folder (by
+ * identity, so any spelling of it counts), the rest of the path goes to writeInside as written, so
+ * every folder below the root is checked, before the write and again before the rename, and none
+ * is a link. Nothing is resolved ahead of time for a folder the agent could swap.
+ */
+export function writeUserFile(root: string, file: string, content: string): string {
+  const abs = path.resolve(file);
+  const realRoot = realpathSync.native(root);
+  const rootId = statSync(realRoot, { bigint: true });
+  // path.resolve has already dropped `.` and `..`, here and in each link's target below.
+  const split = (p: string) => p.slice(path.parse(p).root.length).split(path.sep).filter(Boolean);
+  let at = path.parse(abs).root;
+  let atId = statSync(at, { bigint: true });
+  let rest = split(abs);
+  let links = 0;
+  const done = (base: string, baseId: FileId) => {
+    writeInside(base, rest.join(path.sep), content, { baseId });
+    return links ? path.join(base, ...rest) : abs;
+  };
+  while (!sameFile(atId, rootId)) {
+    // The file itself is never followed: writeInside replaces whatever is at that name.
+    if (rest.length <= 1) return done(at, atId);
+    const [part, ...more] = rest as [string, ...string[]];
+    const next = path.join(at, part);
+    let st;
+    try {
+      st = lstatSync(next, { bigint: true });
+    } catch (e) {
+      // Not there yet: writeInside makes the folders below `at`, which is outside the repository.
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return done(at, atId);
+      throw e;
+    }
+    if (st.isSymbolicLink()) {
+      // Outside the repository, so the user's own: follow it, from the top of where it points.
+      if (++links > 40) throw new UnsafePathError(`refusing to write ${file}: too many links on its path`);
+      const target = path.resolve(at, readlinkSync(next));
+      at = path.parse(target).root;
+      atId = statSync(at, { bigint: true });
+      rest = [...split(target), ...more];
+      continue;
+    }
+    at = next;
+    atId = st;
+    rest = more;
+  }
+  if (!rest.length) throw new UnsafePathError(`refusing to write ${file}: it is the repository's folder`);
+  // In the repository: from here on, nothing is followed and every folder is checked.
+  return done(at, atId);
 }
 
 function readJson<T>(file: string, fallback: T): T {
@@ -179,14 +389,32 @@ export function loadAccepted(root: string, readBase?: (p: string) => string | nu
   return [...local, ...shared];
 }
 
-/** Records accepts on this machine and, with shared, in the committed file too. */
+/**
+ * Records accepts on this machine and, with shared, in the committed file too. That file is in the
+ * working copy, so it is never written through a link, and a link there stops the accept before
+ * anything is recorded.
+ */
 export function addAccepted(root: string, entries: AcceptedEntry[], shared: boolean) {
-  const files = [acceptedFile(root)];
-  if (shared) files.push(path.join(root, SHARED_ACCEPT_FILE));
-  for (const file of files) {
-    const byId = new Map(asEntries(readJson<unknown>(file, [])).map((e) => [e.id, e]));
+  const merged = (current: unknown) => {
+    const byId = new Map(asEntries(current).map((e) => [e.id, e]));
     for (const e of entries) byId.set(e.id, e);
-    writeJson(file, [...byId.values()]);
+    return [...byId.values()];
+  };
+  let sharedEntries: AcceptedEntry[] | undefined;
+  if (shared) {
+    const file = path.join(root, SHARED_ACCEPT_FILE);
+    if (isLink(file)) throw new UnsafePathError(linkRefusal(SHARED_ACCEPT_FILE, SHARED_ACCEPT_FILE));
+    sharedEntries = merged(readJson<unknown>(file, []));
+  }
+  writeJson(acceptedFile(root), merged(readJson<unknown>(acceptedFile(root), [])));
+  if (sharedEntries) writeInside(root, SHARED_ACCEPT_FILE, `${JSON.stringify(sharedEntries, null, 2)}\n`);
+}
+
+function isLink(file: string): boolean {
+  try {
+    return lstatSync(file).isSymbolicLink();
+  } catch {
+    return false;
   }
 }
 
@@ -219,11 +447,11 @@ export function appendHistory(root: string, report: Report, mode: string, extra:
     verdict: report.verdict,
     ...extra,
   };
-  appendFileSync(path.join(stateDir(root), 'history.jsonl'), `${JSON.stringify(entry)}\n`);
+  writeOutput(root, 'history.jsonl', 'history', `${JSON.stringify(entry)}\n`, { append: true });
 }
 
 export function readHistory(root: string, sinceMs = 0): HistoryEntry[] {
-  const file = path.join(stateDir(root), 'history.jsonl');
+  const file = path.join(trustedDir(root), 'history.jsonl');
   if (!existsSync(file)) return [];
   const out: HistoryEntry[] = [];
   for (const line of readFileSync(file, 'utf8').split('\n')) {
@@ -240,10 +468,15 @@ export function readHistory(root: string, sinceMs = 0): HistoryEntry[] {
 
 // ---------------------------------------------------------------- last report
 
+/**
+ * The last report, which `accept` looks findings up in. It sits with the trusted state, so an agent
+ * in the sandbox can't put words in it for the user to accept.
+ */
 export function saveLastReport(root: string, report: Report) {
-  writeJson(path.join(stateDir(root), 'last-report.json'), report);
+  writeOutput(root, 'last-report.json', 'the report', `${JSON.stringify(report, null, 2)}\n`);
 }
 
 export function loadLastReport(root: string): Report | null {
-  return readJson<Report | null>(path.join(stateDir(root), 'last-report.json'), null);
+  const r = readJson<Report | null>(path.join(trustedDir(root), 'last-report.json'), null);
+  return r && typeof r === 'object' && Array.isArray(r.findings) ? r : null;
 }

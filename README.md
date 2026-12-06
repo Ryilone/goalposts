@@ -49,12 +49,14 @@ npx goalposts init --all
 
 Commit `goalposts.config.json`. Rules are always read from the version before the change, so an agent can't switch a rule off in the same change that breaks it. A config file that is new in a change is not used for that change: the defaults apply until it is committed, and a new config that relaxes the defaults is itself an error.
 
+The agent hooks don't run the goalposts in your project. They run outside Claude Code's sandbox while `node_modules` is in the agent's reach, so a hook that ran `npx goalposts` would run whatever the agent put in `node_modules/.bin`. Instead, `init` puts a private copy of goalposts, with the packages it needs, in `runtime/<version>/` in goalposts' state folder (see [Where state lives](#where-state-lives)), once per version, and writes the copy's absolute path into the hook commands. Run from the project's `node_modules`, as above, `init` doesn't copy that install, which the agent could have changed: it has npm install the same version fresh from registry.npmjs.org, with install scripts off and outside the project, so the project's `.npmrc` isn't read. Run from a global install, it copies that one. If the install fails, for example offline, `init` stops: install goalposts globally (`npm install --global goalposts`) and run `goalposts init`, or pass `--command`. Run `init` again after upgrading goalposts; it points existing goalposts hooks at the new copy. The path is on your machine, so a teammate who uses the committed hook files runs `init` on theirs. `--command` sets another command instead, such as `goalposts` for a global install. The pre-commit hook still runs the project's install: it only runs in a commit, which `--no-verify` skips anyway.
+
 ## Commands
 
 ```sh
 goalposts check                       # working tree (including new files) against HEAD
 goalposts check --staged              # what is staged
-goalposts check --base main           # this branch against main
+goalposts check --base main           # what merging this branch into main would change
 goalposts check --session             # everything since the last agent session started
 goalposts report                      # the same, as an HTML review map in your browser
 goalposts task "fix date parsing" --scope 'src/date*'   # flag changes outside the task
@@ -67,7 +69,7 @@ goalposts rules                       # every rule
 
 ## The review map
 
-`goalposts report` writes a single HTML file to `.git/goalposts/report.html`. It shows:
+`goalposts report` writes a single HTML file, `report.html` in the repository's state folder (see [Where state lives](#where-state-lives)), and prints its path. It shows:
 
 - the verdict and counts
 - every finding with its before and after
@@ -84,6 +86,8 @@ It has no dependencies and works offline. It follows your system's light or dark
 - **PostToolUse** (Edit, Write, MultiEdit) checks the edited file right away, so the agent hears about a skipped test while it still has the context.
 - **Stop** checks everything the session changed. If a check got weaker, the agent is blocked from finishing and gets the list of findings and what to do about each one. If the agent is sent back and changes nothing, it has made its case, so goalposts tells you instead of sending it back again. When the agent keeps changing things, it stops after three attempts (`maxBlocksPerSession`) and tells you, so it can never trap a session. It also tells you about every finding accepted on your machine during the session, so an accept you didn't make doesn't go unnoticed.
 
+The hooks check the repository of the folder you started Claude Code in (`CLAUDE_PROJECT_DIR`), wherever the agent's shell has `cd`-ed since, so an agent can't step into a repository of its own and have that one checked instead.
+
 A hook that fails for any reason prints to stderr and lets the agent continue, so a bug in goalposts can't trap a session. If the Stop hook fails, it also tells you the session wasn't checked.
 
 ## In Cursor
@@ -94,9 +98,9 @@ A hook that fails for any reason prints to stderr and lets the agent continue, s
 - **postToolUse** (`Write`, Cursor's file edit tool) checks the edited file and returns the findings as `additional_context`. Cursor staff confirmed a bug in March 2026 where this context doesn't reach the model, and users still reported it in June 2026 ([forum thread](https://forum.cursor.com/t/native-posttooluse-hooks-accept-and-log-additional-context-successfully-but-the-injected-context-is-not-surfaced-to-the-model/155689)). The stop hook doesn't depend on it.
 - **stop** checks everything the conversation changed. If a check got weaker, it returns a `followup_message`, which Cursor submits as the next user message, so the agent goes back to work with the list of findings. It sends the agent back at most `maxBlocksPerSession` times in a row, and not again once the agent changes nothing after being sent back. The hook is installed with `loop_limit: null`, so goalposts' own count applies instead of Cursor's default of 5 follow-ups. When the agent stopped because you aborted it or because of an error, goalposts doesn't send it back.
 
-Cursor's stop hook can't show you a message without sending the agent back. So an accept made during the session goes into a follow-up that asks the agent to repeat it to you. The last follow-up tells the agent it is the last one and to explain any weakened check that remains. Other notes, such as the warning count, go to stderr only; run `goalposts report --session` to see them. A crashed stop hook also writes to stderr only and lets the agent finish.
+Cursor's stop hook can't show you a message without sending the agent back. So an accept made during the session goes into a follow-up that asks the agent to repeat it to you. The last follow-up tells the agent it is the last one and to explain any weakened check that remains. Other notes, such as the warning count, go to stderr only; run `goalposts report --session` to see them. If the stop hook crashes, it sends one follow-up asking the agent to tell you the session wasn't checked. It does that only on the first stop of a run of follow-ups (`loop_count` 0), so a crash that keeps happening can't keep the agent going.
 
-Cursor also runs the hooks in `.claude/settings.json` by default. When a repo has both, the Claude Code hooks step aside under Cursor so each check runs once. Without `--cursor`, Cursor still runs the Claude Code hooks and turns their stop block into a follow-up.
+Cursor also runs the hooks in `.claude/settings.json` by default. When a repo has both, the Claude Code hooks step aside under Cursor so each check runs once, as long as the committed Cursor hooks run the copy `init` pinned (or `goalposts` from your PATH); for any other command the Claude Code hooks keep checking. Without `--cursor`, Cursor still runs the Claude Code hooks and turns their stop block into a follow-up.
 
 The Grok Build terminal UI reads `.cursor/hooks.json` too, but it ignores the output of stop hooks, so goalposts can't send the agent back there.
 
@@ -107,6 +111,27 @@ The Grok Build terminal UI reads `.cursor/hooks.json` too, but it ignores the ou
 - **SessionStart** records the state of the working tree and adds the note for the agent as context. A resumed or compacted session keeps its starting point; `/clear` starts over.
 - **PostToolUse** (`apply_patch`, Codex's file edit tool) reads the edited paths from the patch, checks each file and adds the findings as context. Edits made through shell commands aren't checked until the stop hook.
 - **Stop** checks everything the session changed. If a check got weaker, it answers `decision: "block"`, which makes Codex continue with the findings as a new prompt. Codex documents no limit of its own on these continuations, so goalposts stops after `maxBlocksPerSession` attempts in a row, or as soon as the agent changes nothing after being sent back, and tells you instead. Accepts made during the session, and a crashed check, are shown to you as a warning (`systemMessage`).
+
+## In a pull request
+
+`goalposts init --github-action` writes `.github/workflows/goalposts.yml`. Its goalposts job fails while a check is weakened, until a person with write access approves the pull request at its current commit and re-runs the job. Bots and the pull request's author don't count, a new push needs a new approval, and a re-run for a pull request that has since moved on fails. Make the job a required check in branch protection, and turn on "Require approval of the most recent reviewable push" so that whoever pushed a commit can't also be the one who approves it.
+
+On a repository with a single maintainer, nobody can approve your own pull requests, so the job stays red whenever one weakens a check, even on purpose. That is by design: an agent working under your GitHub account can do anything your token can, so nothing from your own account can clear it. Leave the job out of required checks, read the findings in the pull request, and merge yourself when the change is intended.
+
+The workflow runs on `pull_request_target`, so GitHub uses the copy on the base branch and a pull request can't edit the check that judges it. It installs a pinned goalposts before checking out the pull request, reads the pull request's commits as data, and compares the base with what merging the pull request would produce. Don't add steps that build or run the pull request's code to it. Findings go to code scanning on the pull request's own ref, never the base branch. To keep a pull request from adding another workflow with a job of the same name, have [code owners](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners) review changes to `.github/workflows/`.
+
+On public repositories, GitHub blocks `pull_request_target` unless an Actions policy allows it ([GitHub's docs](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target)). Allow it for this one workflow under Settings → Actions → Policies, or with:
+
+```sh
+gh api -X POST repos/OWNER/REPO/actions/policies --input - <<'EOF'
+{
+  "name": "goalposts on pull requests",
+  "enforcement": "active",
+  "conditions": { "workflow_path": { "include": [".github/workflows/goalposts.yml"], "exclude": [] } },
+  "rules": [{ "type": "restrict_action_events", "parameters": { "allowed_events": ["pull_request_target"] } }]
+}
+EOF
+```
 
 ## Rules
 
@@ -124,21 +149,26 @@ The Grok Build terminal UI reads `.cursor/hooks.json` too, but it ignores the ou
 | `tests/early-return` | warning | A test that can return before its assertions run |
 | `tests/mocked-subject` | warning | A test file that now mocks the module it tests (JS and TS) |
 | `tests/snapshot-rewritten` | info | Rewritten `.snap` files and updated inline snapshots, one note per file |
+| `tests/unreadable` | error | A test file that could be read before and now can't, because it is binary, over 2 MB or doesn't parse, so nothing in it can be compared. A new test file that can't be read is a warning |
 | `config/tsconfig-loosened` | error | `strict` or another safety flag off, files excluded from type checking |
 | `config/typecheck-loosened` | error | mypy or Pyright: `strict` or a check off, `ignore_errors`, `typeCheckingMode` lowered, files excluded |
 | `config/lint-weakened` | error | ESLint, Biome, Oxlint, Ruff or flake8 rules or presets off or downgraded, new ignores |
 | `config/test-config-weakened` | error | Vitest, Jest, Playwright, pytest or coverage.py: tests excluded or filtered out (`-k`, `--deselect`, `testpaths`), coverage thresholds lowered, `.only` allowed, retries raised |
 | `config/script-weakened` | error | A `test`, `lint`, `typecheck` or `build` script removed, neutered with `|| true`, or a step dropped |
-| `config/ci-weakened` | error | GitHub Actions jobs or check steps removed, disabled or set to `continue-on-error` |
-| `config/guard-tampered` | error | goalposts' own config, accepted findings, agent hooks or git hooks changed or removed |
+| `config/ci-weakened` | error | GitHub Actions jobs or check steps removed, disabled or set to `continue-on-error`, or a workflow moved out of `.github/workflows` |
+| `config/unreadable` | error | A config or workflow file that could be read before and now can't, because it is binary, over 2 MB or doesn't parse. A new file that can't be read is a warning, except a Python config, which is an error because the settings behind it can't be compared. A Python config that starts with a byte order mark is passed over, as Python's `tomllib` and `configparser` reject one, and the file the tools fall back to is compared instead; the mark itself is an error on a file that was read before and a warning on a new one |
+| `config/guard-tampered` | error | goalposts' own config, accepted findings, agent hooks or git hooks changed, moved or removed. A goalposts hook moved to another event, given a timeout under a minute or one that isn't a plain number of seconds, given a matcher other than a plain list of tool names that keeps every old one, or with any other field added or changed (such as `async` or `type`), counts too, as does a hook file that no longer parses as plain JSON |
+| `integrity/replaced-by-link` | error | A test, a config goalposts reads or a protected file replaced by a symlink or a submodule, whose contents goalposts can't read. A warning for other files, and for a link that becomes a test, config or protected file, which is checked as all new |
 | `suppress/type-check` | warning | New `@ts-ignore`, `@ts-nocheck`, `as any`, `as unknown as`, `@ts-expect-error` outside tests, `# type: ignore` and `# pyright: ignore` |
 | `suppress/lint` | warning | New `eslint-disable` (a blanket one is an error), `biome-ignore`, `noqa` (a file-wide `# ruff: noqa` is an error) |
 | `suppress/coverage` | warning | New `istanbul ignore`, `c8 ignore`, `pragma: no cover`, `pragma: no branch` |
 | `scope/outside-task` | warning | A file outside the declared task scope changed |
-| `scope/protected-file` | warning | CI, hooks, agent settings or `.env` files changed |
-| `deps/new-dependency` | info | A package added. With `--online`, a name missing from npm is an error and a package published in the last 30 days is a warning |
+| `scope/protected-file` | warning | CI, hooks, agent settings, `.gitattributes` or `.env` files changed, or moved off the protected list |
+| `deps/new-dependency` | info | A package added, or an existing one that now installs something else. With `--online`, a name missing from npm is an error, and a package published in the last 30 days is a warning. So is any spec that isn't a version, a range or a dist-tag, such as git, GitHub, a URL, a tarball or a local path, since it installs from outside the registry. An `npm:` alias is looked up by the package it installs |
 
 Test files are read with the TypeScript parser and cover Vitest, Jest, Mocha, Jasmine, AVA, node:test and Playwright, in JS and TS. Python test files (`test_*.py`, `*_test.py`, `tests.py`, `tests/**/test*.py`) are read by a small built-in reader, with no Python needed, and cover pytest and unittest: test functions, `Test*` and `TestCase` classes, marks, `assert`, `self.assert*` and `pytest.raises`. `conftest.py` is not a test file. Python tool settings are read from `pyproject.toml`, `setup.cfg`, `tox.ini`, `pytest.ini`, `.coveragerc`, `mypy.ini`, `ruff.toml`, `.flake8` and `pyrightconfig.json`, so moving a setting from one file to another is not a finding. Files under `fixtures/` and `__mocks__/` are treated as test inputs, not tests.
+
+Tools find their tests, config, workflows and hooks by path, so a renamed file is judged by its old path too: moving `vitest.config.ts`, a workflow, a hook file or a test file somewhere its tool doesn't look (including an ignored folder such as `dist/`) counts as removing it. A config is compared as the same file only when it stays in its folder under another name the same tool finds on its own, such as `eslint.config.js` to `eslint.config.mjs` or `jest.config.js` to `jest.config.json`; any other rename, `vitest.config.ts` to `vitest.config.json` included, counts as removing the old one and adding a new one.
 
 ## Configuration
 
@@ -163,22 +193,24 @@ Sometimes a check really should change. A person runs `goalposts accept <id> --r
 
 With `--shared` the entry also goes to `goalposts.accepted.json`, which you commit and review like any other file. Like the config, that file is read from the version before the change, so an entry counts from the next change on and an agent can't accept its own findings by editing it. Adding entries to it is an error, so the pre-commit hook and CI make a person look at it.
 
-In a pull request, the GitHub Action from `init --github-action` is the way to accept. Its goalposts job fails while a check is weakened, until a person with write access approves the pull request at its current commit and re-runs the job. Bots and the pull request's author don't count, and a new push needs a new approval. With branch protection requiring the job, a weakened check can't merge without a person signing off on that exact code.
-
-The workflow runs on `pull_request_target`, so GitHub uses the copy on the base branch and a pull request can't edit the check that judges it. It installs a pinned goalposts before checking out the pull request, and only reads the pull request's commits. Don't add steps that build or run the pull request's code to it. Findings go to code scanning on the pull request's own ref. To keep a pull request from adding a different workflow with a job of the same name, have [code owners](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners) review changes to `.github/workflows/`.
+In a pull request, a person accepts by approving it; see [In a pull request](#in-a-pull-request).
 
 ## Where state lives
 
-What goalposts trusts, meaning session records, accepted findings and the task scope, lives outside the repository, one folder per working copy:
+Everything goalposts keeps lives outside the repository, in one folder per working copy: what it trusts (session records, accepted findings, the task scope and its own git folder) and its outputs (the last report, the HTML review map, history). It writes nothing inside the repository's `.git` folder, so an agent can't plant a link there for a hook to write through, and `accept` only reads findings from the report goalposts saved there.
+
+Snapshots of the working tree are taken in goalposts' own git folder, with its own index and object store, instead of the repository's `.git`, which the agent can write: a file the agent marks `assume-unchanged` or `skip-worktree`, or whose index entry it rewrites, is still read, and an object planted in `.git/objects` under the id of an edited file is never what goalposts reads back. Only the list of tracked files comes from the repository's index. The first snapshot of a working copy reads and stores every file, like a first `git add`.
 
 | System | Folder |
 | --- | --- |
 | macOS, Linux | `~/.local/state/goalposts/` (or `$XDG_STATE_HOME/goalposts/`) |
 | Windows | `%LOCALAPPDATA%\goalposts\` |
 
-Set `GOALPOSTS_STATE_HOME` to use another folder. Each repository's folder has a `repository.txt` that says which repository it belongs to. Outputs, meaning the last report, the HTML review map and history, stay in `.git/goalposts/`.
+Set `GOALPOSTS_STATE_HOME` to use another folder. Each repository's folder has a `repository.txt` that says which repository it belongs to. The copy of goalposts the agent hooks run is in `runtime/<version>/` in the same place.
 
-With [Claude Code's sandbox](https://code.claude.com/docs/en/sandboxing) on, the agent's shell can only write inside the project and the temp folder, so it can't edit that state, while goalposts' hooks run outside the sandbox and can. That makes the sandbox the setting to use with goalposts.
+With [Claude Code's sandbox](https://code.claude.com/docs/en/sandboxing) on, the agent's shell can only write inside the project and the temp folder, so it can't edit that state or the copy the hooks run, while goalposts' hooks run outside the sandbox and can. That makes the sandbox the setting to use with goalposts. When goalposts runs inside the sandbox, as when the agent runs `goalposts check`, it can't save its outputs: it says so in one line on stderr and goes on, and `report` writes the review map to a new temp folder instead.
+
+The only files goalposts writes inside the repository are the ones `init` adds, `goalposts.accepted.json` (with `accept --shared`) and a file you name with `--out` or `--sarif-file`. It never writes them through a symbolic link in the repository, and never into a `.git` folder other than the pre-commit hook `init --git-hook` adds: it stops with an error instead.
 
 ## Limits
 
@@ -187,7 +219,15 @@ Without the sandbox, these are speed bumps for an agent that is cutting corners,
 - `accept` refuses to run without a terminal, so an agent can't accept its own findings in passing. Without the sandbox, an agent can still fake a terminal or edit the accepted file, which is why the Stop hook tells you about every accept made during a session.
 - Without the sandbox, an agent can run `goalposts task --scope` to widen its own scope. The scope rule only warns.
 - Without the sandbox, an agent could edit its session record. If the record goes missing, the Stop hook says so and reports every accept on the machine, but a careful edit is not detected.
-- Turning hooks off is flagged when it happens in a file in the repo: removing a goalposts hook from `.claude/settings.json`, `.cursor/hooks.json`, `.codex/hooks.json` or `.codex/config.toml`, or setting `[features] hooks = false` in `.codex/config.toml`. Turning hooks off in a user-level setting, or in Cursor's settings, is not seen.
+- goalposts never runs a command named in the repository's own git config, which the agent can edit and which goalposts' hooks would run outside the sandbox. The git that reads files and merges runs in goalposts' own git folder and never reads `.git/config`, its includes or `.git/hooks`, so a filter, merge driver, diff driver, fsmonitor hook or config-defined hook set there is ignored, not run. From the repository's config it takes only line endings and the executable bit (and symlinks, on Windows); whether file names fold case is worked out from the disk, and Unicode file names are precomposed on macOS, as git sets them up. Filters in your global or system config, such as git-lfs, work as usual; a filter set in the repository's config, such as `git lfs install --local` or git-crypt, is not applied, so those files read as changed against a commit. goalposts stops with an error when the repository's `core.worktree` points git at another folder. Its git calls never fetch, so in a partial clone, fetch the commits you compare first.
+- `.gitattributes` can't hide a diff: a file counts as binary only when its contents are.
+- With `--base`, goalposts compares the base with what merging the change into it would produce (`git merge-tree`, git 2.38 or later, or 2.40 when the change includes the working tree), so history can't hide a removal. When the merge has conflicts it compares with the branch point instead, since the change can't merge until it is updated. With an older git it does the same, and stops with an error when the branches have more than one merge base.
+- A working tree snapshot is only ever read from goalposts' own object store. To compare it with a commit, goalposts first copies the commit's folders, and the files that differ, from the repository's store into its own, and stops with an error if an object there doesn't match its id. Read through the repository's store, a pack planted in `.git/objects/pack` could stand in for the snapshot's files.
+- A session snapshot also records ignored files that test tools read anyway, inside ignored folders too: `conftest.py`, the Python, TypeScript, ESLint, Vitest and Jest configs, and the protected files such as `.claude/settings.local.json` and `.env`. Other ignored files, and anything in `node_modules`, are not checked. goalposts' own object store keeps every version of a file that a snapshot recorded; it is not pruned yet.
+- In a sparse checkout, a check against a commit takes a file outside the checkout that git marks `skip-worktree` and that is not on disk as unchanged. A session leaves such files out at both ends instead, so one that leaves the disk during the session reads as deleted.
+- On Windows, git can't see a same-size edit whose modified time was set back, since Windows has no change time that every write updates.
+- Turning hooks off is flagged when it happens in a file in the repo: removing a goalposts hook from `.claude/settings.json`, `.cursor/hooks.json`, `.codex/hooks.json` or `.codex/config.toml`, moving it to another event, narrowing its matcher, giving it a timeout under a minute, changing any other field on it, renaming the file or breaking its JSON, or setting `[features] hooks = false` in `.codex/config.toml`. Turning hooks off in a user-level setting, or in Cursor's settings, is not seen.
+- Files over 2 MB and files with a NUL byte near the start are not read. When a test, config or workflow file that was read before can't be read after, that is an error, so it can't be used to hide a change, but a person has to look at the file itself.
 - In Cursor, the agent hears about a single edit only if Cursor passes `additional_context` on to the model, and you hear about accepts only through the agent's follow-up (see In Cursor). Cursor cloud agents don't run `sessionStart`, so they are checked against the last commit.
 - Test analysis covers JavaScript, TypeScript and Python. Go and Rust tests are not read yet, but their CI workflows, scripts and suppression comments are. In Python, `parametrize` cases are not tracked one by one, so a single case dropped or marked `skip` is not reported, and tox `commands` are not compared.
 - Pairing old assertions with new ones is a heuristic. When a test is rewritten from scratch, a removal or loosening may be reported that a person needs to accept.

@@ -237,6 +237,56 @@ function collectBody(sf: ts.SourceFile, fn: ts.FunctionLikeDeclaration): Collect
   const firstParam = fn.parameters[0];
   const tName = firstParam && ts.isIdentifier(firstParam.name) ? firstParam.name.text : null;
   const consumed = new Set<ts.Node>();
+  /**
+   * `catch (e) { thrown = e; }` and then, later in the same block, an assertion on `thrown`: the
+   * error is kept and checked, not swallowed. Only an assertion whose subject is the kept error
+   * itself counts: the variable, a property of it, or one call on it alone (`String(thrown)`), and
+   * only while nothing has assigned or redeclared the name in between. `expect(thrown || true)`
+   * still counts as swallowed. Read from the syntax tree, so a long file costs one pass.
+   */
+  const keptAndChecked = (t: ts.TryStatement): boolean => {
+    const caught = t.catchClause?.variableDeclaration?.name;
+    const block = t.parent;
+    if (!caught || !ts.isIdentifier(caught) || !ts.isBlock(block)) return false;
+    const kept = new Set<string>();
+    const isAssign = (k: ts.SyntaxKind) =>
+      k === ts.SyntaxKind.EqualsToken || k === ts.SyntaxKind.BarBarEqualsToken || k === ts.SyntaxKind.QuestionQuestionEqualsToken || k === ts.SyntaxKind.AmpersandAmpersandEqualsToken;
+    const findKept = (n: ts.Node): void => {
+      if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(n.left) && ts.isIdentifier(n.right) && n.right.text === caught.text) kept.add(n.left.text);
+      ts.forEachChild(n, findKept);
+    };
+    findKept(t.catchClause!.block);
+    if (!kept.size) return false;
+    const touches = (n: ts.Node): boolean =>
+      (ts.isBinaryExpression(n) && isAssign(n.operatorToken.kind) && ts.isIdentifier(n.left) && kept.has(n.left.text)) ||
+      ((ts.isVariableDeclaration(n) || ts.isParameter(n) || ts.isFunctionDeclaration(n) || ts.isClassDeclaration(n)) && !!n.name && ts.isIdentifier(n.name) && kept.has(n.name.text)) ||
+      (ts.forEachChild(n, (c) => touches(c) || undefined) ?? false);
+    const mentions = (n: ts.Node): boolean => (ts.isIdentifier(n) && kept.has(n.text)) || (ts.forEachChild(n, (c) => mentions(c) || undefined) ?? false);
+    const subject = (e: ts.Expression): boolean => {
+      while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e) || ts.isAsExpression(e)) e = e.expression;
+      if (ts.isIdentifier(e)) return kept.has(e.text);
+      if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) return subject(e.expression);
+      return ts.isCallExpression(e) && e.arguments.length === 1 && !mentions(e.expression) && subject(e.arguments[0]!);
+    };
+    /** `expect(x).matcher(...)`, `assert(x)` or `assert.ok(x, ...)` with x the kept error, and a matcher that doesn't compare it with itself. */
+    const checks = (e: ts.Expression): boolean => {
+      if (!ts.isCallExpression(e)) return false;
+      const callee = e.expression;
+      if ((ts.isIdentifier(callee) && callee.text === 'assert') || (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === 'assert')) {
+        return e.arguments.length > 0 && subject(e.arguments[0]!) && !e.arguments.slice(1).some(mentions);
+      }
+      // Walk down the chain to expect(...), past .not, .resolves and the like.
+      let c: ts.Expression = callee;
+      while (ts.isPropertyAccessExpression(c)) c = c.expression;
+      if (!ts.isCallExpression(c) || !ts.isIdentifier(c.expression) || c.expression.text !== 'expect') return false;
+      return c.arguments.length === 1 && subject(c.arguments[0]!) && !e.arguments.some(mentions);
+    };
+    for (const st of block.statements.slice(block.statements.indexOf(t) + 1)) {
+      if (ts.isExpressionStatement(st) && checks(st.expression)) return true;
+      if (touches(st)) return false;
+    }
+    return false;
+  };
 
   const push = (node: ts.Node, subject: string, matcher: string, negated: boolean, argNodes: readonly ts.Expression[]) => {
     const args = normalize(argNodes.map((a) => a.getText(sf)).join(','));
@@ -303,7 +353,7 @@ function collectBody(sf: ts.SourceFile, fn: ts.FunctionLikeDeclaration): Collect
     }
     if (ts.isTryStatement(node) && node.catchClause) {
       const catchText = node.catchClause.block.getText(sf);
-      if (!/\bthrow\b|\bexpect\b|\bassert\b|\bfail\(|\.fail\(/.test(catchText)) swallowingTry.push(lineOf(sf, node.getStart(sf)));
+      if (!/\bthrow\b|\bexpect\b|\bassert\b|\bfail\(|\.fail\(/.test(catchText) && !keptAndChecked(node)) swallowingTry.push(lineOf(sf, node.getStart(sf)));
     }
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'catch') {
       const handler = node.arguments[0];
@@ -357,12 +407,15 @@ function inBodySkips(fn: ts.FunctionLikeDeclaration): string[] {
 }
 
 export function analyzeTestFile(fileName: string, text: string): TestFileModel {
-  let sf: ts.SourceFile;
   try {
-    sf = parseSource(fileName, text);
+    return readTests(parseSource(fileName, text));
   } catch {
+    // The parser and the walk both recurse, so input nested deep enough overflows the stack.
     return { ok: false, tests: [], suites: [], mocks: [] };
   }
+}
+
+function readTests(sf: ts.SourceFile): TestFileModel {
   const tests: TestCase[] = [];
   const suites: TestCase[] = [];
   const mocks: MockCall[] = [];

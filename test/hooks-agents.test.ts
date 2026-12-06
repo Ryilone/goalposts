@@ -298,8 +298,6 @@ describe('Codex hooks', () => {
     const out = JSON.parse(HOOKS['codex-stop']!.failed!('boom'));
     expect(Object.keys(out)).toEqual(['systemMessage']);
     expect(out.systemMessage).toContain('could not check this session (boom)');
-    // Cursor's only answer would send the agent back, so a crash there prints nothing to stdout.
-    expect(HOOKS['cursor-stop']!.failed).toBeUndefined();
   });
 });
 

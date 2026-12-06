@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach } from 'vitest';
@@ -56,6 +56,53 @@ export function repo(files: Record<string, string>): Repo {
   git(root, ['config', 'user.name', 'test']);
   git(root, ['config', 'commit.gpgsign', 'false']);
   return new Repo(root).write(files).commit('base');
+}
+
+/** Makes a symbolic link (a junction for a folder on Windows); false where the system won't let this user. */
+export function link(target: string, at: string, type: 'file' | 'dir' = 'file'): boolean {
+  mkdirSync(path.dirname(at), { recursive: true });
+  try {
+    symlinkSync(target, at, type === 'dir' && process.platform === 'win32' ? 'junction' : type);
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'EPERM') return false;
+    throw e;
+  }
+}
+
+/** A folder removed after the test. */
+export function tempDir(prefix = 'goalposts-tmp-'): string {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  made.push(dir);
+  return dir;
+}
+
+/**
+ * goalposts as npm installs it in a project, with a built dist/cli.js and its dependencies next to
+ * it in node_modules: dep-a (which needs dep-b, and dep-c 2 nested under it) and dep-c 1. The cli
+ * prints what it loaded and its arguments. Returns the package folder.
+ */
+export function fakeInstall(version: string): string {
+  const nm = path.join(tempDir('goalposts-install-'), 'node_modules');
+  const pkg = (dir: string, json: object, files: Record<string, string>) => {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module', main: 'index.js', ...json }));
+    for (const [rel, text] of Object.entries(files)) {
+      mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+      writeFileSync(path.join(dir, rel), text);
+    }
+  };
+  pkg(path.join(nm, 'goalposts'), { name: 'goalposts', version, bin: { goalposts: 'dist/cli.js' }, dependencies: { 'dep-a': '^1', 'dep-c': '^1' } }, {
+    'dist/cli.js': "import a from 'dep-a';\nimport c from 'dep-c';\nconsole.log(['pinned', a, c, ...process.argv.slice(2)].join(' '));\n",
+    'README.md': 'not needed at run time\n',
+  });
+  pkg(path.join(nm, 'dep-a'), { name: 'dep-a', version: '1.0.0', dependencies: { 'dep-b': '^1', 'dep-c': '^2' } }, {
+    'index.js': "import b from 'dep-b';\nimport c from 'dep-c';\nexport default `a(${b},${c})`;\n",
+  });
+  pkg(path.join(nm, 'dep-a', 'node_modules', 'dep-c'), { name: 'dep-c', version: '2.0.0' }, { 'index.js': "export default 'c2';\n" });
+  pkg(path.join(nm, 'dep-b'), { name: 'dep-b', version: '1.0.0' }, { 'index.js': "export default 'b';\n" });
+  pkg(path.join(nm, 'dep-c'), { name: 'dep-c', version: '1.0.0' }, { 'index.js': "export default 'c1';\n" });
+  return path.join(nm, 'goalposts');
 }
 
 export const rules = (r: Report) => r.findings.map((f) => f.rule).sort();

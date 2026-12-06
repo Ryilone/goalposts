@@ -484,13 +484,16 @@ function collectBody(body: PyStmt[]): Collected {
 }
 
 export function analyzePythonTestFile(_fileName: string, text: string): TestFileModel {
-  let mod: PyModule;
   try {
-    mod = parsePython(text);
+    const mod = parsePython(text);
+    if (mod.ok) return readTests(mod, text);
   } catch {
-    return { ok: false, tests: [], suites: [], mocks: [] };
+    // Blocks nested deep enough overflow the stack of the recursive walks.
   }
-  if (!mod.ok) return { ok: false, tests: [], suites: [], mocks: [] };
+  return { ok: false, tests: [], suites: [], mocks: [] };
+}
+
+function readTests(mod: PyModule, text: string): TestFileModel {
   const tests: TestCase[] = [];
   const suites: TestCase[] = [];
   const byKey = new Map<string, TestCase>();

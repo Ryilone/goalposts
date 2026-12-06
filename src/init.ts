@@ -1,9 +1,11 @@
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { CONFIG_FILE } from './config.js';
 import { gitDir } from './git.js';
+import { isWithin, stateHome, writeInside } from './store.js';
 import { VERSION } from './version.js';
 
 export interface InitOptions {
@@ -13,8 +15,10 @@ export interface InitOptions {
   gitHook?: boolean;
   githubAction?: boolean;
   agentsMd?: boolean;
-  /** Command used to run goalposts in hooks; detected when omitted. */
+  /** Command used to run goalposts in hooks. By default the agent hooks run a copy pinned outside the repository (see pinRuntime). */
   command?: string;
+  /** The goalposts package the agent hooks pin; the one running by default. */
+  packageRoot?: string;
 }
 
 export interface InitStep {
@@ -24,11 +28,261 @@ export interface InitStep {
   note?: string;
 }
 
-/** How hooks should call goalposts: the project's own install if it has one, else this exact build. */
+/**
+ * How the git pre-commit hook calls goalposts: the project's own install if it has one, else this
+ * exact build. The agent hooks don't use this (see pinRuntime): a git hook only runs in a commit,
+ * which an agent can skip with --no-verify anyway, and .husky/pre-commit is shared with the team.
+ */
 export function detectCommand(root: string): string {
   if (existsSync(path.join(root, 'node_modules', '.bin', 'goalposts'))) return 'npx --no-install goalposts';
   const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
   return `node "${cli}"`;
+}
+
+// ---------------------------------------------------------------- the pinned copy
+
+interface PackageJson {
+  name?: unknown;
+  version?: unknown;
+  dependencies?: unknown;
+  optionalDependencies?: unknown;
+}
+
+const readPackage = (dir: string) => JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8')) as PackageJson;
+const depNames = (v: unknown) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.keys(v) : []);
+
+/**
+ * The pinned copy's layout under stateHome()/runtime: <version>/node_modules/goalposts/dist/cli.js.
+ * Hooks that run anything else are not treated as goalposts' own (see the Cursor hooks).
+ */
+export const RUNTIME_CLI = ['node_modules', 'goalposts', 'dist', 'cli.js'];
+const VERSION_NAME = /^[0-9A-Za-z][0-9A-Za-z.+-]*$/;
+
+/** Whether cli is a pinned copy's cli.js: its real path is runtime/<version>/node_modules/goalposts/dist/cli.js in the state folder. */
+export function isPinnedCli(cli: string): boolean {
+  try {
+    const runtime = realpathSync.native(path.join(stateHome(), 'runtime'));
+    const parts = path.relative(runtime, realpathSync.native(cli)).split(path.sep);
+    return parts.length === 1 + RUNTIME_CLI.length && VERSION_NAME.test(parts[0]!) && RUNTIME_CLI.every((p, i) => parts[i + 1] === p);
+  } catch {
+    return false;
+  }
+}
+
+/** A package the pinned copy needs is inside the repository, where the agent can change it. */
+class InsideRepo extends Error {}
+
+const REGISTRY = 'https://registry.npmjs.org/';
+
+/**
+ * Installs goalposts@version from the public registry into stage, for when the goalposts init runs
+ * from is inside the repository and can't be copied. npm runs in the stage folder, outside the
+ * repository, so the project's .npmrc isn't read; with no npm_config_* variables, which npx sets
+ * from it; with the registry pinned and install scripts off; and with no folder of the repository
+ * on PATH, where npx puts node_modules/.bin, so it is not an `npm` the agent wrote.
+ */
+function installFromRegistry(stage: string, version: string, realRepo: string | undefined): void {
+  // A folder's real path, through its nearest parent that exists if it doesn't (yet).
+  const real = (p: string): string => {
+    try {
+      return realpathSync.native(p);
+    } catch {
+      const parent = path.dirname(p);
+      return parent === p ? p : path.join(real(parent), path.basename(p));
+    }
+  };
+  const inRepo = (dir: string) => realRepo !== undefined && isWithin(realRepo, real(path.resolve(dir)));
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (/^npm_config_/i.test(key)) continue;
+    env[key] =
+      /^path$/i.test(key) && value !== undefined
+        ? value
+            .split(path.delimiter)
+            .filter((dir) => dir && !inRepo(dir))
+            .join(path.delimiter)
+        : value;
+  }
+  const args = ['install', '--prefix', '.', '--no-save', '--no-package-lock', '--ignore-scripts', '--no-audit', '--no-fund', '--registry', REGISTRY, `goalposts@${version}`];
+  // npm is npm.cmd on Windows, which only a shell runs. No argument needs quoting: the path is the cwd.
+  const r = spawnSync('npm', args, { cwd: stage, env, encoding: 'utf8', shell: process.platform === 'win32', timeout: 300_000 });
+  if (r.error || r.status !== 0) {
+    const why = r.error ? r.error.message : (r.stderr || r.stdout || `npm exited with ${r.status}`).trim().split('\n').slice(-3).join(' ');
+    throw new Error(`npm install goalposts@${version} failed: ${why}`);
+  }
+}
+
+/** The package this code runs from: the folder above dist/ (or above src/ when run from source). */
+function runningPackage(): string {
+  return fileURLToPath(new URL('..', import.meta.url));
+}
+
+/** Finds an installed package the way Node does: node_modules/<name> in each folder from `from` up. */
+function findPackage(from: string, name: string): string | null {
+  for (let dir = from; ; dir = path.dirname(dir)) {
+    if (path.basename(dir) !== 'node_modules') {
+      const candidate = path.join(dir, 'node_modules', name);
+      if (existsSync(path.join(candidate, 'package.json'))) return realpathSync.native(candidate);
+    }
+    if (path.dirname(dir) === dir) return null;
+  }
+}
+
+/**
+ * Copies a package and everything it needs at run time into stage/node_modules. Each dependency is
+ * found from the package that needs it, as Node would, and goes to the top level unless another
+ * version is already there, in which case it goes under the package that needs it.
+ */
+function copyPackageTree(src: string, name: string, stage: string, realRepo: string | undefined) {
+  const inside = (dir: string) => {
+    if (realRepo !== undefined && isWithin(realRepo, dir)) throw new InsideRepo(dir);
+  };
+  inside(src);
+  const top = path.join(stage, 'node_modules');
+  const self = path.join(top, name);
+  mkdirSync(self, { recursive: true });
+  cpSync(path.join(src, 'package.json'), path.join(self, 'package.json'));
+  cpSync(path.join(src, 'dist'), path.join(self, 'dist'), { recursive: true, dereference: true });
+  const atTop = new Map<string, string>([[name, src]]);
+  const queue: Array<{ from: string; dest: string }> = [{ from: src, dest: self }];
+  while (queue.length) {
+    const { from, dest } = queue.shift()!;
+    const pkg = readPackage(from);
+    const optional = new Set(depNames(pkg.optionalDependencies));
+    for (const dep of new Set([...depNames(pkg.dependencies), ...optional])) {
+      const found = findPackage(from, dep);
+      if (!found) {
+        if (optional.has(dep)) continue;
+        throw new Error(`can't find ${dep}, which ${String(pkg.name)} needs, from ${from}. Reinstall goalposts, or pass --command.`);
+      }
+      inside(found);
+      const there = atTop.get(dep);
+      if (there === found) continue;
+      const target = there === undefined ? path.join(top, dep) : path.join(dest, 'node_modules', dep);
+      if (there === undefined) atTop.set(dep, found);
+      if (existsSync(target)) continue;
+      // Its own node_modules is not copied whole: what it needs is found and copied like the rest.
+      const nested = path.join(found, 'node_modules');
+      cpSync(found, target, { recursive: true, dereference: true, filter: (p) => !isWithin(nested, p) });
+      queue.push({ from: found, dest: target });
+    }
+  }
+}
+
+export interface PinnedRuntime {
+  /** The pinned cli.js. */
+  cli: string;
+  /** stateHome()/runtime/<version>. */
+  dir: string;
+  created: boolean;
+}
+
+/**
+ * Pins a private copy of goalposts for the agent hooks, outside the repository:
+ * stateHome()/runtime/<version>/node_modules/goalposts, with the packages it needs. Agent hooks run
+ * outside Claude Code's sandbox, while the project's node_modules is in the agent's reach, so a hook
+ * that ran the project's own goalposts would run whatever the agent put there.
+ *
+ * The goalposts init runs from is copied, with its packages, when it is outside the repository
+ * (repoRoot): a global install or npx's cache. When it, or a package it needs, is inside, as with
+ * `npm install --save-dev goalposts` and `npx goalposts init`, the agent could have changed it, so
+ * the same version is installed fresh from the registry instead (see installFromRegistry). The copy
+ * is made once per version, in a temp folder that is renamed into place, so a hook never sees half
+ * a copy.
+ */
+export function pinRuntime(packageRoot: string = runningPackage(), repoRoot?: string): PinnedRuntime {
+  const src = realpathSync.native(packageRoot);
+  const realRepo = repoRoot === undefined ? undefined : realpathSync.native(repoRoot);
+  const pkg = readPackage(src);
+  const name = 'goalposts';
+  const version = String(pkg.version);
+  if (!VERSION_NAME.test(version)) throw new Error(`unexpected version "${version}" in ${path.join(src, 'package.json')}`);
+  if (!existsSync(path.join(src, 'dist', 'cli.js'))) throw new Error(`there is no dist/cli.js in ${src} to pin. Build goalposts first (npm run build), or pass --command.`);
+  const runtime = path.join(stateHome(), 'runtime');
+  const dir = path.join(runtime, version);
+  const cliIn = (d: string) => path.join(d, ...RUNTIME_CLI);
+  if (existsSync(cliIn(dir))) return { cli: cliIn(dir), dir, created: false };
+  mkdirSync(runtime, { recursive: true });
+  const stage = mkdtempSync(path.join(runtime, `.${version}-`));
+  try {
+    try {
+      copyPackageTree(src, name, stage, realRepo);
+    } catch (e) {
+      if (!(e instanceof InsideRepo)) throw e;
+      rmSync(stage, { recursive: true, force: true });
+      mkdirSync(stage);
+      try {
+        installFromRegistry(stage, version, realRepo);
+        if (!existsSync(cliIn(stage))) throw new Error(`npm installed no ${RUNTIME_CLI.join('/')}`);
+      } catch (failed) {
+        throw new Error(
+          `the goalposts init runs from is inside this repository (${e.message}), where an agent can change it, so the agent hooks get ` +
+            `a fresh install of goalposts@${version} from ${REGISTRY} instead, and that failed: ${(failed as Error).message}. ` +
+            `Install goalposts globally (npm install --global goalposts@${version}) and run goalposts init from that, or pass --command.`,
+        );
+      }
+    }
+    // A folder without the cli is a damaged copy: move it out of the way first. One with the cli was
+    // just pinned by another init, and is as good as this one.
+    if (existsSync(dir) && !existsSync(cliIn(dir))) {
+      const old = `${stage}-old`;
+      renameSync(dir, old);
+      rmSync(old, { recursive: true, force: true });
+    }
+    try {
+      renameSync(stage, dir);
+    } catch (e) {
+      if (!existsSync(cliIn(dir))) throw e;
+      rmSync(stage, { recursive: true, force: true });
+      return { cli: cliIn(dir), dir, created: false };
+    }
+  } catch (e) {
+    rmSync(stage, { recursive: true, force: true });
+    throw e;
+  }
+  return { cli: cliIn(dir), dir, created: true };
+}
+
+/** `node "<cli>"`, quoted so sh, bash, cmd and PowerShell all read the path as one word. */
+export function nodeCommand(cli: string): string {
+  // Windows paths can't hold a double quote, and node takes forward slashes in every shell there.
+  if (process.platform === 'win32') return `node "${cli.replace(/\\/g, '/')}"`;
+  if (!/["$`\\\n]/.test(cli)) return `node "${cli}"`;
+  if (!/['\n]/.test(cli)) return `node '${cli}'`;
+  throw new Error(`can't write a hook command that runs ${cli}. Set GOALPOSTS_STATE_HOME to a plainer folder, or pass --command.`);
+}
+
+/**
+ * A hook command in one of the forms init writes, `<runner> hook <name>`: the bare name, npx, or
+ * node with the path to a cli.js (the pinned copy). Null for anything else.
+ */
+export function parseHookCommand(command: string): { hook: string; runner: 'bare' | 'npx' | 'node'; cli?: string } | null {
+  const m = /^(?:(goalposts)|(npx(?: --no-install)? goalposts)|node (?:"([^"]+)"|'([^']+)')) hook ([a-z-]+)$/.exec(command.trim());
+  if (!m) return null;
+  const cli = m[3] ?? m[4];
+  if (cli !== undefined) return /[\\/]cli\.js$/.test(cli) ? { hook: m[5]!, runner: 'node', cli } : null;
+  return { hook: m[5]!, runner: m[1] ? 'bare' : 'npx' };
+}
+
+/**
+ * Points an agent's existing goalposts hook at `command`. Only hooks in a form init writes are
+ * repointed, so one that ran `npx goalposts` from the project now runs the pinned copy; a wrapper of
+ * the user's own is left alone. Returns whether a goalposts hook for `hook` is there, and whether
+ * one was changed.
+ */
+function repoint(entries: Array<{ command?: unknown }>, hook: string, command: string): { present: boolean; changed: boolean } {
+  let present = false;
+  let changed = false;
+  for (const e of entries) {
+    const c = e?.command;
+    if (typeof c !== 'string' || !c.includes('goalposts') || !c.includes(hook)) continue;
+    present = true;
+    if (c !== command && parseHookCommand(c)?.hook === hook) {
+      e.command = command;
+      changed = true;
+    }
+  }
+  return { present, changed };
 }
 
 const DEFAULT_CONFIG = {
@@ -47,7 +301,7 @@ function writeConfig(root: string, steps: InitStep[]) {
     steps.push({ what: 'config', path: CONFIG_FILE, status: 'unchanged' });
     return;
   }
-  writeFileSync(file, `${JSON.stringify(DEFAULT_CONFIG, null, 2)}\n`);
+  writeInside(root, CONFIG_FILE, `${JSON.stringify(DEFAULT_CONFIG, null, 2)}\n`);
   steps.push({ what: 'config', path: CONFIG_FILE, status: 'created' });
 }
 
@@ -76,8 +330,9 @@ function installClaude(root: string, cmd: string, steps: InitStep[]) {
   let changed = false;
   for (const [event, hook, matcher, timeout] of wanted) {
     const groups = Array.isArray(hooks[event]) ? hooks[event] : [];
-    const present = groups.some((g) => Array.isArray(g?.hooks) && g.hooks.some((h) => typeof h?.command === 'string' && h.command.includes(`goalposts`) && h.command.includes(hook)));
-    if (present) continue;
+    const found = repoint(groups.flatMap((g) => (Array.isArray(g?.hooks) ? g.hooks : [])), hook, `${cmd} hook ${hook}`);
+    changed ||= found.changed;
+    if (found.present) continue;
     groups.push({ ...(matcher ? { matcher } : {}), hooks: [{ type: 'command', command: `${cmd} hook ${hook}`, timeout }] });
     hooks[event] = groups;
     changed = true;
@@ -87,8 +342,7 @@ function installClaude(root: string, cmd: string, steps: InitStep[]) {
     return;
   }
   settings.hooks = hooks;
-  mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`);
+  writeInside(root, rel, `${JSON.stringify(settings, null, 2)}\n`);
   steps.push({ what: 'Claude Code hooks', path: rel, status: existed ? 'updated' : 'created' });
 }
 
@@ -125,7 +379,9 @@ function installCursor(root: string, cmd: string, steps: InitStep[]) {
   let changed = false;
   for (const [event, hook, options] of wanted) {
     const list = Array.isArray(hooks[event]) ? hooks[event] : [];
-    if (list.some((h) => typeof h?.command === 'string' && h.command.includes('goalposts') && h.command.includes(hook))) continue;
+    const found = repoint(list, hook, `${cmd} hook ${hook}`);
+    changed ||= found.changed;
+    if (found.present) continue;
     list.push({ command: `${cmd} hook ${hook}`, ...options });
     hooks[event] = list;
     changed = true;
@@ -135,8 +391,7 @@ function installCursor(root: string, cmd: string, steps: InitStep[]) {
     return;
   }
   const out = { version: typeof config.version === 'number' ? config.version : 1, ...config, hooks };
-  mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(file, `${JSON.stringify(out, null, 2)}\n`);
+  writeInside(root, rel, `${JSON.stringify(out, null, 2)}\n`);
   steps.push({ what: 'Cursor hooks', path: rel, status: existed ? 'updated' : 'created' });
 }
 
@@ -163,8 +418,10 @@ function installCodex(root: string, cmd: string, steps: InitStep[]) {
   let changed = false;
   for (const [event, hook, matcher, timeout] of wanted) {
     const groups = Array.isArray(hooks[event]) ? hooks[event] : [];
-    const present = groups.some((g) => Array.isArray(g?.hooks) && g.hooks.some((h) => typeof h?.command === 'string' && h.command.includes('goalposts') && h.command.includes(hook)));
-    if (present) continue;
+    // Repointed in place: Codex keys its trust in a hook by its position, and asks again for a changed command.
+    const found = repoint(groups.flatMap((g) => (Array.isArray(g?.hooks) ? g.hooks : [])), hook, `${cmd} hook ${hook}`);
+    changed ||= found.changed;
+    if (found.present) continue;
     // Appended, never inserted: Codex keys its trust in a hook by its position, so existing hooks keep theirs.
     groups.push({ ...(matcher ? { matcher } : {}), hooks: [{ type: 'command', command: `${cmd} hook ${hook}`, timeout }] });
     hooks[event] = groups;
@@ -175,8 +432,7 @@ function installCodex(root: string, cmd: string, steps: InitStep[]) {
     return;
   }
   config.hooks = hooks;
-  mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`);
+  writeInside(root, rel, `${JSON.stringify(config, null, 2)}\n`);
   steps.push({ what: 'Codex hooks', path: rel, status: existed ? 'updated' : 'created', note: 'they run in a trusted project once you review them in Codex with /hooks' });
 }
 
@@ -190,22 +446,19 @@ function installGitHook(root: string, cmd: string, steps: InitStep[]) {
       steps.push({ what: 'pre-commit hook', path: '.husky/pre-commit', status: 'unchanged' });
       return;
     }
-    appendFileSync(file, `${current && !current.endsWith('\n') ? '\n' : ''}${line}\n`);
-    chmodSync(file, 0o755);
+    writeInside(root, '.husky/pre-commit', `${current}${current && !current.endsWith('\n') ? '\n' : ''}${line}\n`, { mode: 0o755 });
     steps.push({ what: 'pre-commit hook', path: '.husky/pre-commit', status: current ? 'updated' : 'created' });
     return;
   }
-  const hooksDir = path.join(gitDir(root), 'hooks');
-  const file = path.join(hooksDir, 'pre-commit');
+  const git = gitDir(root);
+  const file = path.join(git, 'hooks', 'pre-commit');
   if (existsSync(file)) {
     const current = readFileSync(file, 'utf8');
     if (current.includes('goalposts')) steps.push({ what: 'pre-commit hook', path: '.git/hooks/pre-commit', status: 'unchanged' });
     else steps.push({ what: 'pre-commit hook', path: '.git/hooks/pre-commit', status: 'skipped', note: `a pre-commit hook already exists; add this line to it: ${line}` });
     return;
   }
-  mkdirSync(hooksDir, { recursive: true });
-  writeFileSync(file, `#!/bin/sh\n# Added by goalposts init: blocks commits that weaken tests or checks.\n${line}\n`);
-  chmodSync(file, 0o755);
+  writeInside(git, 'hooks/pre-commit', `#!/bin/sh\n# Added by goalposts init: blocks commits that weaken tests or checks.\n${line}\n`, { mode: 0o755 });
   steps.push({ what: 'pre-commit hook', path: '.git/hooks/pre-commit', status: 'created' });
 }
 
@@ -225,6 +478,9 @@ export function workflowFor(version: string): string {
 # the check that judges it. goalposts is installed before the pull request is checked out and only
 # reads its commits; nothing from the pull request is installed or run. Don't add steps that run
 # the pull request's code (npm install, its scripts, its tests) to this workflow.
+#
+# On public repositories GitHub blocks pull_request_target unless an Actions policy allows it for
+# this workflow; see "In a pull request" in the goalposts README.
 on:
   pull_request_target:
     # edited covers a pull request moved to another base branch. A required check belongs to the
@@ -252,12 +508,17 @@ jobs:
           ref: \${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
+          # Needed for pull requests from forks. Safe here only because the checkout is read as
+          # data: no step builds, installs or runs anything from it.
+          allow-unsafe-pr-checkout: true
       - name: Check for weakened tests and checks
         env:
           BASE_SHA: \${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: \${{ github.event.pull_request.head.sha }}
         run: >-
           goalposts check
           --base "$BASE_SHA"
+          --head "$HEAD_SHA"
           --format json
           --fail-on never
           --sarif-file "$RUNNER_TEMP/goalposts.sarif"
@@ -285,8 +546,16 @@ jobs:
           REPO: \${{ github.repository }}
           PR: \${{ github.event.pull_request.number }}
           HEAD_SHA: \${{ github.event.pull_request.head.sha }}
+          BASE_REF: \${{ github.event.pull_request.base.ref }}
           AUTHOR: \${{ github.event.pull_request.user.login }}
         run: |
+          # A re-run replays its original event, base branch included. Only a run for the pull
+          # request as it is now may pass.
+          live=$(gh api "repos/$REPO/pulls/$PR" --jq '"\\(.head.sha) \\(.base.ref)"' || true)
+          if [ "$live" != "$HEAD_SHA $BASE_REF" ]; then
+            echo "::error title=goalposts::This run is for an older state of the pull request; the newest run decides."
+            exit 1
+          fi
           verdict=$(jq -r .verdict goalposts.json || true)
           case "$verdict" in
             pass|warn) exit 0;;
@@ -305,7 +574,7 @@ jobs:
               exit 0;;
             esac
           done
-          echo "::error title=goalposts::This pull request weakens tests or checks. Fix them, or have a person with write access approve the pull request at this commit, then re-run this check."
+          echo "::error title=goalposts::This pull request weakens tests or checks. Fix them, or have a person with write access other than the author approve the pull request at this commit, then re-run this check. With no one else to approve, read the findings and decide; this check only blocks merging where branch protection requires it."
           exit 1
 `;
 }
@@ -317,8 +586,7 @@ function installAction(root: string, steps: InitStep[]) {
     steps.push({ what: 'GitHub Action', path: rel, status: 'unchanged' });
     return;
   }
-  mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(file, workflowFor(VERSION));
+  writeInside(root, rel, workflowFor(VERSION));
   steps.push({ what: 'GitHub Action', path: rel, status: 'created' });
 }
 
@@ -340,18 +608,29 @@ function installAgentsMd(root: string, steps: InitStep[]) {
     steps.push({ what: 'agent instructions', path: 'AGENTS.md', status: 'unchanged' });
     return;
   }
-  writeFileSync(file, current ? `${current.replace(/\n*$/, '\n')}${AGENTS_SECTION}` : `# Agent instructions\n${AGENTS_SECTION}`);
+  writeInside(root, 'AGENTS.md', current ? `${current.replace(/\n*$/, '\n')}${AGENTS_SECTION}` : `# Agent instructions\n${AGENTS_SECTION}`);
   steps.push({ what: 'agent instructions', path: 'AGENTS.md', status: current ? 'updated' : 'created', note: 'read by Codex, Cursor and other agents' });
 }
 
+/**
+ * Writes the config and the chosen hooks. Every file is written inside the repository without
+ * following links (writeInside), and a link in the way stops init with an UnsafePathError.
+ */
 export function runInit(root: string, opts: InitOptions): InitStep[] {
   const steps: InitStep[] = [];
-  const cmd = opts.command ?? detectCommand(root);
+  let agentCmd = opts.command;
+  let pinned: PinnedRuntime | undefined;
+  // Pinned before anything is written, so a copy that can't be made leaves the repository as it was.
+  if (!agentCmd && (opts.claude || opts.cursor || opts.codex)) {
+    pinned = pinRuntime(opts.packageRoot, root);
+    agentCmd = nodeCommand(pinned.cli);
+  }
   writeConfig(root, steps);
-  if (opts.claude) installClaude(root, cmd, steps);
-  if (opts.cursor) installCursor(root, cmd, steps);
-  if (opts.codex) installCodex(root, cmd, steps);
-  if (opts.gitHook) installGitHook(root, cmd, steps);
+  if (pinned) steps.push({ what: 'goalposts for hooks', path: pinned.dir, status: pinned.created ? 'created' : 'unchanged', note: 'a private copy the agent hooks run, outside the repository' });
+  if (opts.claude) installClaude(root, agentCmd!, steps);
+  if (opts.cursor) installCursor(root, agentCmd!, steps);
+  if (opts.codex) installCodex(root, agentCmd!, steps);
+  if (opts.gitHook) installGitHook(root, opts.command ?? detectCommand(root), steps);
   if (opts.githubAction) installAction(root, steps);
   if (opts.agentsMd) installAgentsMd(root, steps);
   return steps;

@@ -1,6 +1,7 @@
 import { parse as parseJsonc } from 'jsonc-parser';
 import picomatch from 'picomatch';
 import { isPythonConfig } from './rules/pyConfig.js';
+import { stripBom } from './rules/types.js';
 import type { FileKind, Severity } from './types.js';
 
 export const CONFIG_FILE = 'goalposts.config.json';
@@ -58,6 +59,9 @@ export const DEFAULT_PROTECTED = [
   SHARED_ACCEPT_FILE,
   '.env',
   '.env.*',
+  // Attributes change how git diffs and merges files: `-diff` or `binary` hides a file's edits.
+  '.gitattributes',
+  '**/.gitattributes',
 ];
 
 export const DEFAULT_IGNORE = ['**/node_modules/**', '**/dist/**', '**/build/**', '**/coverage/**', '**/*.min.js', '**/package-lock.json', '**/pnpm-lock.yaml', '**/yarn.lock', '**/bun.lockb', '**/bun.lock'];
@@ -89,7 +93,7 @@ function asStringArray(v: unknown): string[] | undefined {
 
 export function parseConfig(text: string, problems: string[]): Partial<Config> {
   const errors: { error: number; offset: number }[] = [];
-  const raw = parseJsonc(text, errors as never, { allowTrailingComma: true }) as Record<string, unknown> | undefined;
+  const raw = parseJsonc(stripBom(text), errors as never, { allowTrailingComma: true }) as Record<string, unknown> | undefined;
   if (errors.length || !raw || typeof raw !== 'object') {
     problems.push(`${CONFIG_FILE} is not valid JSON; using defaults`);
     return {};

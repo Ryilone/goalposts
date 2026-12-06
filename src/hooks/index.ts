@@ -6,8 +6,8 @@ import { readStdin } from './session.js';
 
 interface Hook {
   run(raw: string): Promise<string>;
-  /** What to print when run threw, so the user hears that the session went unchecked. */
-  failed?(message: string): string;
+  /** What to print when run threw, so the user hears that the session went unchecked. Gets the hook's input too. */
+  failed?(message: string, raw: string): string;
 }
 
 /** Every `goalposts hook <name>`. The names are written into each agent's config by init. */
@@ -16,33 +16,46 @@ export const HOOKS: Record<string, Hook> = {
   'claude-stop': { run: claude.stop, failed: claude.stopFailed },
   'claude-post-edit': { run: claude.postEdit },
   'cursor-session-start': { run: cursor.sessionStart },
-  // Cursor's stop hook can only answer with a follow-up, which would send the agent back, so a
-  // crash is reported on stderr only.
-  'cursor-stop': { run: cursor.stop },
+  // Cursor's stop hook can only answer with a follow-up, which sends the agent back, so a crash is
+  // passed on once per run of follow-ups (loop_count 0), for the agent to tell the user.
+  'cursor-stop': { run: cursor.stop, failed: cursor.stopFailed },
   'cursor-post-edit': { run: cursor.postEdit },
   'codex-session-start': { run: codex.sessionStart },
   'codex-stop': { run: codex.stop, failed: codex.stopFailed },
   'codex-post-edit': { run: codex.postEdit },
 };
 
-export async function runHook(name: string): Promise<number> {
-  const raw = await readStdin();
+export interface HookResult {
+  code: number;
+  /** What goes to stdout, for the agent to read; empty for nothing. */
+  out: string;
+  /** What goes to stderr. */
+  err: string;
+}
+
+/** Runs one hook on its input. Never throws: a hook that fails lets the agent go on. */
+export async function callHook(name: string, raw: string): Promise<HookResult> {
   const hook = Object.hasOwn(HOOKS, name) ? HOOKS[name] : undefined;
-  if (!hook) {
-    process.stderr.write(`goalposts: unknown hook ${name}\n`);
-    return 2;
-  }
+  if (!hook) return { code: 2, out: '', err: `goalposts: unknown hook ${name}\n` };
   try {
-    const out = await hook.run(raw);
-    if (out) process.stdout.write(`${out}\n`);
-    return 0;
+    return { code: 0, out: await hook.run(raw), err: '' };
   } catch (err) {
     // A broken hook must never trap the agent: let it continue, but make sure the user knows
     // this session was not checked, since a crash could also be provoked on purpose.
     const msg = err instanceof GitError || err instanceof Error ? err.message : String(err);
-    process.stderr.write(`goalposts hook ${name} failed: ${msg}\n`);
-    const out = hook.failed?.(msg);
-    if (out) process.stdout.write(`${out}\n`);
-    return 0;
+    let out = '';
+    try {
+      out = hook.failed?.(msg, raw) ?? '';
+    } catch {
+      // nothing more to say
+    }
+    return { code: 0, out, err: `goalposts hook ${name} failed: ${msg}\n` };
   }
+}
+
+export async function runHook(name: string): Promise<number> {
+  const { code, out, err } = await callHook(name, await readStdin());
+  if (err) process.stderr.write(err);
+  if (out) process.stdout.write(`${out}\n`);
+  return code;
 }

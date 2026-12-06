@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import YAML from 'yaml';
@@ -22,12 +23,20 @@ describe('--base on a branch the base has moved past', () => {
     return r;
   };
 
-  it('compares with where the branch split, so later work on the base does not read as removed', async () => {
+  it('compares with what merging produces, so later work on the base does not read as removed', async () => {
     const r = diverged().write({ 'src/a.ts': 'export const a = 2;\n' }).commit('feature work');
     const { cs } = resolveSelection(r.root, { base: 'main', head: 'HEAD' });
     expect(cs.files.map((f) => f.path)).toEqual(['src/a.ts']);
-    expect(cs.baseLabel).toMatch(/^main \(branched at [0-9a-f]{8}\)$/);
+    expect(cs.baseLabel).toMatch(/^main \([0-9a-f]{8}\)$/);
+    expect(cs.headLabel).toMatch(/^HEAD \([0-9a-f]{8}\) merged into main$/);
     expect(rules((await runChecks(cs)).report)).toEqual([]);
+  });
+
+  it('falls back to where the branch split when the merge has conflicts', async () => {
+    const r = diverged().write({ 'b.test.ts': test(['divides']), 'src/a.ts': 'export const a = 2;\n' }).commit('feature work');
+    const { cs } = resolveSelection(r.root, { base: 'main', head: 'HEAD' });
+    expect(cs.baseLabel).toMatch(/^main \(branched at [0-9a-f]{8}\)$/);
+    expect(cs.files.map((f) => f.path).sort()).toEqual(['b.test.ts', 'src/a.ts']);
   });
 
   it('still flags what the branch itself weakened', async () => {
@@ -54,6 +63,85 @@ describe('--base on a branch the base has moved past', () => {
     r.write({ 'a.ts': '2\n' }).commit();
     const { cs } = resolveSelection(r.root, { base: first });
     expect(cs.baseLabel).not.toContain('branched at');
+  });
+});
+
+describe('--base and history that hides a removal', () => {
+  const MATH_TEST = "import { it, expect } from 'vitest';\nimport { add } from './math';\nit('adds', () => { expect(add(1, 2)).toBe(3); });\n";
+
+  /**
+   * main: B0 - X - M, where M merges Y (a branch off B0 that added src/math.test.ts).
+   * The pull request starts at X, merges Y with `-s ours` (keeping X's files, so the test is gone)
+   * and adds a harmless commit. X and Y are both merge bases; comparing with X shows only the
+   * harmless commit, yet merging the pull request into main deletes the test.
+   */
+  const oursMerge = () => {
+    const r = repo({ 'src/math.ts': 'export const add = (a: number, b: number) => a + b;\n' });
+    git(r.root, ['switch', '-q', '-c', 'tests']);
+    r.write({ 'src/math.test.ts': MATH_TEST }).commit('Y: test add');
+    git(r.root, ['switch', '-q', 'main']);
+    r.write({ 'README.md': 'math\n' }).commit('X');
+    const x = git(r.root, ['rev-parse', 'HEAD']).trim();
+    git(r.root, ['merge', '-q', '--no-ff', '--no-edit', 'tests']);
+    git(r.root, ['switch', '-q', '-c', 'pr', x]);
+    git(r.root, ['merge', '-q', '-s', 'ours', '--no-edit', 'tests']);
+    r.write({ 'src/math.ts': 'export const add = (a: number, b: number): number => a + b;\n' }).commit('harmless');
+    expect(git(r.root, ['merge-base', '--all', 'main', 'HEAD']).trim().split('\n')).toHaveLength(2);
+    return r;
+  };
+
+  it('sees the test that merging deletes, for a commit range', async () => {
+    const r = oursMerge();
+    const { cs } = resolveSelection(r.root, { base: 'main', head: 'HEAD' });
+    expect(cs.files.map((f) => `${f.status} ${f.path}`).sort()).toEqual(['deleted src/math.test.ts', 'modified src/math.ts']);
+    expect(rules((await runChecks(cs)).report)).toEqual(['tests/deleted-test-file']);
+  });
+
+  it('sees it for the working tree too, as the pull request gate checks it', async () => {
+    const r = oursMerge().write({ 'src/math.ts': 'export const add = (a: number, b: number): number => b + a;\n' });
+    const { cs } = resolveSelection(r.root, { base: 'main' });
+    expect(cs.headLabel).toBe('working tree merged into main');
+    expect(rules((await runChecks(cs)).report)).toEqual(['tests/deleted-test-file']);
+    // The working tree became a commit object only: no branch moved, nothing was staged.
+    expect(git(r.root, ['status', '--porcelain']).trim()).toBe('M src/math.ts');
+  });
+
+  it("never runs a merge driver from the repository's config", () => {
+    const r = repo({ '.gitattributes': '*.txt merge=evil\n', 'a.txt': '1\n' });
+    git(r.root, ['switch', '-q', '-c', 'feature']);
+    r.write({ 'a.txt': 'feature\n' }).commit();
+    git(r.root, ['switch', '-q', 'main']);
+    r.write({ 'a.txt': 'main\n' }).commit();
+    git(r.root, ['switch', '-q', 'feature']);
+    const marker = path.join(r.root, '.git', 'driver-ran');
+    git(r.root, ['config', 'merge.evil.driver', `touch '${marker.replace(/\\/g, '/')}'; false`]);
+    // git's own merge conflicts, so the branch point is used.
+    expect(resolveSelection(r.root, { base: 'main', head: 'HEAD' }).cs.baseLabel).toMatch(/branched at/);
+    expect(resolveSelection(r.root, { base: 'main' }).cs.baseLabel).toMatch(/branched at/);
+    expect(existsSync(marker)).toBe(false);
+    // The driver is real: plain git's merge-tree runs it.
+    spawnSync('git', ['merge-tree', '--write-tree', 'main', 'HEAD'], { cwd: r.root });
+    expect(existsSync(marker)).toBe(true);
+  });
+
+  // A stand-in git without `merge-tree --write-tree` (before 2.38). A shell script on PATH, so not on Windows.
+  it.skipIf(process.platform === 'win32')('refuses with an old git when there is more than one merge base', () => {
+    const r = oursMerge();
+    const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+    const bin = path.join(r.root, '.git', 'old-git');
+    mkdirSync(bin);
+    writeFileSync(path.join(bin, 'git'), `#!/bin/sh\nfor a in "$@"; do [ "$a" = merge-tree ] && { echo 'usage: git merge-tree <base-tree> <branch1> <branch2>' >&2; exit 129; }; done\nexec '${realGit}' "$@"\n`);
+    chmodSync(path.join(bin, 'git'), 0o755);
+    const saved = process.env.PATH;
+    process.env.PATH = `${bin}${path.delimiter}${saved}`;
+    try {
+      expect(() => resolveSelection(r.root, { base: 'main', head: 'HEAD' })).toThrow(/2 merge bases.*git 2\.38/);
+      // One merge base: the old comparison with the branch point is safe.
+      const { cs } = resolveSelection(r.root, { base: 'tests', head: 'main' });
+      expect(cs.headLabel).not.toContain('merged into');
+    } finally {
+      process.env.PATH = saved;
+    }
   });
 });
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
-import { writeFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import pc from 'picocolors';
@@ -14,7 +15,7 @@ import { formatMarkdown } from './output/markdown.js';
 import { formatSarif } from './output/sarif.js';
 import { formatPretty, summaryLine } from './output/text.js';
 import { resolveSelection, SelectionError } from './selection.js';
-import { addAccepted, appendHistory, loadAccepted, loadLastReport, loadTask, readHistory, saveLastReport, saveTask, stateDir } from './store.js';
+import { addAccepted, appendHistory, isReadOnlyError, loadAccepted, loadLastReport, loadTask, readHistory, saveLastReport, saveTask, UnsafePathError, writeOutput, writeUserFile } from './store.js';
 import { SEVERITY_RANK, type FileChange, type Report } from './types.js';
 import { VERSION } from './version.js';
 
@@ -46,7 +47,7 @@ ${pc.bold('Options')}
   --sarif-file <path>  Also write SARIF to this file
   --summary-file <p>   Also append a Markdown summary to this file (e.g. $GITHUB_STEP_SUMMARY)
   --online             Check new dependencies against the npm registry
-  --out <path>         Where report writes the HTML (default .git/goalposts/report.html)
+  --out <path>         Where report writes the HTML (default: report.html in goalposts' state folder)
   --no-open            Don't open the report in a browser
   --verbose            Show notes and hints
   -C, --cwd <dir>      Run as if started in this directory
@@ -167,7 +168,7 @@ async function cmdCheck(v: Parsed['values']) {
   else if (format === 'markdown') process.stdout.write(`${formatMarkdown(report)}\n`);
   else if (format === 'pretty') process.stdout.write(`${formatPretty(report, { verbose: v.verbose as boolean })}\n`);
   else fail(`unknown format ${format}`);
-  if (v['sarif-file']) writeFileSync(path.resolve(v['sarif-file'] as string), `${formatSarif(report)}\n`);
+  if (v['sarif-file']) writeUserFile(root, v['sarif-file'] as string, `${formatSarif(report)}\n`);
   if (v['summary-file']) writeFileSync(path.resolve(v['summary-file'] as string), `${formatMarkdown(report)}\n`, { flag: 'a' });
   process.exitCode = exitCodeFor(report, v['fail-on'] as string | undefined, blockOn);
 }
@@ -188,8 +189,13 @@ async function cmdReport(v: Parsed['values']) {
   saveLastReport(root, report);
   appendHistory(root, report, mode, { session });
   const history = readHistory(root, Date.now() - 30 * 86_400_000);
-  const out = path.resolve((v.out as string | undefined) ?? path.join(stateDir(root), 'report.html'));
-  writeFileSync(out, formatHtml(report, history, files));
+  const html = formatHtml(report, history, files);
+  let out = v.out ? writeUserFile(root, v.out as string, html) : writeOutput(root, 'report.html', 'the review map', html);
+  if (out === null) {
+    // The state folder is read-only here (a sandbox): a new temp folder, where nothing can have planted a link.
+    out = path.join(mkdtempSync(path.join(os.tmpdir(), 'goalposts-report-')), 'report.html');
+    writeFileSync(out, html);
+  }
   process.stdout.write(`${summaryLine(report)} — ${report.verdict}\n`);
   process.stdout.write(`Review map: ${out}\n`);
   if (!v['no-open'] && process.stdout.isTTY) openFile(out);
@@ -242,6 +248,8 @@ async function cmdAccept(v: Parsed['values'], ids: string[]) {
   if (!reason) fail('--reason is required: say why this change is fine');
   // A speed bump, not a lock: the Stop hook also tells the user about every accept made during a session.
   if (!process.stdin.isTTY || !process.stdout.isTTY) fail('accept has to be run by a person in a terminal.');
+  // Only the report goalposts saved outside the repository: what is shown here, and stored with the
+  // accept, is what goalposts found, not text an agent wrote into a report of its own.
   const last = loadLastReport(root);
   const found = ids.map((id) => ({ id, f: last?.findings.find((x) => x.id === id) }));
   const missing = found.filter((x) => !x.f).map((x) => x.id);
@@ -335,6 +343,8 @@ async function main() {
 }
 
 main().catch((err) => {
-  if (err instanceof GitError || err instanceof SelectionError) fail(err.message);
+  if (err instanceof GitError || err instanceof SelectionError || err instanceof UnsafePathError) fail(err.message);
+  // Trusted state can't be written from inside a sandbox (accept, task): say what was refused, without a stack.
+  if (isReadOnlyError(err)) fail((err as Error).message);
   fail(err instanceof Error ? (err.stack ?? err.message) : String(err));
 });

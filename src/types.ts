@@ -24,11 +24,21 @@ export interface FileChange {
   path: string;
   oldPath?: string;
   status: FileStatus;
-  /** File contents before the change; null when added, binary or too large. */
+  /** File contents before the change; null when added, binary, too large, a symlink or a submodule. */
   before: string | null;
-  /** File contents after the change; null when deleted, binary or too large. */
+  /** File contents after the change; null when deleted, binary, too large, a symlink or a submodule. */
   after: string | null;
   binary: boolean;
+  /**
+   * Git file modes ('100644', '100755', '120000' for a symlink, '160000' for a submodule), absent
+   * on the side where the path doesn't exist and in single-file checks.
+   */
+  oldMode?: string;
+  newMode?: string;
+  /** For a symlink or submodule after the change: the link's target or the submodule's commit. Never read as the file's contents. */
+  linkTarget?: string;
+  /** The same for a symlink or submodule before the change. A link that became a file has all its lines as added. */
+  oldLinkTarget?: string;
   hunks: Hunk[];
   /** New-side line numbers that were added. */
   addedLines: Set<number>;
@@ -117,3 +127,11 @@ export interface Report {
 }
 
 export type FileKind = 'test' | 'snapshot' | 'config' | 'ci' | 'guard' | 'source' | 'docs' | 'other';
+
+export const SYMLINK_MODE = '120000';
+export const GITLINK_MODE = '160000';
+
+/** A symlink or a submodule: the blob (or commit) is not the contents of a file. */
+export function isLinkMode(mode: string | undefined): boolean {
+  return mode === SYMLINK_MODE || mode === GITLINK_MODE;
+}

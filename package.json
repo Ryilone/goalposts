@@ -1,6 +1,6 @@
 {
   "name": "goalposts",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Catches coding agents that make checks pass by weakening the checks: deleted or loosened tests, skipped cases, turned-off strictness, removed CI steps, edits outside the task.",
   "type": "module",
   "bin": {

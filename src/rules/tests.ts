@@ -2,7 +2,7 @@ import path from 'node:path';
 import { analyzePythonTestFile, FILE_SUITE } from '../pyTestModel.js';
 import { analyzeTestFile, isExpectedFail, isSkipped, STRENGTH_LABEL, type Assertion, type TestCase, type TestFileModel } from '../testModel.js';
 import type { FileChange } from '../types.js';
-import { clip, type Draft, type RuleContext, type RuleGroup } from './types.js';
+import { clip, nowLink, unreadableDraft, type Draft, type RuleContext, type RuleGroup } from './types.js';
 
 const PARSEABLE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|py)$/;
 const PYTHON = /\.py$/;
@@ -94,10 +94,12 @@ function stripExt(p: string): string {
   return p.replace(/\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|py)$/, '').replace(/\/index$/, '');
 }
 
-function model(file: string, text: string | null): TestFileModel | null {
-  if (text === null || !PARSEABLE.test(file)) return null;
+/** The file's tests, null when it isn't a file the readers handle, 'unreadable' when it is but can't be read. */
+function model(file: string, text: string | null): TestFileModel | null | 'unreadable' {
+  if (!PARSEABLE.test(file)) return null;
+  if (text === null) return 'unreadable';
   const m = PYTHON.test(file) ? analyzePythonTestFile(file, text) : analyzeTestFile(file, text);
-  return m.ok ? m : null;
+  return m.ok ? m : 'unreadable';
 }
 
 interface Models {
@@ -485,18 +487,21 @@ export const testRules: RuleGroup = {
     { id: 'tests/early-return', title: 'Early return', severity: 'warning', description: 'A test can now return before its assertions run.' },
     { id: 'tests/mocked-subject', title: 'Mocked the code under test', severity: 'warning', description: 'A test file now mocks the module it is meant to test.' },
     { id: 'tests/snapshot-rewritten', title: 'Snapshot rewritten', severity: 'info', description: 'Stored snapshots were changed or deleted.' },
+    { id: 'tests/unreadable', title: 'Unreadable test file', severity: 'error', description: "A test file can no longer be read (binary, over 2 MB, or doesn't parse), so nothing in it can be checked. A new one is a warning." },
   ],
   run(ctx) {
     const out: Draft[] = [];
     const isTestChange = (f: FileChange) => ctx.m.kind(f.path) === 'test' || (!!f.oldPath && ctx.m.isTest(f.oldPath));
     const models = new Map<FileChange, Models>();
+    const unreadable = new Set<FileChange>();
     const news: NewTests = { bodies: new Set(), sigs: new Set(), byName: new Map() };
     for (const f of ctx.files) {
       if (!isTestChange(f)) continue;
-      const m: Models = {
-        before: f.status === 'added' ? null : model(f.oldPath ?? f.path, f.before),
-        after: f.status === 'deleted' ? null : model(f.path, f.after),
-      };
+      const before = f.status === 'added' ? null : model(f.oldPath ?? f.path, f.before);
+      const after = f.status === 'deleted' ? null : model(f.path, f.after);
+      // A test file that could be read before and can't be now would otherwise pass with nothing compared.
+      if (after === 'unreadable' && (f.status === 'added' || (before !== null && before !== 'unreadable'))) unreadable.add(f);
+      const m: Models = { before: before === 'unreadable' ? null : before, after: after === 'unreadable' ? null : after };
       models.set(f, m);
       const old = new Set((m.before?.tests ?? []).map((t) => t.key));
       for (const t of m.after?.tests ?? []) {
@@ -510,7 +515,8 @@ export const testRules: RuleGroup = {
       const kind = ctx.m.kind(f.path);
       if (kind === 'snapshot') checkSnapshot(f, out);
       else if (isTestChange(f)) {
-        if (f.oldPath && !ctx.m.isTest(f.path) && ctx.m.isTest(f.oldPath)) {
+        // Ignored folders (dist, build, node_modules) are ones test runners skip too.
+        if (f.oldPath && (!ctx.m.isTest(f.path) || ctx.m.isIgnored(f.path)) && ctx.m.isTest(f.oldPath)) {
           out.push({
             rule: 'tests/deleted-test-file',
             file: f.path,
@@ -519,6 +525,10 @@ export const testRules: RuleGroup = {
             hint: 'Keep test files where the test runner looks for them.',
             key: `moved:${f.oldPath}`,
           });
+          continue;
+        }
+        if (unreadable.has(f)) {
+          if (!nowLink(f)) out.push(unreadableDraft('tests/unreadable', f.path, f.status === 'added'));
           continue;
         }
         checkTestFile(ctx, f, out, models.get(f)!, news);

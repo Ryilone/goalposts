@@ -1,8 +1,32 @@
 import type { Finding, Report } from '../types.js';
 import { summaryLine } from './text.js';
 
+/**
+ * File names, test names and evidence come from the change being checked, so they are written as
+ * inert text: a pull request must not be able to add headings, links or images to the summary.
+ */
 function esc(s: string): string {
-  return s.replace(/\|/g, '\\|').replace(/\n/g, ' ');
+  return s
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/[\\`*_{}[\]()#+!~|-]/g, '\\$&');
+}
+
+/** A code span that no backtick inside it can close. */
+function code(s: string): string {
+  const text = s.replace(/[\r\n]+/g, ' ').replace(/\|/g, '\\|');
+  const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = '`'.repeat(longest + 1);
+  return `${fence} ${text} ${fence}`;
+}
+
+/** A fenced block that no line inside it can close. */
+function fenced(lang: string, lines: string[]): string[] {
+  const longest = Math.max(0, ...lines.flatMap((l) => l.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = '`'.repeat(Math.max(3, longest + 1));
+  return [`${fence}${lang}`, ...lines, fence];
 }
 
 function where(f: Finding): string {
@@ -15,7 +39,7 @@ export function formatMarkdown(r: Report): string {
   const verdict = r.verdict === 'fail' ? 'Fail' : r.verdict === 'warn' ? 'Pass with warnings' : 'Pass';
   out.push(`### goalposts: ${verdict}`);
   out.push('');
-  out.push(`${r.base} → ${r.head} · ${r.files.length} files changed · ${summaryLine(r)}`);
+  out.push(`${esc(r.base)} → ${esc(r.head)} · ${r.files.length} files changed · ${summaryLine(r)}`);
   out.push('');
   const live = r.findings.filter((f) => !f.accepted);
   if (!live.length) {
@@ -26,7 +50,7 @@ export function formatMarkdown(r: Report): string {
   out.push('| --- | --- | --- | --- |');
   for (const f of live) {
     const mark = f.severity === 'error' ? 'Error' : f.severity === 'warning' ? 'Warning' : 'Note';
-    out.push(`| ${mark} | \`${f.rule}\` | \`${esc(where(f))}\` | ${esc(f.message)} |`);
+    out.push(`| ${mark} | ${code(f.rule)} | ${code(where(f))} | ${esc(f.message)} |`);
   }
   const withEvidence = live.filter((f) => f.evidence?.before || f.evidence?.after);
   if (withEvidence.length) {
@@ -34,11 +58,9 @@ export function formatMarkdown(r: Report): string {
     out.push('<details><summary>Before and after</summary>');
     out.push('');
     for (const f of withEvidence.slice(0, 30)) {
-      out.push(`**${esc(where(f))}** · \`${f.rule}\` · id \`${f.id}\``);
-      out.push('```diff');
-      if (f.evidence?.before) for (const l of f.evidence.before.split('\n')) out.push(`- ${l}`);
-      if (f.evidence?.after) for (const l of f.evidence.after.split('\n')) out.push(`+ ${l}`);
-      out.push('```');
+      out.push(`**${esc(where(f))}** · ${code(f.rule)} · id ${code(f.id)}`);
+      const lines = [...(f.evidence?.before?.split('\n').map((l) => `- ${l}`) ?? []), ...(f.evidence?.after?.split('\n').map((l) => `+ ${l}`) ?? [])];
+      out.push(...fenced('diff', lines));
     }
     out.push('</details>');
   }
@@ -47,7 +69,7 @@ export function formatMarkdown(r: Report): string {
     out.push('');
     out.push('**Read first**');
     out.push('');
-    top.forEach((h, i) => out.push(`${i + 1}. \`${h.hunkIndex >= 0 ? `${h.file}:${h.newStart || h.oldStart}` : h.file}\`${h.reasons.length ? ` — ${h.reasons.join(', ')}` : ''}`));
+    top.forEach((h, i) => out.push(`${i + 1}. ${code(h.hunkIndex >= 0 ? `${h.file}:${h.newStart || h.oldStart}` : h.file)}${h.reasons.length ? ` — ${esc(h.reasons.join(', '))}` : ''}`));
   }
   return out.join('\n');
 }

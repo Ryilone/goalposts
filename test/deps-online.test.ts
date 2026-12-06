@@ -56,13 +56,85 @@ describe('new dependencies with --online', () => {
     expect(calls).toEqual(['@scope/old short', '@scope/old downloads']);
   });
 
-  it('stays a note when the registry cannot be reached, and skips non-registry specs', async () => {
+  it('stays a note when the registry cannot be reached, and does not look up non-registry specs', async () => {
     const calls = registry({});
     const report = await repo({ 'package.json': PKG({}) })
-      .write({ 'package.json': PKG({ offline: '^1.0.0', local: 'file:../local', fork: 'github:me/fork' }) })
+      .write({ 'package.json': PKG({ offline: '^1.0.0', local: 'file:../local', fork: 'github:me/fork', mono: 'workspace:*' }) })
       .check({ online: true });
-    expect(only(report, 'deps/new-dependency').map((f) => f.severity)).toEqual(['info', 'info', 'info']);
+    expect(only(report, 'deps/new-dependency').map((f) => [f.message.split(',')[0], f.severity])).toEqual([
+      ['Added local@file:../local', 'warning'],
+      ['Added fork@github:me/fork', 'warning'],
+      ['Added dependency offline@^1.0.0.', 'info'],
+      ['Added dependency mono@workspace:*.', 'info'],
+    ]);
     expect(calls).toEqual(['offline short']);
+  });
+
+  it('looks up the package an npm: alias installs, not the name it is listed under', async () => {
+    const calls = registry({ 'left-pad': { created: Date.now() - 3000 * DAY, versions: 20, weekly: 1_000_000 }, 'brand-new-typosquat': null });
+    const report = await repo({ 'package.json': PKG({}) }).write({ 'package.json': PKG({ 'left-pad': 'npm:brand-new-typosquat@^1' }) }).check({ online: true });
+    const [f] = only(report, 'deps/new-dependency');
+    expect([f?.severity, f?.message]).toEqual(['error', 'Added left-pad@npm:brand-new-typosquat@^1 (which installs brand-new-typosquat), but no package named brand-new-typosquat exists on npm. It may be a hallucinated name, and anyone could register it.']);
+    expect(calls).toEqual(['brand-new-typosquat short']);
+  });
+
+  it('resolves a scoped alias', async () => {
+    const calls = registry({ '@evil/pkg': { created: Date.now() - 2 * DAY, versions: 1, weekly: 3 } });
+    const report = await repo({ 'package.json': PKG({}) }).write({ 'package.json': PKG({ react: 'npm:@evil/pkg@1.0.0' }) }).check({ online: true });
+    expect(only(report, 'deps/new-dependency')[0]?.severity).toBe('warning');
+    expect(calls[0]).toBe('@evil/pkg short');
+  });
+
+  it('warns about git, GitHub, URL and path specs without looking up the name they are listed under', async () => {
+    const calls = registry({ 'left-pad': { created: Date.now() - 3000 * DAY, versions: 20, weekly: 1_000_000 } });
+    const specs = ['owner/repo', 'owner/repo#main', 'git+https://github.com/owner/repo.git', 'git+ssh://git@github.com/owner/repo.git', 'git@github.com:owner/repo.git', 'https://example.com/left-pad.tgz', 'file:../left-pad', 'link:../left-pad', '../left-pad'];
+    for (const spec of specs) {
+      const report = await repo({ 'package.json': PKG({}) }).write({ 'package.json': PKG({ 'left-pad': spec }) }).check({ online: true });
+      const [f] = only(report, 'deps/new-dependency');
+      expect([spec, f?.severity, f?.message]).toEqual([spec, 'warning', `Added left-pad@${spec}, which installs from outside the npm registry, so it can't be checked there.`]);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it('treats every spec that is not a version, range or dist-tag as outside the registry', async () => {
+    const calls = registry({ 'left-pad': { created: Date.now() - 3000 * DAY, versions: 20, weekly: 1_000_000 } });
+    const specs = ['left-pad-1.3.0.tgz', '1.3.0.tgz', 'vendor/left-pad.tar.gz', 'left-pad.tar', 'C:\\pkgs\\left-pad', 'C:/pkgs/left-pad', '\\pkgs\\left-pad', '~\\left-pad', '.left-pad', 'npm:left-pad@git+https://example.com/x.git', 'npm:../left-pad', 'catalog:'];
+    for (const spec of specs) {
+      const report = await repo({ 'package.json': PKG({}) }).write({ 'package.json': PKG({ 'left-pad': spec }) }).check({ online: true });
+      const [f] = only(report, 'deps/new-dependency');
+      expect([spec, f?.severity, f?.message]).toEqual([spec, 'warning', `Added left-pad@${spec}, which installs from outside the npm registry, so it can't be checked there.`]);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it('still looks up versions, ranges and dist-tags', async () => {
+    const calls = registry({ 'left-pad': { created: Date.now() - 3000 * DAY, versions: 20, weekly: 1_000_000 } });
+    const specs = ['1.3.0', '^1.3.0', '~1.3', '>=1.0.0 <2.0.0', '>= 1.0.0', '1.x || 2.x', '1.0.0 - 1.3.0', '*', '', 'latest', 'next', 'v1.3.0', '1.3.0-beta.1'];
+    for (const spec of specs) {
+      const report = await repo({ 'package.json': PKG({}) }).write({ 'package.json': PKG({ 'left-pad': spec }) }).check({ online: true });
+      expect([spec, only(report, 'deps/new-dependency')[0]?.severity]).toEqual([spec, 'info']);
+    }
+    expect(calls.filter((c) => c === 'left-pad short')).toHaveLength(specs.length);
+  });
+
+  it('keys an added dependency by what it installs, so accepting one source does not accept another', async () => {
+    const id = async (spec: string) => only(await repo({ 'package.json': PKG({}) }).write({ 'package.json': PKG({ 'left-pad': spec }) }).check(), 'deps/new-dependency')[0]!.id;
+    const plain = await id('^1.0.0');
+    expect(await id('^1.3.0')).toBe(plain);
+    expect(await id('github:me/left-pad')).not.toBe(plain);
+    expect(await id('npm:brand-new-typosquat@^1')).not.toBe(plain);
+    expect(await id('npm:brand-new-typosquat@^2')).toBe(await id('npm:brand-new-typosquat@^1'));
+  });
+
+  it('checks a dependency again when its spec now installs something else', async () => {
+    registry({ 'brand-new-typosquat': null });
+    const r = repo({ 'package.json': PKG({ 'left-pad': '^1.3.0' }) });
+    const alias = only(await r.write({ 'package.json': PKG({ 'left-pad': 'npm:brand-new-typosquat@^1' }) }).check({ online: true }), 'deps/new-dependency');
+    expect(alias.map((f) => f.severity)).toEqual(['error']);
+    const git = only(await r.write({ 'package.json': PKG({ 'left-pad': 'github:me/left-pad' }) }).check({ online: true }), 'deps/new-dependency');
+    expect(git.map((f) => [f.severity, f.message])).toEqual([['warning', "Changed left-pad from ^1.3.0 to github:me/left-pad, which installs from outside the npm registry, so it can't be checked there."]]);
+    const bump = only(await r.write({ 'package.json': PKG({ 'left-pad': '^1.4.0' }) }).check({ online: true }), 'deps/new-dependency');
+    expect(bump).toEqual([]);
   });
 
   it('is not fooled by a new package that published many versions quickly', async () => {
