@@ -225,6 +225,9 @@ export function workflowFor(version: string): string {
 # the check that judges it. goalposts is installed before the pull request is checked out and only
 # reads its commits; nothing from the pull request is installed or run. Don't add steps that run
 # the pull request's code (npm install, its scripts, its tests) to this workflow.
+#
+# On public repositories GitHub blocks pull_request_target unless an Actions policy allows it for
+# this workflow; see "In a pull request" in the goalposts README.
 on:
   pull_request_target:
     # edited covers a pull request moved to another base branch. A required check belongs to the
@@ -252,12 +255,17 @@ jobs:
           ref: \${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
+          # Needed for pull requests from forks. Safe here only because the checkout is read as
+          # data: no step builds, installs or runs anything from it.
+          allow-unsafe-pr-checkout: true
       - name: Check for weakened tests and checks
         env:
           BASE_SHA: \${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: \${{ github.event.pull_request.head.sha }}
         run: >-
           goalposts check
           --base "$BASE_SHA"
+          --head "$HEAD_SHA"
           --format json
           --fail-on never
           --sarif-file "$RUNNER_TEMP/goalposts.sarif"
@@ -285,8 +293,16 @@ jobs:
           REPO: \${{ github.repository }}
           PR: \${{ github.event.pull_request.number }}
           HEAD_SHA: \${{ github.event.pull_request.head.sha }}
+          BASE_REF: \${{ github.event.pull_request.base.ref }}
           AUTHOR: \${{ github.event.pull_request.user.login }}
         run: |
+          # A re-run replays its original event, base branch included. Only a run for the pull
+          # request as it is now may pass.
+          live=$(gh api "repos/$REPO/pulls/$PR" --jq '"\\(.head.sha) \\(.base.ref)"' || true)
+          if [ "$live" != "$HEAD_SHA $BASE_REF" ]; then
+            echo "::error title=goalposts::This run is for an older state of the pull request; the newest run decides."
+            exit 1
+          fi
           verdict=$(jq -r .verdict goalposts.json || true)
           case "$verdict" in
             pass|warn) exit 0;;

@@ -108,6 +108,25 @@ The Grok Build terminal UI reads `.cursor/hooks.json` too, but it ignores the ou
 - **PostToolUse** (`apply_patch`, Codex's file edit tool) reads the edited paths from the patch, checks each file and adds the findings as context. Edits made through shell commands aren't checked until the stop hook.
 - **Stop** checks everything the session changed. If a check got weaker, it answers `decision: "block"`, which makes Codex continue with the findings as a new prompt. Codex documents no limit of its own on these continuations, so goalposts stops after `maxBlocksPerSession` attempts in a row, or as soon as the agent changes nothing after being sent back, and tells you instead. Accepts made during the session, and a crashed check, are shown to you as a warning (`systemMessage`).
 
+## In a pull request
+
+`goalposts init --github-action` writes `.github/workflows/goalposts.yml`. Its goalposts job fails while a check is weakened, until a person with write access approves the pull request at its current commit and re-runs the job. Bots and the pull request's author don't count, a new push needs a new approval, and a re-run for a pull request that has since moved on fails. Make the job a required check in branch protection, and turn on "Require approval of the most recent reviewable push" so that whoever pushed a commit can't also be the one who approves it.
+
+The workflow runs on `pull_request_target`, so GitHub uses the copy on the base branch and a pull request can't edit the check that judges it. It installs a pinned goalposts before checking out the pull request, reads the pull request's commits as data, and compares the base with what merging the pull request would produce. Don't add steps that build or run the pull request's code to it. Findings go to code scanning on the pull request's own ref, never the base branch. To keep a pull request from adding another workflow with a job of the same name, have [code owners](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners) review changes to `.github/workflows/`.
+
+On public repositories, GitHub blocks `pull_request_target` unless an Actions policy allows it ([GitHub's docs](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target)). Allow it for this one workflow under Settings → Actions → Policies, or with:
+
+```sh
+gh api -X POST repos/OWNER/REPO/actions/policies --input - <<'EOF'
+{
+  "name": "goalposts on pull requests",
+  "enforcement": "active",
+  "conditions": { "workflow_path": { "include": [".github/workflows/goalposts.yml"], "exclude": [] } },
+  "rules": [{ "type": "restrict_action_events", "parameters": { "allowed_events": ["pull_request_target"] } }]
+}
+EOF
+```
+
 ## Rules
 
 | Rule | Default | What it catches |
@@ -163,9 +182,7 @@ Sometimes a check really should change. A person runs `goalposts accept <id> --r
 
 With `--shared` the entry also goes to `goalposts.accepted.json`, which you commit and review like any other file. Like the config, that file is read from the version before the change, so an entry counts from the next change on and an agent can't accept its own findings by editing it. Adding entries to it is an error, so the pre-commit hook and CI make a person look at it.
 
-In a pull request, the GitHub Action from `init --github-action` is the way to accept. Its goalposts job fails while a check is weakened, until a person with write access approves the pull request at its current commit and re-runs the job. Bots and the pull request's author don't count, and a new push needs a new approval. With branch protection requiring the job, a weakened check can't merge without a person signing off on that exact code.
-
-The workflow runs on `pull_request_target`, so GitHub uses the copy on the base branch and a pull request can't edit the check that judges it. It installs a pinned goalposts before checking out the pull request, and only reads the pull request's commits. Don't add steps that build or run the pull request's code to it. Findings go to code scanning on the pull request's own ref. To keep a pull request from adding a different workflow with a job of the same name, have [code owners](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners) review changes to `.github/workflows/`.
+In a pull request, a person accepts by approving it; see [In a pull request](#in-a-pull-request).
 
 ## Where state lives
 
