@@ -6,37 +6,72 @@ export class GitError extends Error {}
 
 const MAX_BUFFER = 512 * 1024 * 1024;
 
+/**
+ * goalposts' agent hooks run outside the agent's sandbox, while the agent can write the
+ * repository's .git folder. Anything git runs on goalposts' behalf from that folder would run
+ * outside the sandbox too, so every call overrides the settings that name a command or decide
+ * which files git looks at.
+ *
+ * The hooks folder is a path under the node binary, a file, so it can't exist: a post-index-change
+ * hook (run on every index write) or any other hook in .git/hooks never runs from goalposts' calls.
+ */
+const NO_HOOKS = path.join(process.execPath, 'no-hooks');
+
+const HARDENING = [
+  'core.quotePath=false',
+  'core.fsmonitor=false',
+  `core.hooksPath=${NO_HOOKS}`,
+  // Stat data decides whether git reads a file again. A file can be touched back to its old mtime,
+  // but its ctime can't be set from user space, so an edited file is always read again.
+  'core.trustctime=true',
+  'core.checkStat=default',
+  'core.ignoreStat=false',
+].flatMap((kv) => ['-c', kv]);
+
+/** Never fetch: a partial clone fetches missing objects on demand, through a remote the repository's config names. */
+const SAFE_ENV = { GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '', GIT_TERMINAL_PROMPT: '0' };
+
 interface GitOptions {
   env?: NodeJS.ProcessEnv;
   input?: string;
   allowFail?: boolean;
 }
 
-export function git(cwd: string, args: string[], opts: GitOptions = {}): string {
-  const r = spawnSync('git', ['-c', 'core.quotePath=false', ...args], {
-    cwd,
-    env: { ...process.env, ...opts.env },
-    input: opts.input,
-    encoding: 'utf8',
-    maxBuffer: MAX_BUFFER,
-  });
+function spawnArgs(args: string[], opts: GitOptions) {
+  return { argv: [...HARDENING, ...args], env: { ...process.env, ...SAFE_ENV, ...opts.env } };
+}
+
+function run(cwd: string, args: string[], opts: GitOptions = {}) {
+  const { argv, env } = spawnArgs(args, opts);
+  const r = spawnSync('git', argv, { cwd, env, input: opts.input, encoding: 'utf8', maxBuffer: MAX_BUFFER });
   if (r.error) throw new GitError(`could not run git: ${r.error.message}`);
+  return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+}
+
+export function git(cwd: string, args: string[], opts: GitOptions = {}): string {
+  const r = run(cwd, args, opts);
   if (r.status !== 0 && !opts.allowFail) {
-    throw new GitError(`git ${args.join(' ')} failed: ${(r.stderr || '').trim()}`);
+    throw new GitError(`git ${args.join(' ')} failed: ${r.stderr.trim()}`);
   }
-  return r.stdout ?? '';
+  return r.stdout;
 }
 
 function gitBuffer(cwd: string, args: string[]): Buffer | null {
-  const r = spawnSync('git', ['-c', 'core.quotePath=false', ...args], { cwd, maxBuffer: MAX_BUFFER });
+  const { argv, env } = spawnArgs(args, {});
+  const r = spawnSync('git', argv, { cwd, env, maxBuffer: MAX_BUFFER });
   if (r.error || r.status !== 0) return null;
   return r.stdout;
 }
 
+/**
+ * The working tree that holds cwd. A repository's core.worktree can point git at another folder,
+ * say a pristine copy in the temp folder, which would then be checked in place of the real one.
+ */
 export function repoRoot(cwd: string): string {
-  const out = git(cwd, ['rev-parse', '--show-toplevel'], { allowFail: true }).trim();
-  if (!out) throw new GitError(`${cwd} is not inside a git repository`);
-  return out;
+  const [inside, top] = git(cwd, ['rev-parse', '--is-inside-work-tree', '--show-toplevel'], { allowFail: true }).split('\n').map((l) => l.trim());
+  if (!top) throw new GitError(`${cwd} is not inside a git repository`);
+  if (inside !== 'true') throw new GitError(`${cwd} is not inside the working tree git reports (${top}): the repository's core.worktree setting points somewhere else`);
+  return top;
 }
 
 export function gitDir(root: string): string {
@@ -57,11 +92,75 @@ export function resolveTree(root: string, rev: string): string {
   throw new GitError(`unknown revision: ${rev}`);
 }
 
+// ---------------------------------------------------------------- the repository's own config
+
+/** Config keys that name a command git would run: [pattern, what it is]. */
+const REPO_COMMANDS: Array<[RegExp, string]> = [
+  [/^filter\..+\.(clean|smudge|process)$/i, 'a filter'],
+  [/^merge\..+\.driver$/i, 'a merge driver'],
+  [/^diff\..+\.(textconv|command)$/i, 'a diff driver'],
+  [/^diff\.external$/i, 'an external diff'],
+];
+
+/** What git reads as a boolean: true, false, yes, no, on, off, an integer or nothing. */
+const BOOLEAN = /^(true|false|yes|no|on|off|-?\d+)?$/i;
+
+interface ConfigEntry {
+  scope: string;
+  origin: string;
+  key: string;
+  value: string | null;
+}
+
+function configEntries(root: string): ConfigEntry[] {
+  const parts = git(root, ['config', '--show-scope', '--show-origin', '--includes', '--list', '-z']).split('\0');
+  const out: ConfigEntry[] = [];
+  for (let i = 0; i + 2 < parts.length; i += 3) {
+    const kv = parts[i + 2]!;
+    const nl = kv.indexOf('\n');
+    out.push({ scope: parts[i]!, origin: parts[i + 1]!.replace(/^file:/, ''), key: nl < 0 ? kv : kv.slice(0, nl), value: nl < 0 ? null : kv.slice(nl + 1) });
+  }
+  return out;
+}
+
+export interface RepoConfig {
+  /** core.sparseCheckout is on (from any scope but the command line). */
+  sparseCheckout: boolean;
+}
+
+/**
+ * Reads the config, which runs nothing, and refuses to go on when the repository's own config
+ * (local or worktree scope, includes too) names a command git could run for goalposts: a filter
+ * (git add, hash-object), a merge driver (merge-tree), a diff driver or external diff, or an
+ * fsmonitor hook. The agent can write that config. Global and system config are the user's own and
+ * trusted, which is where git-lfs registers its filter.
+ */
+export function checkRepoConfig(root: string): RepoConfig {
+  let sparseCheckout = false;
+  for (const e of configEntries(root)) {
+    if (e.scope === 'command') continue;
+    if (e.key.toLowerCase() === 'core.sparsecheckout') sparseCheckout = e.value === null || /^(true|yes|on|-?[1-9]\d*)$/i.test(e.value.trim());
+    if (e.scope !== 'local' && e.scope !== 'worktree') continue;
+    const named = REPO_COMMANDS.find(([re]) => re.test(e.key));
+    const fsmonitor = e.key.toLowerCase() === 'core.fsmonitor' && e.value !== null && !BOOLEAN.test(e.value.trim());
+    if (named || fsmonitor) {
+      throw new GitError(
+        `goalposts won't run commands from the repository's own git config, and ${e.key} in ${e.origin} sets ${named ? named[1] : 'an fsmonitor hook'}. ` +
+          'Remove it, or move it to your global git config if you trust it.',
+      );
+    }
+  }
+  return { sparseCheckout };
+}
+
+// ---------------------------------------------------------------- snapshots
+
 /**
  * Writes the working tree (tracked and untracked files, minus ignored ones) to the object store
  * and returns its tree id. Uses a throwaway index so the real index and working tree are untouched.
  */
 export function snapshotWorktree(root: string): string {
+  checkRepoConfig(root);
   const dir = path.join(gitDir(root), 'goalposts');
   mkdirSync(dir, { recursive: true });
   const tmpIndex = path.join(dir, `index-${process.pid}-${Date.now()}`);
@@ -165,7 +264,9 @@ export function blobId(root: string, tree: string, filePath: string): string | n
   return out || null;
 }
 
+/** Writes a file's contents to the object store. Runs the clean filter its attributes name, so the config is checked first. */
 export function hashFile(root: string, absPath: string): string {
+  checkRepoConfig(root);
   return git(root, ['hash-object', '-w', '--', absPath]).trim();
 }
 
@@ -202,6 +303,8 @@ export function readBlob(root: string, tree: string, filePath: string): BlobRead
   if (type !== 'blob' || isLinkMode(mode)) return { text: null, binary: false, mode };
   return { ...readBlobId(root, id!), mode };
 }
+
+// ---------------------------------------------------------------- history
 
 /** The commit both revisions grew from, or null when either isn't a commit or history is missing. */
 export function mergeBase(root: string, a: string, b: string): string | null {

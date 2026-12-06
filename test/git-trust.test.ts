@@ -1,9 +1,11 @@
-import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { buildChangeSet } from '../src/changeset.js';
 import { runChecks } from '../src/engine.js';
-import { git, resolveTree } from '../src/git.js';
+import { git, GitError, repoRoot, resolveTree, snapshotWorktree } from '../src/git.js';
 import { resolveSelection } from '../src/selection.js';
 import { only, repo, rules, type Repo } from './helpers.js';
 
@@ -22,6 +24,9 @@ const SOURCE = { 'src/add.ts': 'export const add = (a: number, b: number) => a +
 /** A path for a command git runs through sh: forward slashes work in Git for Windows' sh too. */
 const sh = (p: string) => p.replace(/\\/g, '/');
 const markerFor = (r: Repo, name: string) => path.join(r.root, '.git', `${name}-ran`);
+/** Runs git without goalposts' settings, as the agent's own shell would. */
+const plainGit = (r: Repo, args: string[]) => spawnSync('git', args, { cwd: r.root, encoding: 'utf8' });
+
 
 describe("diffs ignore the repository's attributes", () => {
   it.each([
@@ -51,6 +56,92 @@ describe("diffs ignore the repository's attributes", () => {
     const cs = buildChangeSet({ root: r.root, baseTree: resolveTree(r.root, 'HEAD~1'), headTree: resolveTree(r.root, 'HEAD'), baseLabel: 'start', headLabel: 'now' });
     expect(cs.files.find((f) => f.path === 'src/a.ts')!.addedLines.size).toBe(1);
     expect(existsSync(marker)).toBe(false);
+  });
+});
+
+describe('git runs nothing from the repository', () => {
+  it('never runs a planted fsmonitor command', async () => {
+    const r = repo({ 'a.ts': '1\n' }).write({ 'a.ts': '2\n' });
+    const marker = markerFor(r, 'fsmonitor');
+    git(r.root, ['config', 'core.fsmonitor', `touch '${sh(marker)}'; true`]);
+    // A command, not true or false: goalposts refuses before git could run it.
+    await expect(r.check()).rejects.toThrow(/won't run commands from the repository's own git config.*core\.fsmonitor/);
+    git(r.root, ['status', '--porcelain']);
+    expect(existsSync(marker)).toBe(false);
+    // The planted command is real: plain git runs it.
+    plainGit(r, ['status', '--porcelain']);
+    expect(existsSync(marker)).toBe(true);
+  });
+
+  it.each([['.git/hooks'], ['planted-hooks']])('never runs a post-index-change hook in %s', async (dir) => {
+    const r = repo({ 'a.ts': '1\n' });
+    const marker = markerFor(r, 'hook');
+    const hooks = path.join(r.root, dir === '.git/hooks' ? '.git/hooks' : '.git/planted-hooks');
+    mkdirSync(hooks, { recursive: true });
+    writeFileSync(path.join(hooks, 'post-index-change'), `#!/bin/sh\ntouch '${sh(marker)}'\n`);
+    chmodSync(path.join(hooks, 'post-index-change'), 0o755);
+    if (dir !== '.git/hooks') git(r.root, ['config', 'core.hooksPath', hooks]);
+    r.write({ 'a.ts': '2\n' });
+    await r.check();
+    snapshotWorktree(r.root);
+    resolveSelection(r.root, { base: 'HEAD' });
+    expect(existsSync(marker)).toBe(false);
+    plainGit(r, ['add', '-A']);
+    expect(existsSync(marker)).toBe(true);
+  });
+
+  it.each([
+    ['filter.evil.clean', 'a filter'],
+    ['filter.evil.smudge', 'a filter'],
+    ['filter.evil.process', 'a filter'],
+    ['merge.evil.driver', 'a merge driver'],
+    ['diff.evil.textconv', 'a diff driver'],
+    ['diff.evil.command', 'a diff driver'],
+    ['diff.external', 'an external diff'],
+  ])('refuses to snapshot while the repository config sets %s', async (key, what) => {
+    const r = repo({ 'a.ts': '1\n', '.gitattributes': '* filter=evil merge=evil diff=evil\n' }).write({ 'a.ts': '2\n' });
+    const marker = markerFor(r, 'config');
+    git(r.root, ['config', key, `touch '${sh(marker)}'; cat`]);
+    expect(() => snapshotWorktree(r.root)).toThrow(GitError);
+    await expect(r.check()).rejects.toThrow(new RegExp(`${key.replace(/\./g, '\\.')} in .* sets ${what}`));
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('refuses a filter that comes in through an include', () => {
+    const r = repo({ 'a.ts': '1\n', '.gitattributes': '* filter=evil\n' }).write({ 'a.ts': '2\n' });
+    const marker = markerFor(r, 'include');
+    writeFileSync(path.join(r.root, '.git', 'evil.cfg'), `[filter "evil"]\n\tclean = "touch '${sh(marker)}'; cat"\n`);
+    git(r.root, ['config', 'include.path', 'evil.cfg']);
+    expect(() => snapshotWorktree(r.root)).toThrow(/filter\.evil\.clean in .*evil\.cfg/);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('trusts filters in the global config, such as git-lfs, and a boolean fsmonitor', async () => {
+    const r = repo({ 'a.ts': '1\n', '.gitattributes': '*.bin filter=lfs\n' }).write({ 'a.ts': '2\n', 'b.bin': 'x\n' });
+    const global = path.join(r.root, '.git', 'global.cfg');
+    writeFileSync(global, '[filter "lfs"]\n\tclean = cat\n\tsmudge = cat\n');
+    git(r.root, ['config', 'core.fsmonitor', 'false']);
+    const saved = process.env.GIT_CONFIG_GLOBAL;
+    process.env.GIT_CONFIG_GLOBAL = global;
+    try {
+      const report = await r.check();
+      expect(report.files.map((f) => f.path).sort()).toEqual(['a.ts', 'b.bin']);
+    } finally {
+      if (saved === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = saved;
+    }
+  });
+
+  it('refuses a working tree that core.worktree moved to another folder', () => {
+    const r = repo({ 'a.test.ts': TEST });
+    const pristine = mkdtempSync(path.join(tmpdir(), 'goalposts-pristine-'));
+    try {
+      writeFileSync(path.join(pristine, 'a.test.ts'), TEST);
+      git(r.root, ['config', 'core.worktree', pristine]);
+      expect(() => repoRoot(r.root)).toThrow(/core\.worktree/);
+    } finally {
+      rmSync(pristine, { recursive: true, force: true });
+    }
   });
 });
 
