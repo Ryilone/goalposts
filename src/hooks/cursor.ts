@@ -1,8 +1,9 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { readBlob } from '../git.js';
+import { parseHookCommand } from '../init.js';
 import { loadSession } from '../store.js';
-import { checkEdit, checkStop, findRoot, parseJson, startSession, type SessionRef } from './session.js';
+import { checkEdit, checkStop, failureNote, findRoot, parseJson, relativeToRoot, startSession, type SessionRef } from './session.js';
 
 /**
  * Cursor agent hooks, installed in the project's .cursor/hooks.json. Cursor's docs now live at
@@ -46,13 +47,14 @@ export function isCursorInput(input: object): boolean {
 /**
  * The repository this hook belongs to. Project hooks run from their project's root, so in a
  * workspace with several folders the one that holds the current directory wins; otherwise the
- * first workspace root, then CURSOR_PROJECT_DIR.
+ * first workspace root. Both come from Cursor, not from the agent. Only when no workspace root is a
+ * repository: CURSOR_PROJECT_DIR, then the payload's cwd, which can follow the agent's `cd`.
  */
 function rootFor(input: Partial<CursorInput>): string | null {
   const roots = (Array.isArray(input.workspace_roots) ? input.workspace_roots : []).filter((r): r is string => typeof r === 'string');
   const repos = roots.map((r) => findRoot(r)).filter((r): r is string => r !== null);
   const here = findRoot(process.cwd());
-  return repos.find((r) => r === here) ?? repos[0] ?? findRoot(input.cwd, process.env.CURSOR_PROJECT_DIR) ?? null;
+  return repos.find((r) => r === here) ?? repos[0] ?? findRoot(process.env.CURSOR_PROJECT_DIR, input.cwd) ?? null;
 }
 
 function refFor(input: Partial<CursorInput>): SessionRef | null {
@@ -90,6 +92,19 @@ export async function stop(raw: string): Promise<string> {
   return parts.length ? JSON.stringify({ followup_message: parts.join('\n\n') }) : '';
 }
 
+/**
+ * Printed when the stop hook crashed. Cursor's only answer is a follow-up, which sends the agent
+ * back, so it goes out on the first stop of a run of follow-ups only (loop_count 0): it asks the
+ * agent to tell the user the session went unchecked, and a crash that keeps happening can't keep
+ * the agent going. A crash could be provoked on purpose, so it must not pass in silence.
+ */
+export function stopFailed(message: string, raw: string): string {
+  const input = parseJson<CursorInput>(raw);
+  if (input.status && input.status !== 'completed') return '';
+  if (input.loop_count !== 0) return '';
+  return JSON.stringify({ followup_message: `${FOR_USER}\n${failureNote(message)}` });
+}
+
 /** The edited file's path from a Write tool call. Cursor documents tool_input as an object; a JSON string is also read. */
 function editedPath(toolInput: unknown): string | null {
   let v = toolInput;
@@ -110,9 +125,16 @@ export async function postEdit(raw: string): Promise<string> {
 
 const CURSOR_EVENT: Record<string, string> = { 'cursor-session-start': 'sessionStart', 'cursor-post-edit': 'postToolUse', 'cursor-stop': 'stop' };
 
-/** The commands `goalposts init` writes: the bare name, npx, or node with the path to cli.js. */
-function isOurCommand(command: string, hook: string): boolean {
-  return new RegExp(`^(?:goalposts|npx(?: --no-install)? goalposts|node "[^"]+[\\\\/]cli\\.js") hook ${hook}$`).test(command.trim());
+/**
+ * A goalposts hook command in a form `goalposts init` writes that runs code out of the agent's reach:
+ * the bare name, or node with an absolute path to a cli.js outside the repository (the pinned copy).
+ * `npx goalposts` runs node_modules/.bin/goalposts and a cli.js in the repository is a file the
+ * agent can edit, so with those Cursor's hook would run the agent's code and nothing would check.
+ */
+function isOurCommand(command: string, hook: string, root: string): boolean {
+  const c = parseHookCommand(command);
+  if (!c || c.hook !== hook || c.runner === 'npx') return false;
+  return c.runner === 'bare' || (c.cli !== undefined && path.isAbsolute(c.cli) && relativeToRoot(root, c.cli) === null);
 }
 
 /**
@@ -135,7 +157,7 @@ export function hasCursorHook(root: string, hook: string, sessionId?: string): b
     if (!Array.isArray(entries)) return false;
     return entries.some((e) => {
       const cmd = (e as { command?: unknown })?.command;
-      return typeof cmd === 'string' && isOurCommand(cmd, hook);
+      return typeof cmd === 'string' && isOurCommand(cmd, hook, root);
     });
   } catch {
     return false;

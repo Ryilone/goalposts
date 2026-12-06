@@ -137,7 +137,7 @@ export function repoRoot(cwd: string): string {
   const holder = repositoryFolder(cwd);
   if (inside !== 'true' || (holder !== null && canonicalPath(holder) !== canonicalPath(top))) {
     throw new UntrustedRepoError(
-      `The git repository at ${holder ?? cwd} sets its working tree to ${top} (core.worktree), so git would check that folder instead of this one. ` +
+      `core.worktree in the repository's config points git at ${top}, not ${holder ?? cwd}, so git would check that folder instead of this one. ` +
         "goalposts won't check another folder in its place. Remove core.worktree from the repository's config.",
     );
   }

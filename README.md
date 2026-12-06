@@ -49,6 +49,8 @@ npx goalposts init --all
 
 Commit `goalposts.config.json`. Rules are always read from the version before the change, so an agent can't switch a rule off in the same change that breaks it. A config file that is new in a change is not used for that change: the defaults apply until it is committed, and a new config that relaxes the defaults is itself an error.
 
+The agent hooks don't run the goalposts in your project. They run outside Claude Code's sandbox while `node_modules` is in the agent's reach, so a hook that ran `npx goalposts` would run whatever the agent put in `node_modules/.bin`. Instead, `init` copies the goalposts it runs from, with the packages it needs, to `runtime/<version>/` in goalposts' state folder (see [Where state lives](#where-state-lives)), once per version, and writes the copy's absolute path into the hook commands. Run `init` again after upgrading goalposts; it points existing goalposts hooks at the new copy. The path is on your machine, so a teammate who uses the committed hook files runs `init` on theirs. `--command` sets another command instead, such as `goalposts` for a global install. The pre-commit hook still runs the project's install: it only runs in a commit, which `--no-verify` skips anyway.
+
 ## Commands
 
 ```sh
@@ -67,7 +69,7 @@ goalposts rules                       # every rule
 
 ## The review map
 
-`goalposts report` writes a single HTML file to `.git/goalposts/report.html`. It shows:
+`goalposts report` writes a single HTML file, `report.html` in the repository's state folder (see [Where state lives](#where-state-lives)), and prints its path. It shows:
 
 - the verdict and counts
 - every finding with its before and after
@@ -84,6 +86,8 @@ It has no dependencies and works offline. It follows your system's light or dark
 - **PostToolUse** (Edit, Write, MultiEdit) checks the edited file right away, so the agent hears about a skipped test while it still has the context.
 - **Stop** checks everything the session changed. If a check got weaker, the agent is blocked from finishing and gets the list of findings and what to do about each one. If the agent is sent back and changes nothing, it has made its case, so goalposts tells you instead of sending it back again. When the agent keeps changing things, it stops after three attempts (`maxBlocksPerSession`) and tells you, so it can never trap a session. It also tells you about every finding accepted on your machine during the session, so an accept you didn't make doesn't go unnoticed.
 
+The hooks check the repository of the folder you started Claude Code in (`CLAUDE_PROJECT_DIR`), wherever the agent's shell has `cd`-ed since, so an agent can't step into a repository of its own and have that one checked instead.
+
 A hook that fails for any reason prints to stderr and lets the agent continue, so a bug in goalposts can't trap a session. If the Stop hook fails, it also tells you the session wasn't checked.
 
 ## In Cursor
@@ -94,7 +98,7 @@ A hook that fails for any reason prints to stderr and lets the agent continue, s
 - **postToolUse** (`Write`, Cursor's file edit tool) checks the edited file and returns the findings as `additional_context`. Cursor staff confirmed a bug in March 2026 where this context doesn't reach the model, and users still reported it in June 2026 ([forum thread](https://forum.cursor.com/t/native-posttooluse-hooks-accept-and-log-additional-context-successfully-but-the-injected-context-is-not-surfaced-to-the-model/155689)). The stop hook doesn't depend on it.
 - **stop** checks everything the conversation changed. If a check got weaker, it returns a `followup_message`, which Cursor submits as the next user message, so the agent goes back to work with the list of findings. It sends the agent back at most `maxBlocksPerSession` times in a row, and not again once the agent changes nothing after being sent back. The hook is installed with `loop_limit: null`, so goalposts' own count applies instead of Cursor's default of 5 follow-ups. When the agent stopped because you aborted it or because of an error, goalposts doesn't send it back.
 
-Cursor's stop hook can't show you a message without sending the agent back. So an accept made during the session goes into a follow-up that asks the agent to repeat it to you. The last follow-up tells the agent it is the last one and to explain any weakened check that remains. Other notes, such as the warning count, go to stderr only; run `goalposts report --session` to see them. A crashed stop hook also writes to stderr only and lets the agent finish.
+Cursor's stop hook can't show you a message without sending the agent back. So an accept made during the session goes into a follow-up that asks the agent to repeat it to you. The last follow-up tells the agent it is the last one and to explain any weakened check that remains. Other notes, such as the warning count, go to stderr only; run `goalposts report --session` to see them. If the stop hook crashes, it sends one follow-up asking the agent to tell you the session wasn't checked. It does that only on the first stop of a run of follow-ups (`loop_count` 0), so a crash that keeps happening can't keep the agent going.
 
 Cursor also runs the hooks in `.claude/settings.json` by default. When a repo has both, the Claude Code hooks step aside under Cursor so each check runs once. Without `--cursor`, Cursor still runs the Claude Code hooks and turns their stop block into a follow-up.
 
@@ -191,16 +195,20 @@ In a pull request, a person accepts by approving it; see [In a pull request](#in
 
 ## Where state lives
 
-What goalposts trusts, meaning session records, accepted findings, the task scope and its own git folder, lives outside the repository, one folder per working copy. Snapshots of the working tree are taken in that git folder, with its own index and object store, instead of the repository's `.git`, which the agent can write: a file the agent marks `assume-unchanged` or `skip-worktree`, or whose index entry it rewrites, is still read, and an object planted in `.git/objects` under the id of an edited file is never what goalposts reads back. Only the list of tracked files comes from the repository's index. The first snapshot of a working copy reads and stores every file, like a first `git add`.
+Everything goalposts keeps lives outside the repository, in one folder per working copy: what it trusts (session records, accepted findings, the task scope and its own git folder) and its outputs (the last report, the HTML review map, history). It writes nothing inside the repository's `.git` folder, so an agent can't plant a link there for a hook to write through, and `accept` only reads findings from the report goalposts saved there.
+
+Snapshots of the working tree are taken in goalposts' own git folder, with its own index and object store, instead of the repository's `.git`, which the agent can write: a file the agent marks `assume-unchanged` or `skip-worktree`, or whose index entry it rewrites, is still read, and an object planted in `.git/objects` under the id of an edited file is never what goalposts reads back. Only the list of tracked files comes from the repository's index. The first snapshot of a working copy reads and stores every file, like a first `git add`.
 
 | System | Folder |
 | --- | --- |
 | macOS, Linux | `~/.local/state/goalposts/` (or `$XDG_STATE_HOME/goalposts/`) |
 | Windows | `%LOCALAPPDATA%\goalposts\` |
 
-Set `GOALPOSTS_STATE_HOME` to use another folder. Each repository's folder has a `repository.txt` that says which repository it belongs to. Outputs, meaning the last report, the HTML review map and history, stay in `.git/goalposts/`.
+Set `GOALPOSTS_STATE_HOME` to use another folder. Each repository's folder has a `repository.txt` that says which repository it belongs to. The copy of goalposts the agent hooks run is in `runtime/<version>/` in the same place.
 
-With [Claude Code's sandbox](https://code.claude.com/docs/en/sandboxing) on, the agent's shell can only write inside the project and the temp folder, so it can't edit that state, while goalposts' hooks run outside the sandbox and can. That makes the sandbox the setting to use with goalposts.
+With [Claude Code's sandbox](https://code.claude.com/docs/en/sandboxing) on, the agent's shell can only write inside the project and the temp folder, so it can't edit that state or the copy the hooks run, while goalposts' hooks run outside the sandbox and can. That makes the sandbox the setting to use with goalposts. When goalposts runs inside the sandbox, as when the agent runs `goalposts check`, it can't save its outputs: it says so in one line on stderr and goes on, and `report` writes the review map to a new temp folder instead.
+
+The only files goalposts writes inside the repository are the ones `init` adds and `goalposts.accepted.json` (with `accept --shared`). It never writes them through a symbolic link: it stops with an error instead.
 
 ## Limits
 

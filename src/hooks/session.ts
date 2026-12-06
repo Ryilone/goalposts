@@ -3,7 +3,7 @@ import path from 'node:path';
 import { buildChangeSet, singleFileChange } from '../changeset.js';
 import { loadConfig, Matchers } from '../config.js';
 import { blocking, runChecks } from '../engine.js';
-import { blobId, hashFile, readBlob, repoRoot, resolveTree, snapshotWorktree } from '../git.js';
+import { blobId, hashFile, readBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, UntrustedRepoError } from '../git.js';
 import { formatForAgent } from '../output/text.js';
 import { configRules } from '../rules/config.js';
 import { ciRules } from '../rules/ci.js';
@@ -69,14 +69,24 @@ export function parseJson<T extends object>(raw: string): Partial<T> {
   }
 }
 
-/** The repository root for the first directory given, or the process's own directory. Null outside git. */
+/**
+ * The repository root of the first directory given that is inside a git repository, so callers
+ * list the directories they trust most first. With no directory given, the process's own. Null
+ * when none of them is in a repository. A repository that points git at another folder throws an
+ * UntrustedRepoError instead of being passed over, so the stop hook tells the user the session
+ * was not checked.
+ */
 export function findRoot(...dirs: Array<string | undefined>): string | null {
-  const dir = dirs.find((d) => typeof d === 'string' && d.length > 0) ?? process.cwd();
-  try {
-    return repoRoot(dir);
-  } catch {
-    return null;
+  const given = dirs.filter((d): d is string => typeof d === 'string' && d.length > 0);
+  for (const dir of given.length ? given : [process.cwd()]) {
+    try {
+      return repoRoot(dir);
+    } catch (e) {
+      if (e instanceof UntrustedRepoError) throw e;
+      // not a repository (or gone): try the next one
+    }
   }
+  return null;
 }
 
 export const SESSION_NOTE =
@@ -91,7 +101,7 @@ export const SESSION_NOTE =
 export function startSession(ref: SessionRef, opts: { restart?: boolean } = {}): string {
   const existing = loadSession(ref.root, ref.id);
   if (!existing || opts.restart) {
-    saveSession(ref.root, { id: ref.id, baseTree: snapshotWorktree(ref.root), startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: loadAccepted(ref.root).map((e) => e.id) });
+    saveSession(ref.root, { id: ref.id, baseTree: snapshotWorktree(ref.root, SESSION_SNAPSHOT), startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: loadAccepted(ref.root).map((e) => e.id) });
   }
   return SESSION_NOTE;
 }
@@ -143,7 +153,8 @@ export async function checkStop(ref: SessionRef, mode: string): Promise<StopResu
     return { ...(block ? { block: block.text, attempt: session.blocks, max: block.max } : {}), notes, ...(accepts ? { accepts } : {}) };
   };
 
-  const head = snapshotWorktree(root);
+  // Taken like the start of the session, so ignored configs and sparse entries count alike at both ends.
+  const head = snapshotWorktree(root, SESSION_SNAPSHOT);
   if (head === session.baseTree) return done();
   const cs = buildChangeSet({ root, baseTree: session.baseTree, headTree: head, baseLabel: `session start (${session.startedAt.slice(0, 16).replace('T', ' ')})`, headLabel: 'working tree' });
   if (!cs.files.length) return done();
@@ -214,7 +225,7 @@ export function failureNote(message: string): string {
  * resolved (/private/var on macOS) while the agent may send the unresolved path (/var), so both
  * sides are resolved; a deleted file is resolved through its nearest existing parent.
  */
-function relativeToRoot(root: string, abs: string): string | null {
+export function relativeToRoot(root: string, abs: string): string | null {
   // The native call expands Windows short names (RUNNER~1), which git never uses.
   const real = (p: string): string => {
     try {
