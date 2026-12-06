@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, fchmodSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SHARED_ACCEPT_FILE } from './config.js';
@@ -98,11 +98,16 @@ const linkRefusal = (target: string, link: string) =>
  * real folder or file, and the content goes to a new temp file that is then renamed over the
  * target, so it lands at base/rel and nowhere else: not through a symbolic link, and not into a
  * file outside that is hard-linked in.
+ *
+ * Only for the few files that have to be in the repository (init's files, the shared accept file)
+ * or where the user said (--out). Outputs go to the state folder, which the agent can't write.
  */
 export function writeInside(base: string, rel: string, content: string, opts: { mode?: number } = {}): void {
   const parts = rel.split(/[\\/]+/).filter((p) => p && p !== '.');
   const shown = parts.join('/');
   if (!parts.length || parts.includes('..')) throw new UnsafePathError(`refusing to write ${rel}: not a path inside ${base}`);
+  const linkAt = (at: string) => new UnsafePathError(linkRefusal(shown, path.relative(base, at).split(path.sep).join('/')));
+  const moved = () => new UnsafePathError(`refusing to write ${shown}: a folder on its path changed while it was being written. Check for links and run the command again.`);
   let at = base;
   let existingMode: number | undefined;
   for (const part of parts) {
@@ -114,27 +119,93 @@ export function writeInside(base: string, rel: string, content: string, opts: { 
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') break;
       throw e;
     }
-    if (st.isSymbolicLink()) throw new UnsafePathError(linkRefusal(shown, path.relative(base, at).split(path.sep).join('/')));
+    if (st.isSymbolicLink()) throw linkAt(at);
     if (st.isFile()) existingMode = st.mode & 0o777;
   }
-  const file = path.join(base, ...parts);
-  mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = path.join(path.dirname(file), `.${parts[parts.length - 1]}.goalposts-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
+  const dirs = parts.slice(0, -1);
+  const dir = path.join(base, ...dirs);
+  const file = path.join(dir, parts[parts.length - 1]!);
+  mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.${parts[parts.length - 1]}.goalposts-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
   // wx: a new file or an error, never an existing file or link at that name.
   const fd = openSync(tmp, 'wx', 0o666);
   const mode = opts.mode ?? existingMode;
+  let placed = false;
   try {
+    // The folders were checked before they were used, and an agent could swap one for a link in
+    // between. So check again, once the temp file exists and just before it is renamed into place,
+    // that each folder below base is still a real folder and the temp file found through them is
+    // the one opened here. (Closing the gap entirely needs openat, which Node doesn't offer.)
+    const opened = fstatSync(fd, { bigint: true });
+    const stillInPlace = () => {
+      let d = base;
+      for (const part of dirs) {
+        d = path.join(d, part);
+        const st = lstatSync(d);
+        if (st.isSymbolicLink()) throw linkAt(d);
+        if (!st.isDirectory()) throw moved();
+      }
+      let st;
+      try {
+        st = lstatSync(tmp, { bigint: true });
+      } catch {
+        throw moved();
+      }
+      if (st.dev !== opened.dev || st.ino !== opened.ino) throw moved();
+    };
     try {
+      stillInPlace();
       if (mode !== undefined && process.platform !== 'win32') fchmodSync(fd, mode);
       writeSync(fd, content);
     } finally {
       closeSync(fd);
     }
+    stillInPlace();
     renameSync(tmp, file);
-  } catch (e) {
-    rmSync(tmp, { force: true });
-    throw e;
+    placed = true;
+  } finally {
+    if (!placed) rmSync(tmp, { force: true });
   }
+}
+
+const within = (dir: string, p: string) => {
+  const rel = path.relative(dir, p);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+};
+
+/**
+ * Writes a file the user named (--out, --sarif-file) and returns where it went. In the repository,
+ * every folder below its root is checked as writeInside does. Outside it, the user's own links are
+ * followed, but not a link that sits in the repository, where the agent could have planted it.
+ */
+export function writeUserFile(root: string, file: string, content: string): string {
+  const abs = path.resolve(file);
+  const realRoot = realpathSync.native(root);
+  for (const r of new Set([root, realRoot])) {
+    if (abs !== r && within(r, abs)) {
+      writeInside(r, path.relative(r, abs), content);
+      return abs;
+    }
+  }
+  // Outside the repository as written. Walk the path: a link is followed only if it isn't in the
+  // repository, which a path can reach through a link of the user's own.
+  let at = path.parse(abs).root;
+  for (const part of abs.slice(at.length).split(path.sep).filter(Boolean)) {
+    const next = path.join(at, part);
+    let st;
+    try {
+      st = lstatSync(next);
+    } catch {
+      break;
+    }
+    if (st.isSymbolicLink() && within(realRoot, realpathSync.native(at))) throw new UnsafePathError(linkRefusal(file, next));
+    at = next;
+  }
+  const dir = realpathSync.native(path.dirname(abs));
+  const name = path.basename(abs);
+  if (within(realRoot, dir)) writeInside(realRoot, path.relative(realRoot, path.join(dir, name)), content);
+  else writeInside(dir, name, content);
+  return path.join(dir, name);
 }
 
 function readJson<T>(file: string, fallback: T): T {

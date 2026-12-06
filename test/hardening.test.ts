@@ -1,6 +1,6 @@
 import { execSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import * as claude from '../src/hooks/claude.js';
@@ -10,26 +10,14 @@ import { git, gitDir } from '../src/git.js';
 import { pinRuntime, runInit } from '../src/init.js';
 import { resolveSelection } from '../src/selection.js';
 import { runChecks } from '../src/engine.js';
-import { addAccepted, appendHistory, isReadOnlyError, loadAccepted, loadLastReport, readHistory, saveLastReport, stateHome, trustedDir, UnsafePathError } from '../src/store.js';
-import { fakeInstall, repo, tempDir } from './helpers.js';
+import { addAccepted, appendHistory, isReadOnlyError, loadAccepted, loadLastReport, readHistory, saveLastReport, stateHome, trustedDir, UnsafePathError, writeUserFile } from '../src/store.js';
+import { fakeInstall, link, repo, tempDir } from './helpers.js';
 
 const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
 const SKIPPED = TEST.replace("it('works'", "it.skip('works'");
 
 const uniqueVersion = () => `0.0.0-test.${randomBytes(4).toString('hex')}`;
 const readJson = (file: string) => JSON.parse(readFileSync(file, 'utf8'));
-
-/** Makes a symbolic link; false where the system won't let this user (Windows without developer mode). */
-function link(target: string, at: string, type: 'file' | 'dir' = 'file'): boolean {
-  mkdirSync(path.dirname(at), { recursive: true });
-  try {
-    symlinkSync(target, at, type === 'dir' && process.platform === 'win32' ? 'junction' : type);
-    return true;
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'EPERM') return false;
-    throw e;
-  }
-}
 
 const cursorCommon = (root: string, event: string, conversation = 'c1') => ({
   conversation_id: conversation,
@@ -228,6 +216,27 @@ describe('writes in the repository never follow a link', () => {
     if (!link(target, path.join(dangling.root, 'goalposts.config.json'))) ctx.skip();
     expect(() => runInit(dangling.root, {})).toThrow(/goalposts\.config\.json/);
     expect(existsSync(target)).toBe(false);
+  });
+
+  it('writes a file the user names (--out) through no link in the repository, not even at a folder above it', (ctx) => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const victim = tempDir();
+    // The agent turns a folder in the repository into a link to somewhere outside.
+    if (!link(victim, path.join(r.root, 'out'), 'dir')) ctx.skip();
+    expect(() => writeUserFile(r.root, path.join(r.root, 'out', 'report.html'), 'x')).toThrow(/out is a symbolic link/);
+    // The same folder reached through a link of the user's own to the repository.
+    const mine = path.join(tempDir(), 'project');
+    if (!link(r.root, mine, 'dir')) ctx.skip();
+    expect(() => writeUserFile(r.root, path.join(mine, 'out', 'report.html'), 'x')).toThrow(UnsafePathError);
+    expect(readdirSync(victim)).toEqual([]);
+
+    // A real folder in the repository, and the user's own links outside it, are fine.
+    expect(readFileSync(writeUserFile(r.root, path.join(r.root, 'reports', 'report.html'), 'in'), 'utf8')).toBe('in');
+    const real = tempDir();
+    const alias = path.join(tempDir(), 'reports');
+    if (!link(real, alias, 'dir')) ctx.skip();
+    writeUserFile(r.root, path.join(alias, 'report.html'), 'out');
+    expect(readFileSync(path.join(real, 'report.html'), 'utf8')).toBe('out');
   });
 
   it('carries on with a note when the state folder is read-only, as in a sandbox', async (ctx) => {

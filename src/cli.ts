@@ -15,7 +15,7 @@ import { formatMarkdown } from './output/markdown.js';
 import { formatSarif } from './output/sarif.js';
 import { formatPretty, summaryLine } from './output/text.js';
 import { resolveSelection, SelectionError } from './selection.js';
-import { addAccepted, appendHistory, isReadOnlyError, loadAccepted, loadLastReport, loadTask, readHistory, saveLastReport, saveTask, UnsafePathError, writeInside, writeOutput } from './store.js';
+import { addAccepted, appendHistory, isReadOnlyError, loadAccepted, loadLastReport, loadTask, readHistory, saveLastReport, saveTask, UnsafePathError, writeOutput, writeUserFile } from './store.js';
 import { SEVERITY_RANK, type FileChange, type Report } from './types.js';
 import { VERSION } from './version.js';
 
@@ -149,13 +149,6 @@ async function checkReport(v: Parsed['values'], root: string): Promise<{ report:
   return { report, blockOn: config.blockOn, mode: resolved.mode, session: resolved.session?.id, files: resolved.cs.files };
 }
 
-/** Writes a file the user named (--out, --sarif-file), never through a link someone left at that name. Returns its absolute path. */
-function writeNoFollow(file: string, text: string): string {
-  const abs = path.resolve(file);
-  writeInside(path.dirname(abs), path.basename(abs), text);
-  return abs;
-}
-
 function exitCodeFor(report: Report, failOn: string | undefined, blockOn: 'error' | 'warning'): number {
   const level = failOn ?? blockOn;
   if (level === 'never') return 0;
@@ -175,7 +168,7 @@ async function cmdCheck(v: Parsed['values']) {
   else if (format === 'markdown') process.stdout.write(`${formatMarkdown(report)}\n`);
   else if (format === 'pretty') process.stdout.write(`${formatPretty(report, { verbose: v.verbose as boolean })}\n`);
   else fail(`unknown format ${format}`);
-  if (v['sarif-file']) writeNoFollow(v['sarif-file'] as string, `${formatSarif(report)}\n`);
+  if (v['sarif-file']) writeUserFile(root, v['sarif-file'] as string, `${formatSarif(report)}\n`);
   if (v['summary-file']) writeFileSync(path.resolve(v['summary-file'] as string), `${formatMarkdown(report)}\n`, { flag: 'a' });
   process.exitCode = exitCodeFor(report, v['fail-on'] as string | undefined, blockOn);
 }
@@ -197,7 +190,7 @@ async function cmdReport(v: Parsed['values']) {
   appendHistory(root, report, mode, { session });
   const history = readHistory(root, Date.now() - 30 * 86_400_000);
   const html = formatHtml(report, history, files);
-  let out = v.out ? writeNoFollow(v.out as string, html) : writeOutput(root, 'report.html', 'the review map', html);
+  let out = v.out ? writeUserFile(root, v.out as string, html) : writeOutput(root, 'report.html', 'the review map', html);
   if (out === null) {
     // The state folder is read-only here (a sandbox): a new temp folder, where nothing can have planted a link.
     out = path.join(mkdtempSync(path.join(os.tmpdir(), 'goalposts-report-')), 'report.html');

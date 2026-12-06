@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach } from 'vitest';
@@ -56,6 +56,18 @@ export function repo(files: Record<string, string>): Repo {
   git(root, ['config', 'user.name', 'test']);
   git(root, ['config', 'commit.gpgsign', 'false']);
   return new Repo(root).write(files).commit('base');
+}
+
+/** Makes a symbolic link (a junction for a folder on Windows); false where the system won't let this user. */
+export function link(target: string, at: string, type: 'file' | 'dir' = 'file'): boolean {
+  mkdirSync(path.dirname(at), { recursive: true });
+  try {
+    symlinkSync(target, at, type === 'dir' && process.platform === 'win32' ? 'junction' : type);
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'EPERM') return false;
+    throw e;
+  }
 }
 
 /** A folder removed after the test. */
