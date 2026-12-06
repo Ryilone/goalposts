@@ -1,6 +1,7 @@
 import { parse as parseJsonc } from 'jsonc-parser';
 import picomatch from 'picomatch';
 import { isPythonConfig } from './rules/pyConfig.js';
+import { stripBom } from './rules/types.js';
 import type { FileKind, Severity } from './types.js';
 
 export const CONFIG_FILE = 'goalposts.config.json';
@@ -92,7 +93,7 @@ function asStringArray(v: unknown): string[] | undefined {
 
 export function parseConfig(text: string, problems: string[]): Partial<Config> {
   const errors: { error: number; offset: number }[] = [];
-  const raw = parseJsonc(text, errors as never, { allowTrailingComma: true }) as Record<string, unknown> | undefined;
+  const raw = parseJsonc(stripBom(text), errors as never, { allowTrailingComma: true }) as Record<string, unknown> | undefined;
   if (errors.length || !raw || typeof raw !== 'object') {
     problems.push(`${CONFIG_FILE} is not valid JSON; using defaults`);
     return {};

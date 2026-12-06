@@ -33,7 +33,7 @@ function parseWorkflow(text: string | null): Workflow | null {
   if (text === null) return null;
   let doc: unknown;
   try {
-    doc = YAML.parse(text);
+    doc = YAML.parse(stripBom(text));
   } catch {
     return null;
   }

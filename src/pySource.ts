@@ -99,7 +99,30 @@ function headerColon(mask: string, from: number): number {
   return found;
 }
 
-export function parsePython(src: string): PyModule {
+/**
+ * Python ends a line at \n, \r\n or a lone \r, and skips a leading byte order mark. Git numbers
+ * lines by \n alone, so the text is normalized to \n and each of its lines is mapped back to the
+ * line git would give it: a lone \r starts a new line here but not in the diff.
+ */
+function normalize(source: string): { src: string; gitLine: number[] } {
+  const text = source.charCodeAt(0) === 0xfeff ? source.slice(1) : source;
+  const gitLine = [1];
+  let line = 1;
+  for (let k = 0; k < text.length; k++) {
+    const c = text[k];
+    if (c === '\n') gitLine.push(++line);
+    else if (c === '\r') {
+      if (text[k + 1] === '\n') {
+        gitLine.push(++line);
+        k++;
+      } else gitLine.push(line);
+    }
+  }
+  return { src: text.includes('\r') ? text.replace(/\r\n?/g, '\n') : text, gitLine };
+}
+
+export function parsePython(source: string): PyModule {
+  const { src, gitLine } = normalize(source);
   const n = src.length;
   const code = src.split('');
   const mask = src.split('');
@@ -184,10 +207,10 @@ export function parsePython(src: string): PyModule {
       i = scanString(i);
       continue;
     }
-    if (c === '\\' && (src[i + 1] === '\n' || (src[i + 1] === '\r' && src[i + 2] === '\n'))) {
+    if (c === '\\' && src[i + 1] === '\n') {
       code[i] = ' ';
       mask[i] = ' ';
-      i += src[i + 1] === '\r' ? 3 : 2;
+      i += 2;
       continue;
     }
     if (OPEN.includes(c)) depth++;
@@ -213,7 +236,7 @@ export function parsePython(src: string): PyModule {
       if (lineStarts[mid]! <= off) lo = mid;
       else hi = mid - 1;
     }
-    return lo + 1;
+    return gitLine[lo] ?? lo + 1;
   };
 
   const make = (start: number, end: number, indent: number, compound: boolean): PyStmt | null => {

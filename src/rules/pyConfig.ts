@@ -56,12 +56,21 @@ const HEADERS: Record<Tool, RegExp> = {
 
 const isObj = (v: unknown): v is Section => !!v && typeof v === 'object' && !Array.isArray(v);
 
+/** A value with its inline comment (a `#` or `;` after whitespace) cut off. Scanned by hand: a regex here was quadratic on long runs of spaces. */
+function iniValue(s: string): string {
+  for (let i = 1; i < s.length; i++) {
+    if ((s[i] === '#' || s[i] === ';') && /\s/.test(s[i - 1]!)) return s.slice(0, i).trim();
+  }
+  return s.trim();
+}
+
 /** INI as read by configparser: sections of keys, indented lines continue a value, `#` and `;` start comments. */
 export function parseIni(text: string): Map<string, Section> {
   const out = new Map<string, Section>();
   let section: Section | null = null;
   let key: string | null = null;
-  for (const raw of text.split(/\r?\n/)) {
+  // Python reads text files with universal newlines, so a lone \r ends a line too.
+  for (const raw of text.split(/\r\n?|\n/)) {
     if (/^\s*([#;]|$)/.test(raw)) continue;
     const header = /^\[([^\]]+)\]\s*$/.exec(raw);
     if (header) {
@@ -71,15 +80,15 @@ export function parseIni(text: string): Map<string, Section> {
       continue;
     }
     if (!section) continue;
-    const value = (s: string) => s.replace(/\s+[#;].*$/, '').trim();
     if (/^\s/.test(raw) && key) {
-      section[key] = `${section[key] as string}\n${value(raw)}`.trim();
+      section[key] = `${section[key] as string}\n${iniValue(raw)}`.trim();
       continue;
     }
-    const kv = /^([^=:]+?)\s*[=:]\s*(.*)$/.exec(raw);
-    if (kv) {
-      key = kv[1]!.trim().toLowerCase().replace(/-/g, '_');
-      section[key] = value(kv[2]!);
+    // `key = value` or `key: value`, split at the first = or :.
+    const at = raw.search(/[=:]/);
+    if (at > 0 && raw.slice(0, at).trim()) {
+      key = raw.slice(0, at).trim().toLowerCase().replace(/-/g, '_');
+      section[key] = iniValue(raw.slice(at + 1).trimStart());
     }
   }
   return out;
@@ -193,7 +202,13 @@ const TEST_DIR = /^(tests?|testing|conftest\.py|migrations)$/;
  */
 function benignPath(value: string, also: RegExp | null = null): boolean {
   let v = value.trim().replace(/^\^/, '').replace(/\$$/, '').replace(/\\\./g, '.');
-  v = v.replace(/^(\.\/)+/, '').replace(/^(\*\*\/)+/, '').replace(/(\/\*\*|\/\*|\/)+$/, '');
+  v = v.replace(/^(\.\/)+/, '').replace(/^(\*\*\/)+/, '');
+  // Trailing `/`, `/*` and `/**`, trimmed by hand: an unanchored regex for them was quadratic on a run of slashes.
+  let end = v.length;
+  while (end > 0 && (v[end - 1] === '/' || (v[end - 1] === '*' && /\/\*{1,2}$/.test(v.slice(Math.max(0, end - 3), end))))) {
+    end = v[end - 1] === '/' ? end - 1 : v.lastIndexOf('/', end - 1);
+  }
+  v = v.slice(0, end);
   if (!v) return false;
   const segments = v.split('/');
   if (segments.some((s) => s === '..' || s === '' || (/[*?[\]{}()|+\\]/.test(s) && !/^\*\.egg-info$/.test(s)))) return false;
@@ -224,15 +239,34 @@ interface Emit {
   header: RegExp;
 }
 
+/**
+ * Whether a line sets `key` (`key =`, `"key":`), where an underscore in the key may be written as a
+ * dash. Compared by hand: the key comes from the file, and a regex built from a long one was
+ * too large to compile.
+ */
+function setsKey(line: string, key: string, dashes: boolean): boolean {
+  let i = 0;
+  while (line[i] === ' ' || line[i] === '\t') i++;
+  if (line[i] === '"' || line[i] === "'") i++;
+  if (line.length - i < key.length) return false;
+  for (let k = 0; k < key.length; k++) {
+    const c = line[i + k];
+    if (c !== key[k] && !(dashes && key[k] === '_' && c === '-')) return false;
+  }
+  let j = i + key.length;
+  if (line[j] === '"' || line[j] === "'") j++;
+  while (line[j] === ' ' || line[j] === '\t') j++;
+  return line[j] === '=' || line[j] === ':';
+}
+
 function lineOf(e: Emit, needle: string): number {
   if (!e.text || e.side) return 1;
   const start = Math.max(0, e.text.search(e.header));
-  const esc = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const variants = [esc, esc.replace(/_/g, '[-_]')];
-  for (const v of variants) {
-    const re = new RegExp(`^[ \\t]*["']?${v}["']?[ \\t]*[=:]`, 'm');
-    const idx = e.text.slice(start).search(re);
-    if (idx >= 0) return e.text.slice(0, start + idx).split('\n').length;
+  const first = e.text.slice(0, start).split('\n').length;
+  const lines = e.text.slice(start).split('\n');
+  for (const dashes of [false, true]) {
+    const k = lines.findIndex((l) => setsKey(l, needle, dashes));
+    if (k >= 0) return first + k;
   }
   const idx = e.text.indexOf(needle, start);
   return idx >= 0 ? e.text.slice(0, idx).split('\n').length : 1;
@@ -477,10 +511,12 @@ function perFileMap(...vals: unknown[]): Map<string, string[]> {
   for (const v of vals) {
     if (isObj(v)) for (const [glob, codes] of Object.entries(v)) add(glob, list(codes));
     else if (typeof v === 'string') {
-      // flake8: one `glob: codes` per line
+      // flake8: one `glob: codes` per line, split at the first colon
       for (const line of v.split('\n')) {
-        const m = /^\s*([^:]+?)\s*:\s*(.+)$/.exec(line);
-        if (m) add(m[1]!, list(m[2]));
+        const at = line.indexOf(':');
+        const glob = at > 0 ? line.slice(0, at).trim() : '';
+        const codes = at > 0 ? line.slice(at + 1).trim() : '';
+        if (glob && codes) add(glob, list(codes));
       }
     }
   }

@@ -102,7 +102,8 @@ function ruleEntries(s: Shape, prefix = ''): Map<string, number> {
   const out = new Map<string, number>();
   for (const [k, v] of s.values) {
     if (prefix && !k.startsWith(prefix)) continue;
-    const m = /(?:^|\.)rules(@[^.]*)?\.(.+)$/.exec(k.slice(prefix.length));
+    // [\s\S] rather than `.`: a key holding a newline made `.+$` retry from every `.rules` in it.
+    const m = /(?:^|\.)rules(@[^.]*)?\.([\s\S]+)$/.exec(k.slice(prefix.length));
     if (!m) continue;
     const name = m[2]!.replace(/\.level$/, '').replace(/\[\d+\]$/, '');
     if (/\.options(\.|$)/.test(name) || /\[\d+\]\./.test(name)) continue;
@@ -277,8 +278,9 @@ const WEAKENERS: Array<[RegExp, string]> = [
 ];
 
 function steps(cmd: string): string[] {
+  // Split first and trim after: `\s*` on both sides of the separator made the split quadratic on long runs of spaces.
   return cmd
-    .split(/\s*(?:&&|\|\||;|\n)\s*/)
+    .split(/&&|\|\||;|\n/)
     .map((s) => s.trim().replace(/\s+/g, ' '))
     .filter(Boolean);
 }
