@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { CONFIG_FILE } from './config.js';
 import { gitDir } from './git.js';
+import { VERSION } from './version.js';
 
 export interface InitOptions {
   claude?: boolean;
@@ -208,15 +209,24 @@ function installGitHook(root: string, cmd: string, steps: InitStep[]) {
   steps.push({ what: 'pre-commit hook', path: '.git/hooks/pre-commit', status: 'created' });
 }
 
-const WORKFLOW = `name: goalposts
+/**
+ * The pull request gate. It runs on pull_request_target, so GitHub takes this file from the base
+ * branch and a pull request can't edit the check that judges it. goalposts is installed, pinned,
+ * before the pull request is checked out, and it only reads the pull request's commits as data.
+ */
+export function workflowFor(version: string): string {
+  return `name: goalposts
 
 # Fails a pull request that weakens tests or checks, unless a person with write access approved
 # the pull request at its current commit. Bots and the pull request's author don't count, and any
-# new push needs a new approval.
+# new push needs a new approval. After approving, re-run this check.
+#
+# pull_request_target runs this file as it is on the base branch, so a pull request can't change
+# the check that judges it. goalposts is installed before the pull request is checked out and only
+# reads its commits; nothing from the pull request is installed or run. Don't add steps that run
+# the pull request's code (npm install, its scripts, its tests) to this workflow.
 on:
-  pull_request:
-  pull_request_review:
-    types: [submitted, dismissed]
+  pull_request_target:
 
 permissions:
   contents: read
@@ -227,30 +237,45 @@ jobs:
   goalposts:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Install goalposts
+        working-directory: \${{ runner.temp }}
+        run: npm install --global --ignore-scripts --userconfig /dev/null --registry https://registry.npmjs.org/ goalposts@${version}
+      - uses: actions/checkout@v4
+        with:
+          ref: \${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
       - name: Check for weakened tests and checks
         env:
-          BASE_REF: \${{ github.event.pull_request.base.ref }}
+          BASE_SHA: \${{ github.event.pull_request.base.sha }}
         run: >-
-          npx --yes goalposts@latest check
-          --base "origin/$BASE_REF"
+          goalposts check
+          --base "$BASE_SHA"
           --format json
           --fail-on never
-          --sarif-file goalposts.sarif
+          --sarif-file "$RUNNER_TEMP/goalposts.sarif"
           --summary-file "$GITHUB_STEP_SUMMARY"
-          > goalposts.json
+          > "$RUNNER_TEMP/goalposts.json"
       - name: Upload findings to code scanning
         if: always()
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: goalposts.sarif
-          category: goalposts
+        continue-on-error: true
+        working-directory: \${{ runner.temp }}
+        env:
+          GH_TOKEN: \${{ github.token }}
+          REPO: \${{ github.repository }}
+          PR: \${{ github.event.pull_request.number }}
+          HEAD_SHA: \${{ github.event.pull_request.head.sha }}
+        # Sent to the pull request's own ref, so findings never land on the base branch.
+        run: |
+          [ -s goalposts.sarif ] || exit 0
+          gzip -c goalposts.sarif | base64 -w0 > goalposts.sarif.b64
+          gh api "repos/$REPO/code-scanning/sarifs" --silent \\
+            -f commit_sha="$HEAD_SHA" -f ref="refs/pull/$PR/head" -f tool_name=goalposts -F sarif=@goalposts.sarif.b64
       - name: Pass only if nothing was weakened, or a person approved this commit
+        working-directory: \${{ runner.temp }}
         env:
           GH_TOKEN: \${{ github.token }}
           REPO: \${{ github.repository }}
@@ -276,9 +301,10 @@ jobs:
               exit 0;;
             esac
           done
-          echo "::error title=goalposts::This pull request weakens tests or checks. Fix them, or have a person with write access approve the pull request at this commit."
+          echo "::error title=goalposts::This pull request weakens tests or checks. Fix them, or have a person with write access approve the pull request at this commit, then re-run this check."
           exit 1
 `;
+}
 
 function installAction(root: string, steps: InitStep[]) {
   const rel = '.github/workflows/goalposts.yml';
@@ -288,7 +314,7 @@ function installAction(root: string, steps: InitStep[]) {
     return;
   }
   mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(file, WORKFLOW);
+  writeFileSync(file, workflowFor(VERSION));
   steps.push({ what: 'GitHub Action', path: rel, status: 'created' });
 }
 

@@ -149,6 +149,15 @@ export function readBlob(root: string, tree: string, filePath: string): BlobRead
   return { text: buf.toString('utf8'), binary: false };
 }
 
+/** The commit both revisions grew from, or null when either isn't a commit or history is missing. */
+export function mergeBase(root: string, a: string, b: string): string | null {
+  const commit = (rev: string) => git(root, ['rev-parse', '--verify', '--quiet', `${rev}^{commit}`], { allowFail: true }).trim() || null;
+  const ca = commit(a);
+  const cb = commit(b);
+  if (!ca || !cb) return null;
+  return git(root, ['merge-base', ca, cb], { allowFail: true }).trim() || null;
+}
+
 export function headCommit(root: string): string | null {
   return git(root, ['rev-parse', '--verify', '--quiet', 'HEAD'], { allowFail: true }).trim() || null;
 }

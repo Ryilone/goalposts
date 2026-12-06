@@ -163,7 +163,9 @@ Sometimes a check really should change. A person runs `goalposts accept <id> --r
 
 With `--shared` the entry also goes to `goalposts.accepted.json`, which you commit and review like any other file. Like the config, that file is read from the version before the change, so an entry counts from the next change on and an agent can't accept its own findings by editing it. Adding entries to it is an error, so the pre-commit hook and CI make a person look at it.
 
-In a pull request, the GitHub Action from `init --github-action` is the way to accept. Its goalposts job fails while a check is weakened, until a person with write access approves the pull request at its current commit. Bots and the pull request's author don't count, and a new push needs a new approval. With branch protection requiring the job, a weakened check can't merge without a person signing off on that exact code.
+In a pull request, the GitHub Action from `init --github-action` is the way to accept. Its goalposts job fails while a check is weakened, until a person with write access approves the pull request at its current commit and re-runs the job. Bots and the pull request's author don't count, and a new push needs a new approval. With branch protection requiring the job, a weakened check can't merge without a person signing off on that exact code.
+
+The workflow runs on `pull_request_target`, so GitHub uses the copy on the base branch and a pull request can't edit the check that judges it. It installs a pinned goalposts before checking out the pull request, and only reads the pull request's commits. Don't add steps that build or run the pull request's code to it. Findings go to code scanning on the pull request's own ref. To keep a pull request from adding a different workflow with a job of the same name, have [code owners](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners) review changes to `.github/workflows/`.
 
 ## Where state lives
 

@@ -1,4 +1,4 @@
-import { headCommit, resolveTree, shortId, snapshotWorktree, stagedTree } from './git.js';
+import { headCommit, mergeBase, resolveTree, shortId, snapshotWorktree, stagedTree } from './git.js';
 import { buildChangeSet } from './changeset.js';
 import { latestSession, loadSession, type Session } from './store.js';
 import type { ChangeSet } from './types.js';
@@ -40,9 +40,18 @@ export function resolveSelection(root: string, sel: Selection): Resolved {
     return { mode: 'staged', cs: buildChangeSet({ root, baseTree: base, headTree: stagedTree(root), baseLabel: commit ? `HEAD (${shortId(commit)})` : 'empty repository', headLabel: 'staged changes' }) };
   }
   const baseRev = sel.base ?? 'HEAD';
-  const baseTree = resolveTree(root, baseRev);
+  let baseTree = resolveTree(root, baseRev);
   const commit = baseRev === 'HEAD' ? headCommit(root) : null;
-  const baseLabel = baseRev === 'HEAD' ? (commit ? `HEAD (${shortId(commit)})` : 'empty repository') : headLabelFor(baseRev);
+  let baseLabel = baseRev === 'HEAD' ? (commit ? `HEAD (${shortId(commit)})` : 'empty repository') : headLabelFor(baseRev);
+  // Like a pull request's "Files changed": compare with where the branches split, so work that
+  // landed on the base branch afterwards doesn't read as removed here.
+  if (sel.base) {
+    const fork = mergeBase(root, sel.base, sel.head ?? 'HEAD');
+    if (fork && resolveTree(root, fork) !== baseTree) {
+      baseTree = resolveTree(root, fork);
+      baseLabel = `${baseRev} (branched at ${shortId(fork)})`;
+    }
+  }
   if (sel.head) {
     return { mode: 'range', cs: buildChangeSet({ root, baseTree, headTree: resolveTree(root, sel.head), baseLabel, headLabel: headLabelFor(sel.head) }) };
   }
