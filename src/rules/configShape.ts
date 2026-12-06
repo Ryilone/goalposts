@@ -95,12 +95,15 @@ function literal(expr: ts.Expression): Leaf | undefined {
  * ESLint flat-config `rules` objects are keyed by their sibling `files` glob, when there is one.
  */
 export function shapeFromScript(fileName: string, text: string): Shape {
-  let sf: ts.SourceFile;
   try {
-    sf = parseSource(fileName, text);
+    return walkScript(parseSource(fileName, text));
   } catch {
+    // The parser and the walk both recurse, so input nested deep enough overflows the stack.
     return emptyShape(false);
   }
+}
+
+function walkScript(sf: ts.SourceFile): Shape {
   const shape = emptyShape(true);
 
   const objectContext = (obj: ts.ObjectLiteralExpression): string => {

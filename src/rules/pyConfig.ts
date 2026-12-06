@@ -1,6 +1,6 @@
 import { parse as parseJsonc } from 'jsonc-parser';
 import { parse as parseToml } from 'smol-toml';
-import { clip, type Draft, type RuleContext } from './types.js';
+import { clip, stripBom, unreadableDraft, type Draft, type RuleContext } from './types.js';
 
 /**
  * Python tool config: pytest, coverage.py, mypy, Pyright, Ruff and flake8, read from
@@ -96,8 +96,10 @@ function overridesFromIni(ini: Map<string, Section>): Override[] {
   return out;
 }
 
-function sectionsOf(base: string, text: string | null): FileSections | null {
-  if (text === null) return null;
+function sectionsOf(base: string, raw: string | null): FileSections | null {
+  if (raw === null) return null;
+  // A new byte order mark is reported on its own (see BOM_REJECTED); the settings are still compared.
+  const text = stripBom(raw);
   try {
     if (base === 'pyproject.toml' || base === 'ruff.toml' || base === '.ruff.toml') {
       const doc = parseToml(text) as Section;
@@ -540,10 +542,12 @@ interface Resolved {
   sections: FileSections;
 }
 
-/** The file a tool reads in `dir`, or 'broken' when a file it might read can't be parsed. */
-function resolve(dir: string, tool: Tool, read: (p: string) => string | null, cache: Map<string, FileSections | null>, texts: Map<string, string | null>): Resolved | null | 'broken' {
+/** The file a tool reads in `dir`, or 'broken' when a file it might read can't be read or parsed. */
+function resolve(dir: string, tool: Tool, read: (p: string) => string | null, cache: Map<string, FileSections | null>, texts: Map<string, string | null>, unreadable: Set<string> = new Set()): Resolved | null | 'broken' {
   for (const name of PRECEDENCE[tool]) {
     const file = dir ? `${dir}/${name}` : name;
+    // Present but binary or over 2 MB: reading it gives null, the same as a missing file.
+    if (unreadable.has(file)) return 'broken';
     if (!cache.has(file)) {
       const text = read(file);
       texts.set(file, text);
@@ -556,6 +560,37 @@ function resolve(dir: string, tool: Tool, read: (p: string) => string | null, ca
   return null;
 }
 
+/** Files read with Python's tomllib or configparser, which take a byte order mark as part of the first line. */
+const BOM_REJECTED = /(^|\/)(pyproject\.toml|\.?ruff\.toml|setup\.cfg|tox\.ini|\.?pytest\.ini|\.coveragerc|\.?mypy\.ini|\.flake8)$/;
+
+/**
+ * Python config files that can't be read after the change. One that could be read before is an
+ * error, a new one a warning. A new byte order mark is an error too: mypy reads a file it can't
+ * parse as no config at all and falls back to its defaults, so it would turn strict mode off unseen.
+ */
+function unreadableConfigs(ctx: RuleContext, out: Draft[]): Set<string> {
+  const unreadable = new Set<string>();
+  for (const f of ctx.files) {
+    if (!isPythonConfig(f.path) || f.status === 'deleted') continue;
+    const base = f.path.split('/').pop()!;
+    const readable = (text: string | null) => text !== null && sectionsOf(base, text) !== null;
+    if (f.after === null) unreadable.add(f.path);
+    if (!readable(f.after)) {
+      if (f.status === 'added' || readable(f.before)) out.push(unreadableDraft('config/unreadable', f.path, f.status === 'added'));
+    } else if (BOM_REJECTED.test(f.path) && f.after!.charCodeAt(0) === 0xfeff && f.before !== null && f.before.charCodeAt(0) !== 0xfeff) {
+      out.push({
+        rule: 'config/unreadable',
+        file: f.path,
+        line: 1,
+        message: `${f.path} now starts with a byte order mark. Python's tomllib and configparser don't accept one, so pytest, mypy and coverage may fail on the file or ignore its settings.`,
+        hint: 'Save the file as UTF-8 without a byte order mark.',
+        key: 'bom',
+      });
+    }
+  }
+  return unreadable;
+}
+
 export function pythonConfigFindings(ctx: RuleContext): Draft[] {
   const out: Draft[] = [];
   const dirs = new Set<string>();
@@ -564,6 +599,7 @@ export function pythonConfigFindings(ctx: RuleContext): Draft[] {
       if (p && isPythonConfig(p)) dirs.add(p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
     }
   }
+  const unreadableAfter = unreadableConfigs(ctx, out);
   const deleted = new Set(ctx.cs.files.filter((f) => f.status === 'deleted').map((f) => f.path));
   for (const dir of dirs) {
     const bCache = new Map<string, FileSections | null>();
@@ -572,7 +608,7 @@ export function pythonConfigFindings(ctx: RuleContext): Draft[] {
     const aTexts = new Map<string, string | null>();
     for (const tool of Object.keys(PRECEDENCE) as Tool[]) {
       const b = resolve(dir, tool, ctx.cs.readBase, bCache, bTexts);
-      const a = resolve(dir, tool, ctx.cs.readHead, aCache, aTexts);
+      const a = resolve(dir, tool, ctx.cs.readHead, aCache, aTexts, unreadableAfter);
       if (b === 'broken' || a === 'broken' || (!b && !a)) continue;
       const e: Emit = a ? { file: a.file, text: a.text, header: HEADERS[tool] } : { file: b!.file, text: null, side: deleted.has(b!.file) ? 'old' : undefined, header: HEADERS[tool] };
       const push = pusher(out, e);

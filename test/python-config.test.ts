@@ -177,9 +177,9 @@ describe('Ruff and flake8', () => {
 });
 
 describe('python config edge cases', () => {
-  it('skips a pyproject.toml that does not parse', async () => {
+  it('fails a pyproject.toml that no longer parses instead of comparing it', async () => {
     const report = await repo({ 'pyproject.toml': '[tool.coverage.report]\nfail_under = 90\n' }).write({ 'pyproject.toml': '[tool.coverage.report\nfail_under = 10\n' }).check();
-    expect(report.findings).toEqual([]);
+    expect(msgs(report)).toEqual([['config/unreadable', 'error', "pyproject.toml can no longer be read (binary, over 2 MB, or doesn't parse), so goalposts can't check it."]]);
   });
   it('reads config in a subfolder', async () => {
     const report = await repo({ 'pkg/pyproject.toml': '[tool.coverage.report]\nfail_under = 90\n' }).write({ 'pkg/pyproject.toml': '[tool.coverage.report]\nfail_under = 50\n' }).check();
