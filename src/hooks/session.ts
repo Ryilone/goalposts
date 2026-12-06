@@ -150,17 +150,26 @@ export async function checkStop(ref: SessionRef, mode: string): Promise<StopResu
   const { report, config } = await runChecks(cs, { task: loadTask(root), accepted: loadAccepted(root, cs.readBase) });
   saveLastReport(root, report);
   const blockers = blocking(report, config);
-  const canBlock = blockers.length > 0 && session.blocks < config.maxBlocksPerSession;
+  // Sent back and changed nothing: the agent has made its case, so sending it back again only
+  // repeats the same answer. The user hears about it instead.
+  const unchanged = blockers.length > 0 && session.blocks > 0 && session.lastBlockedTree === head;
+  const canBlock = blockers.length > 0 && !unchanged && session.blocks < config.maxBlocksPerSession;
   appendHistory(root, report, mode, { session: session.id, blocked: canBlock });
   if (canBlock) {
     session.blocks += 1;
+    session.lastBlockedTree = head;
     return done({ text: formatForAgent(blockers, report, { attempt: session.blocks, max: config.maxBlocksPerSession }), max: config.maxBlocksPerSession });
+  }
+  if (unchanged) {
+    notes.push(`goalposts: the agent was sent back about ${blockers.length === 1 ? 'a weakened check' : `${blockers.length} weakened checks`} and left ${blockers.length === 1 ? 'it' : 'them'} as ${blockers.length === 1 ? 'it was' : 'they were'}; its last message should say why. Run \`goalposts report --session\` to review, and \`goalposts accept <id>\` if the change is intended.`);
+    return done();
   }
   if (blockers.length) {
     notes.push(`goalposts: ${blockers.length} weakened check${blockers.length === 1 ? '' : 's'} still in this session after ${session.blocks} attempt${session.blocks === 1 ? '' : 's'}. Run \`goalposts report --session\` to review.`);
     return done();
   }
   session.blocks = 0;
+  session.lastBlockedTree = undefined;
   const warnings = report.counts.warning;
   if (warnings) notes.push(`goalposts: ${warnings} warning${warnings === 1 ? '' : 's'} in this session's changes. Run \`goalposts report --session\` to review.`);
   return done();

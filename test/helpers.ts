@@ -11,6 +11,9 @@ const made: string[] = [];
 
 // Trusted state goes to a per-run folder, never the real ~/.local/state.
 process.env.GOALPOSTS_STATE_HOME ??= mkdtempSync(path.join(tmpdir(), 'goalposts-state-'));
+// Hooks fall back to these when the payload has no usable folder; a test run inside an agent must not inherit them.
+delete process.env.CLAUDE_PROJECT_DIR;
+delete process.env.CURSOR_PROJECT_DIR;
 afterEach(() => {
   while (made.length) rmSync(made.pop()!, { recursive: true, force: true });
 });

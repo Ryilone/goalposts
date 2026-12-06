@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import * as claude from '../src/hooks/claude.js';
 import * as codex from '../src/hooks/codex.js';
 import * as cursor from '../src/hooks/cursor.js';
@@ -43,7 +43,11 @@ describe('Cursor hooks', () => {
     r.write({ 'a.test.ts': SKIPPED });
 
     const outs = [];
-    for (let i = 0; i < 4; i++) outs.push(await stop(r.root, { loop_count: i }));
+    // The agent keeps changing something, so each stop is a new attempt.
+    for (let i = 0; i < 4; i++) {
+      outs.push(await stop(r.root, { loop_count: i }));
+      r.write({ 'notes.md': `${i}\n` });
+    }
     const follow = outs.map((o) => (o ? JSON.parse(o).followup_message : undefined));
     expect(follow[0]).toContain('is now skipped');
     expect(follow[0]).toContain('only the user can accept a finding');
@@ -105,7 +109,13 @@ describe('Cursor hooks', () => {
   });
 
   it('stays quiet outside a git repository', async () => {
-    expect(await cursor.stop(JSON.stringify({ ...cursorCommon('/', 'stop'), status: 'completed', loop_count: 0 }))).toBe('');
+    // Cursor runs hooks from the project folder, so the current folder is a fallback; here it is not a repo.
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue('/');
+    try {
+      expect(await cursor.stop(JSON.stringify({ ...cursorCommon('/', 'stop'), status: 'completed', loop_count: 0 }))).toBe('');
+    } finally {
+      cwd.mockRestore();
+    }
   });
 });
 
@@ -115,10 +125,26 @@ describe('Claude Code hooks run by Cursor', () => {
   it('step aside when the repo also has the goalposts Cursor hooks', async () => {
     const r = repo({ 'a.test.ts': TEST });
     runInit(r.root, { claude: true, cursor: true, command: 'goalposts' });
+    r.commit('hooks');
     r.write({ 'a.test.ts': SKIPPED });
     expect(await claude.stop(cursorStop(r.root))).toBe('');
     // Claude Code itself is unaffected.
     expect(JSON.parse(await claude.stop(JSON.stringify({ session_id: 'cc', cwd: r.root }))).decision).toBe('block');
+  });
+
+  it('do not step aside for a Cursor hook that is uncommitted, edited or under the wrong event', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    // Only in the working tree: the agent could have written it.
+    r.write({ '.cursor/hooks.json': JSON.stringify({ version: 1, hooks: { stop: [{ command: 'goalposts hook cursor-stop' }] } }), 'a.test.ts': SKIPPED });
+    expect(JSON.parse(await claude.stop(cursorStop(r.root))).decision).toBe('block');
+    // Committed, but under an event Cursor won't run at stop.
+    r.write({ '.cursor/hooks.json': JSON.stringify({ version: 1, hooks: { beforeSubmitPrompt: [{ command: 'goalposts hook cursor-stop' }] } }), 'a.test.ts': TEST }).commit('misplaced');
+    r.write({ 'a.test.ts': SKIPPED });
+    expect(JSON.parse(await claude.stop(cursorStop(r.root))).decision).toBe('block');
+    // Committed correctly, then removed in the working tree.
+    r.write({ '.cursor/hooks.json': JSON.stringify({ version: 1, hooks: { stop: [{ command: 'goalposts hook cursor-stop' }] } }), 'a.test.ts': TEST }).commit('right');
+    r.write({ '.cursor/hooks.json': JSON.stringify({ version: 1, hooks: { stop: [{ command: 'echo hook cursor-stop' }] } }), 'a.test.ts': SKIPPED });
+    expect(JSON.parse(await claude.stop(cursorStop(r.root))).decision).toBe('block');
   });
 
   it('still check when the Cursor hooks are not installed', async () => {
@@ -209,7 +235,10 @@ describe('Codex hooks', () => {
     r.write({ 'a.test.ts': SKIPPED });
 
     const outs = [];
-    for (let i = 0; i < 4; i++) outs.push(JSON.parse(await stop(r.root, i > 0)));
+    for (let i = 0; i < 4; i++) {
+      outs.push(JSON.parse(await stop(r.root, i > 0)));
+      r.write({ 'notes.md': `${i}\n` });
+    }
     for (const o of outs) expect(Object.keys(o).every((k) => STOP_KEYS.includes(k))).toBe(true);
     expect(outs.slice(0, 3).map((o) => o.decision)).toEqual(['block', 'block', 'block']);
     expect(outs[0].reason).toContain('is now skipped');
@@ -306,6 +335,15 @@ describe('guard on Codex hooks', () => {
     r.write({ '.codex/config.toml': 'model = "gpt-5"\n\n[features]\nhooks = false\n' });
     const messages = only(await r.check(), 'config/guard-tampered').map((f) => f.message);
     expect(messages).toEqual(['Turned off hooks in .codex/config.toml, which stops every Codex hook including goalposts.', 'Removed the goalposts hook from .codex/config.toml.']);
+  });
+
+  it('reads config.toml as TOML, so an inline table or quoted key still counts', async () => {
+    for (const off of ['features = { hooks = false }\n', '[features]\n"hooks" = false\n', '[features]\ncodex_hooks = false\n']) {
+      const report = await repo({ '.codex/config.toml': 'model = "gpt-5"\n' }).write({ '.codex/config.toml': `model = "gpt-5"\n${off}` }).check();
+      expect(only(report, 'config/guard-tampered').map((f) => f.key ?? f.message)).toHaveLength(1);
+    }
+    const broken = await repo({ '.codex/config.toml': 'model = "gpt-5"\n' }).write({ '.codex/config.toml': 'model = "gpt-5\n[features\n' }).check();
+    expect(only(broken, 'config/guard-tampered')[0]?.message).toContain('no longer valid TOML');
   });
 
   it('treats the Codex hook files as protected', async () => {

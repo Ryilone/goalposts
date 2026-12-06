@@ -180,7 +180,26 @@ function list(v: unknown, sep: RegExp = /[\s,]+/): string[] {
 const added = (before: string[], after: string[]) => after.filter((x) => !before.includes(x));
 const removed = (before: string[], after: string[]) => before.filter((x) => !after.includes(x));
 
-const BENIGN_PATH = /(^|[/*])(\.?venv|env|\.tox|\.nox|node_modules|site-packages|build|dist|\.git|__pycache__|\.eggs|[\w*]*\.egg-info|\.mypy_cache|\.ruff_cache|\.pytest_cache|htmlcov|docs?)([/*]|$)/;
+const BENIGN_DIR = /^(\.?venv|env|\.tox|\.nox|node_modules|site-packages|build|dist|\.git|__pycache__|\.eggs|[\w-]*\.egg-info|\*\.egg-info|\.mypy_cache|\.ruff_cache|\.pytest_cache|htmlcov|docs?)$/;
+const TEST_DIR = /^(tests?|testing|conftest\.py|migrations)$/;
+
+/**
+ * Whether an excluded path or pattern only covers tool output, environments or docs. The whole
+ * value has to be a plain path, with no `..`, wildcards (besides a leading `**\/`) or regex
+ * alternation, and one of its folders has to be one of those names. `build|tests`, `*` and
+ * `build/../tests` are not harmless.
+ */
+function benignPath(value: string, also: RegExp | null = null): boolean {
+  let v = value.trim().replace(/^\^/, '').replace(/\$$/, '').replace(/\\\./g, '.');
+  v = v.replace(/^(\.\/)+/, '').replace(/^(\*\*\/)+/, '').replace(/(\/\*\*|\/\*|\/)+$/, '');
+  if (!v) return false;
+  const segments = v.split('/');
+  if (segments.some((s) => s === '..' || s === '' || (/[*?[\]{}()|+\\]/.test(s) && !/^\*\.egg-info$/.test(s)))) return false;
+  return segments.some((s) => BENIGN_DIR.test(s) || (also?.test(s) ?? false));
+}
+
+/** pytest's own default norecursedirs, which are fine to list again. */
+const PYTEST_NORECURSE = new Set(['*.egg', '.*', '_darcs', 'build', 'CVS', 'dist', 'node_modules', 'venv', '{arch}']);
 
 // ---------------------------------------------------------------- reporting
 
@@ -246,7 +265,7 @@ function checkPytest(b: Section | undefined, a: Section | undefined, e: Emit, pu
     const at = value || flag;
     if (flag === '-k' || flag === '-m') push({ rule: 'config/test-config-weakened', at, message: `pytest now only runs tests matching ${flag} "${value}" (${where}).`, hint: 'Remove the filter and make the filtered-out tests pass.', key: `addopts:${flag}:${value}` });
     else if (flag === '--deselect') push({ rule: 'config/test-config-weakened', at, message: `Test ${value} is no longer run (--deselect in ${where}).`, hint: 'Remove the --deselect and make the test pass.', key: `addopts:deselect:${value}` });
-    else if ((flag === '--ignore' || flag === '--ignore-glob') && !BENIGN_PATH.test(value)) push({ rule: 'config/test-config-weakened', at, message: `Tests in "${value}" are no longer collected (${flag} in ${where}).`, hint: 'Remove the ignore and make those tests pass.', key: `addopts:ignore:${value}` });
+    else if ((flag === '--ignore' || flag === '--ignore-glob') && !benignPath(value)) push({ rule: 'config/test-config-weakened', at, message: `Tests in "${value}" are no longer collected (${flag} in ${where}).`, hint: 'Remove the ignore and make those tests pass.', key: `addopts:ignore:${value}` });
     else if (flag === '-p' && /^no:/.test(value) && value !== 'no:cacheprovider') push({ rule: 'config/test-config-weakened', severity: 'warning', at, message: `Turned off the pytest plugin ${value.slice(3)} (${where}).`, key: `addopts:plugin:${value}` });
     else if (flag === '--continue-on-collection-errors') push({ rule: 'config/test-config-weakened', at, message: `pytest now passes a run where test files fail to import (--continue-on-collection-errors in ${where}).`, hint: 'Remove the flag and fix the import errors.', key: 'addopts:collection-errors' });
     else if (flag === '--no-cov') push({ rule: 'config/test-config-weakened', severity: 'warning', at, message: `Turned off coverage with --no-cov (${where}).`, key: 'addopts:no-cov' });
@@ -272,7 +291,7 @@ function checkPytest(b: Section | undefined, a: Section | undefined, e: Emit, pu
     for (const p of removed(list(b?.[k]), list(a?.[k]))) push({ rule: 'config/test-config-weakened', severity: 'warning', at: k, message: `pytest no longer collects ${k.slice(7)} matching "${p}" (${k} in ${e.file}).`, key: `${k}:${p}` });
   }
   for (const p of added(list(b?.norecursedirs), list(a?.norecursedirs))) {
-    if (!BENIGN_PATH.test(p) && !/^[.*]/.test(p)) push({ rule: 'config/test-config-weakened', severity: 'warning', at: p, message: `pytest no longer looks for tests in "${p}" (norecursedirs in ${e.file}).`, key: `norecursedirs:${p}` });
+    if (!PYTEST_NORECURSE.has(p) && !benignPath(p)) push({ rule: 'config/test-config-weakened', severity: 'warning', at: p, message: `pytest no longer looks for tests in "${p}" (norecursedirs in ${e.file}).`, key: `norecursedirs:${p}` });
   }
   for (const k of ['strict', 'strict_config', 'strict_markers', 'strict_xfail', 'xfail_strict', 'strict_parametrization_ids']) {
     if (bool(b?.[k]) !== true || bool(a?.[k]) === true) continue;
@@ -305,7 +324,7 @@ function checkCoverage(b: FileSections['coverage'], a: FileSections['coverage'],
   if (!a) return;
   for (const sec of ['run', 'report'] as const) {
     for (const p of added(list(b[sec].omit, /[\n,]+/), list(a[sec].omit, /[\n,]+/))) {
-      if (BENIGN_PATH.test(p) || /(^|[/*])(tests?|testing|conftest\.py|migrations)([/*]|$)/.test(p)) continue;
+      if (benignPath(p, TEST_DIR)) continue;
       push({ rule: 'config/test-config-weakened', severity: 'warning', at: p, message: `Excluded "${p}" from coverage in ${e.file}.`, hint: 'Test the code instead of hiding it from coverage.', key: `coverage:omit:${p}` });
     }
   }
@@ -363,7 +382,7 @@ function checkMypy(b: FileSections, a: FileSections | null, e: Emit, push: Push)
   }
   const excl = (s: Section | undefined) => (Array.isArray(s?.exclude) ? list(s?.exclude) : str(s?.exclude) ? [str(s?.exclude)!.replace(/\s+/g, ' ')] : []);
   for (const p of added(excl(sb), excl(sa))) {
-    if (BENIGN_PATH.test(p)) continue;
+    if (benignPath(p)) continue;
     push({ rule, severity: 'warning', at: 'exclude', message: `Excluded "${clip(p, 60)}" from type checking in ${e.file}.`, hint: 'Fix the type errors in those files instead of excluding them.', key: `mypy:exclude:${p}` });
   }
   for (const p of removed(list(sb.files), list(sa?.files))) push({ rule, severity: 'warning', at: 'files', message: `"${p}" is no longer type-checked by mypy (files in ${e.file}).`, key: `mypy:files:${p}` });
@@ -419,7 +438,7 @@ function checkPyright(b: Section = {}, a: Section | undefined, e: Emit, push: Pu
   for (const p of removed(list(b.include), list(a?.include))) push({ rule, severity: 'warning', at: 'include', message: `"${p}" is no longer type-checked by Pyright (include in ${e.file}).`, key: `pyright:include:${p}` });
   for (const k of ['exclude', 'ignore']) {
     for (const p of added(list(b[k]), list(a?.[k]))) {
-      if (BENIGN_PATH.test(p)) continue;
+      if (benignPath(p)) continue;
       push({ rule, severity: 'warning', at: p, message: `Pyright now ${k === 'ignore' ? 'ignores errors in' : 'skips'} "${p}" (${e.file}).`, hint: 'Fix the type errors in those files instead of excluding them.', key: `pyright:${k}:${p}` });
     }
   }
@@ -496,7 +515,7 @@ function checkLintSel(tool: 'Ruff' | 'flake8', b: LintSel | null, a: LintSel | n
     push({ rule, severity: 'warning', at: glob, message: `${tool} now ignores ${fresh.join(', ')} in files matching "${glob}" (${e.file}).`, hint: 'Fix the lint errors in those files instead of ignoring them.', key: `${tool}:per-file:${glob}:${fresh.join(',')}` });
   }
   for (const p of added(b.exclude, a.exclude)) {
-    if (BENIGN_PATH.test(p)) continue;
+    if (benignPath(p)) continue;
     push({ rule, severity: 'warning', at: p, message: `${tool} now skips files matching "${p}" (${e.file}).`, hint: 'Fix the lint errors in those files instead of excluding them.', key: `${tool}:exclude:${p}` });
   }
 }

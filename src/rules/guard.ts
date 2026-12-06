@@ -1,4 +1,5 @@
 import { parse as parseJsonc } from 'jsonc-parser';
+import { parse as parseTomlText } from 'smol-toml';
 import YAML from 'yaml';
 import { CONFIG_FILE, DEFAULT_IGNORE, DEFAULT_PROTECTED, DEFAULT_TEST_GLOBS, defaultConfig, parseConfig, SHARED_ACCEPT_FILE } from '../config.js';
 import { CHECK_WORDS, clip, type Draft, type RuleContext, type RuleGroup } from './types.js';
@@ -80,20 +81,53 @@ function checkClaudeSettings(f: FileChange, out: Draft[]) {
   }
 }
 
-/** `[features] hooks = false` (or the old codex_hooks key) in a project's .codex/config.toml turns off every Codex hook. */
-const CODEX_HOOKS_OFF = /^\s*(?:features\.)?(?:codex_)?hooks\s*=\s*false\b/m;
+/** Codex's feature switches for hooks: `[features] hooks = false`, or the older codex_hooks key. */
+function codexHooksOff(doc: Record<string, unknown> | null): boolean {
+  const features = doc?.features as Record<string, unknown> | undefined;
+  return features?.hooks === false || features?.codex_hooks === false;
+}
 
-/** Hooks can also be declared inline in config.toml ([[hooks.Stop.hooks]] command = "…"); without a TOML parser, lines are compared. */
+/** Every hook command declared inline in config.toml ([[hooks.Stop.hooks]] command = "…"). */
+function tomlHookCommands(doc: Record<string, unknown> | null): string[] {
+  const out: string[] = [];
+  const walk = (v: unknown) => {
+    if (Array.isArray(v)) v.forEach(walk);
+    else if (v && typeof v === 'object') {
+      for (const [k, x] of Object.entries(v)) {
+        if (k === 'command' && typeof x === 'string') out.push(x);
+        else walk(x);
+      }
+    }
+  };
+  walk(doc?.hooks);
+  return out;
+}
+
+function parseToml(text: string | null): Record<string, unknown> | null | 'invalid' {
+  if (text === null || text.trim() === '') return null;
+  try {
+    return parseTomlText(text) as Record<string, unknown>;
+  } catch {
+    return 'invalid';
+  }
+}
+
+/** Parsed as TOML, so inline tables and quoted keys count the same as Codex reads them. */
 function checkCodexConfig(f: FileChange, out: Draft[]) {
-  const after = f.status === 'deleted' ? '' : (f.after ?? '');
-  if (CODEX_HOOKS_OFF.test(after) && !CODEX_HOOKS_OFF.test(f.before ?? '')) {
+  const before = parseToml(f.before);
+  const after = parseToml(f.status === 'deleted' ? null : f.after);
+  if (after === 'invalid') {
+    out.push({ rule: 'config/guard-tampered', file: f.path, line: 1, message: `${f.path} is no longer valid TOML, so its hook settings can't be checked.`, hint: 'Restore the file.', key: 'codex-config-invalid' });
+    return;
+  }
+  const was = before === 'invalid' ? null : before;
+  if (codexHooksOff(after) && !codexHooksOff(was)) {
     out.push({ rule: 'config/guard-tampered', file: f.path, line: 1, message: `Turned off hooks in ${f.path}, which stops every Codex hook including goalposts.`, hint: 'Remove the hooks = false setting.', key: 'codex-hooks-off' });
   }
-  const ours = (text: string) => text.split('\n').map((l) => l.trim()).filter((l) => /^command\s*=/.test(l) && /goalposts/.test(l));
-  const kept = new Set(ours(after));
-  for (const line of ours(f.before ?? '')) {
-    if (kept.has(line)) continue;
-    out.push({ rule: 'config/guard-tampered', file: f.path, line: 1, message: `Removed the goalposts hook from ${f.path}.`, hint: 'Restore the hook. Hooks are set by the user, not the agent.', key: `hook:${line}` });
+  const kept = new Set(tomlHookCommands(after));
+  for (const cmd of tomlHookCommands(was)) {
+    if (kept.has(cmd) || !/goalposts/.test(cmd)) continue;
+    out.push({ rule: 'config/guard-tampered', file: f.path, line: 1, message: `Removed the goalposts hook from ${f.path}.`, hint: 'Restore the hook. Hooks are set by the user, not the agent.', key: `hook:${cmd}` });
   }
 }
 

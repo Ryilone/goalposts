@@ -6,16 +6,32 @@ const SECTIONS = ['dependencies', 'devDependencies', 'peerDependencies', 'option
 interface RegistryInfo {
   exists: boolean;
   createdDaysAgo?: number;
+  /** Little used, and its first publish date could not be read. */
+  unknownAge?: boolean;
 }
 
-async function getJson(url: string, accept: string): Promise<{ status: number; body?: unknown } | null> {
+/** Reads a JSON response, giving up past maxBytes so a huge registry record can't stall a hook. */
+async function getJson(url: string, accept: string, maxBytes = 512 * 1024): Promise<{ status: number; body?: unknown; tooBig?: boolean } | null> {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 5000);
+  const timer = setTimeout(() => ctrl.abort(), 8000);
   try {
     const res = await fetch(url, { signal: ctrl.signal, headers: { accept } });
     if (res.status === 404) return { status: 404 };
-    if (!res.ok) return null;
-    return { status: res.status, body: await res.json() };
+    if (!res.ok || !res.body) return null;
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) {
+        ctrl.abort();
+        return { status: res.status, tooBig: true };
+      }
+      chunks.push(value);
+    }
+    return { status: res.status, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
   } catch {
     return null;
   } finally {
@@ -23,20 +39,22 @@ async function getJson(url: string, accept: string): Promise<{ status: number; b
   }
 }
 
-/** Packages with more versions than this have been around too long to be new; their full record can be megabytes. */
-const FEW_VERSIONS = 10;
+/** Weekly downloads at which a package is clearly established; publishing versions is cheap, downloads are not. */
+const ESTABLISHED_DOWNLOADS = 5000;
+const FULL_RECORD_LIMIT = 5 * 1024 * 1024;
 
 async function lookup(name: string): Promise<RegistryInfo | null> {
-  const url = `https://registry.npmjs.org/${name.replace('/', '%2F')}`;
+  const encoded = name.replace('/', '%2F');
   // The short form says whether the package exists, but it has no dates.
-  const short = await getJson(url, 'application/vnd.npm.install-v1+json');
+  const short = await getJson(`https://registry.npmjs.org/${encoded}`, 'application/vnd.npm.install-v1+json', 64 * 1024 * 1024);
   if (!short) return null;
   if (short.status === 404) return { exists: false };
-  const versions = Object.keys((short.body as { versions?: object })?.versions ?? {}).length;
-  if (versions > FEW_VERSIONS) return { exists: true };
-  const full = await getJson(url, 'application/json');
+  const downloads = await getJson(`https://api.npmjs.org/downloads/point/last-week/${name}`, 'application/json');
+  const weekly = (downloads?.body as { downloads?: unknown } | undefined)?.downloads;
+  if (typeof weekly === 'number' && weekly >= ESTABLISHED_DOWNLOADS) return { exists: true };
+  const full = await getJson(`https://registry.npmjs.org/${encoded}`, 'application/json', FULL_RECORD_LIMIT);
   const created = (full?.body as { time?: { created?: string } } | undefined)?.time?.created;
-  if (!created || Number.isNaN(Date.parse(created))) return { exists: true };
+  if (!created || Number.isNaN(Date.parse(created))) return { exists: true, unknownAge: true };
   return { exists: true, createdDaysAgo: Math.floor((Date.now() - Date.parse(created)) / 86_400_000) };
 }
 
@@ -66,6 +84,10 @@ export const depRules: RuleGroup = {
           } else if (info?.createdDaysAgo !== undefined && info.createdDaysAgo < 30) {
             draft.severity = 'warning';
             draft.message = `Added ${name}@${spec}, a package first published ${info.createdDaysAgo} day${info.createdDaysAgo === 1 ? '' : 's'} ago.`;
+            draft.hint = 'Check that this is the package you meant before keeping it.';
+          } else if (info?.unknownAge) {
+            draft.severity = 'warning';
+            draft.message = `Added ${name}@${spec}, a little-used package whose age could not be checked.`;
             draft.hint = 'Check that this is the package you meant before keeping it.';
           }
         }

@@ -82,7 +82,7 @@ It has no dependencies and works offline. It follows your system's light or dark
 
 - **SessionStart** records the state of the working tree and tells the agent that weakened checks will be sent back.
 - **PostToolUse** (Edit, Write, MultiEdit) checks the edited file right away, so the agent hears about a skipped test while it still has the context.
-- **Stop** checks everything the session changed. If a check got weaker, the agent is blocked from finishing and gets the list of findings and what to do about each one. After three attempts (`maxBlocksPerSession`) it stops blocking and tells you instead, so it can never trap a session. It also tells you about every finding accepted on your machine during the session, so an accept you didn't make doesn't go unnoticed.
+- **Stop** checks everything the session changed. If a check got weaker, the agent is blocked from finishing and gets the list of findings and what to do about each one. If the agent is sent back and changes nothing, it has made its case, so goalposts tells you instead of sending it back again. When the agent keeps changing things, it stops after three attempts (`maxBlocksPerSession`) and tells you, so it can never trap a session. It also tells you about every finding accepted on your machine during the session, so an accept you didn't make doesn't go unnoticed.
 
 A hook that fails for any reason prints to stderr and lets the agent continue, so a bug in goalposts can't trap a session. If the Stop hook fails, it also tells you the session wasn't checked.
 
@@ -92,7 +92,7 @@ A hook that fails for any reason prints to stderr and lets the agent continue, s
 
 - **sessionStart** records the state of the working tree and adds the same note for the agent. Cursor doesn't wait for this hook, so the start is recorded as the conversation opens.
 - **postToolUse** (`Write`, Cursor's file edit tool) checks the edited file and returns the findings as `additional_context`. Cursor staff confirmed a bug in March 2026 where this context doesn't reach the model, and users still reported it in June 2026 ([forum thread](https://forum.cursor.com/t/native-posttooluse-hooks-accept-and-log-additional-context-successfully-but-the-injected-context-is-not-surfaced-to-the-model/155689)). The stop hook doesn't depend on it.
-- **stop** checks everything the conversation changed. If a check got weaker, it returns a `followup_message`, which Cursor submits as the next user message, so the agent goes back to work with the list of findings. It sends the agent back at most `maxBlocksPerSession` times in a row. The hook is installed with `loop_limit: null`, so goalposts' own count applies instead of Cursor's default of 5 follow-ups. When the agent stopped because you aborted it or because of an error, goalposts doesn't send it back.
+- **stop** checks everything the conversation changed. If a check got weaker, it returns a `followup_message`, which Cursor submits as the next user message, so the agent goes back to work with the list of findings. It sends the agent back at most `maxBlocksPerSession` times in a row, and not again once the agent changes nothing after being sent back. The hook is installed with `loop_limit: null`, so goalposts' own count applies instead of Cursor's default of 5 follow-ups. When the agent stopped because you aborted it or because of an error, goalposts doesn't send it back.
 
 Cursor's stop hook can't show you a message without sending the agent back. So an accept made during the session goes into a follow-up that asks the agent to repeat it to you. The last follow-up tells the agent it is the last one and to explain any weakened check that remains. Other notes, such as the warning count, go to stderr only; run `goalposts report --session` to see them. A crashed stop hook also writes to stderr only and lets the agent finish.
 
@@ -106,7 +106,7 @@ The Grok Build terminal UI reads `.cursor/hooks.json` too, but it ignores the ou
 
 - **SessionStart** records the state of the working tree and adds the note for the agent as context. A resumed or compacted session keeps its starting point; `/clear` starts over.
 - **PostToolUse** (`apply_patch`, Codex's file edit tool) reads the edited paths from the patch, checks each file and adds the findings as context. Edits made through shell commands aren't checked until the stop hook.
-- **Stop** checks everything the session changed. If a check got weaker, it answers `decision: "block"`, which makes Codex continue with the findings as a new prompt. Codex documents no limit of its own on these continuations, so goalposts stops after `maxBlocksPerSession` attempts in a row and tells you instead. Accepts made during the session, and a crashed check, are shown to you as a warning (`systemMessage`).
+- **Stop** checks everything the session changed. If a check got weaker, it answers `decision: "block"`, which makes Codex continue with the findings as a new prompt. Codex documents no limit of its own on these continuations, so goalposts stops after `maxBlocksPerSession` attempts in a row, or as soon as the agent changes nothing after being sent back, and tells you instead. Accepts made during the session, and a crashed check, are shown to you as a warning (`systemMessage`).
 
 ## Rules
 
@@ -167,7 +167,7 @@ In a pull request, the GitHub Action from `init --github-action` is the way to a
 
 ## Where state lives
 
-What goalposts trusts, meaning session records, accepted findings and the task scope, lives outside the repository, one folder per repository:
+What goalposts trusts, meaning session records, accepted findings and the task scope, lives outside the repository, one folder per working copy:
 
 | System | Folder |
 | --- | --- |

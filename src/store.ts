@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { git, gitDir } from './git.js';
+import { gitDir } from './git.js';
 import { SHARED_ACCEPT_FILE } from './config.js';
 import type { Report, Severity } from './types.js';
 
@@ -30,17 +30,17 @@ export function stateHome(): string {
  * sandbox and can. Without the sandbox this is only out of the way, not out of reach.
  */
 export function trustedDir(root: string): string {
-  const common = path.resolve(root, git(root, ['rev-parse', '--git-common-dir']).trim());
-  let key = common;
+  // Keyed on the working copy's real path, not on anything inside .git that the agent could redirect.
+  let key = path.resolve(root);
   try {
-    key = realpathSync(common);
+    key = realpathSync(key);
   } catch {
-    // keep the path as git gave it
+    // keep the resolved path
   }
   const dir = path.join(stateHome(), createHash('sha1').update(key).digest('hex').slice(0, 16));
   mkdirSync(dir, { recursive: true });
   const label = path.join(dir, 'repository.txt');
-  if (!existsSync(label)) writeFileSync(label, `${path.dirname(key)}\n`);
+  if (!existsSync(label)) writeFileSync(label, `${key}\n`);
   return dir;
 }
 
@@ -69,6 +69,8 @@ export interface Session {
   acceptedSeen?: string[];
   /** The session record was missing and was rebuilt from HEAD; the user has not been told yet. */
   rebuilt?: boolean;
+  /** The working tree when the agent was last sent back, to tell whether it changed anything since. */
+  lastBlockedTree?: string;
 }
 
 const safeId = (id: string) => id.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 100);

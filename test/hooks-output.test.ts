@@ -24,7 +24,11 @@ describe('Claude Code hooks', () => {
     expect(edit.hookSpecificOutput.additionalContext).toContain('is now skipped');
 
     const outputs = [];
-    for (let i = 0; i < 4; i++) outputs.push(JSON.parse(await stop(input({ stop_hook_active: i > 0 }))));
+    // The agent keeps changing something, so each stop is a new attempt.
+    for (let i = 0; i < 4; i++) {
+      outputs.push(JSON.parse(await stop(input({ stop_hook_active: i > 0 }))));
+      r.write({ 'notes.md': `${i}\n` });
+    }
     expect(outputs.slice(0, 3).map((o) => o.decision)).toEqual(['block', 'block', 'block']);
     expect(outputs[0].reason).toContain('only the user can accept a finding');
     expect(outputs[3].decision).toBeUndefined();
@@ -32,6 +36,20 @@ describe('Claude Code hooks', () => {
 
     r.write({ 'a.test.ts': TEST });
     expect(await stop(input())).toBe('');
+  });
+
+  it('sends the agent back once, not again, when it changes nothing in between', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    const input = JSON.stringify({ session_id: 's8', cwd: r.root });
+    await sessionStart(JSON.stringify({ session_id: 's8', cwd: r.root, source: 'startup' }));
+    r.write({ 'a.test.ts': SKIPPED });
+    expect(JSON.parse(await stop(input)).decision).toBe('block');
+    const second = JSON.parse(await stop(input));
+    expect(second.decision).toBeUndefined();
+    expect(second.systemMessage).toContain('left it as it was');
+    // A new change starts a new attempt.
+    r.write({ 'b.test.ts': SKIPPED });
+    expect(JSON.parse(await stop(input)).decision).toBe('block');
   });
 
   it('sees changes made after the session started, not ones already in the working tree', async () => {
@@ -139,7 +157,7 @@ describe('output', () => {
 });
 
 describe('trusted state', () => {
-  it('lives outside the repository, one folder per repository, shared by its worktrees', async () => {
+  it('lives outside the repository, one folder per working copy', async () => {
     const a = repo({ 'a.ts': 'a\n' });
     const b = repo({ 'b.ts': 'b\n' });
     expect(trustedDir(a.root).startsWith(process.env.GOALPOSTS_STATE_HOME!)).toBe(true);
@@ -148,7 +166,8 @@ describe('trusted state', () => {
     const wt = `${a.root}-wt`;
     git(a.root, ['worktree', 'add', '-q', wt]);
     try {
-      expect(trustedDir(wt)).toBe(trustedDir(a.root));
+      expect(trustedDir(wt)).not.toBe(trustedDir(a.root));
+      expect(trustedDir(path.join(a.root, '.'))).toBe(trustedDir(a.root));
     } finally {
       git(a.root, ['worktree', 'remove', '--force', wt]);
     }

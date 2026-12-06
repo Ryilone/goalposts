@@ -186,3 +186,22 @@ describe('python config edge cases', () => {
     expect(msgs(report)).toEqual([['config/test-config-weakened', 'error', 'Lowered the coverage threshold in pkg/pyproject.toml from 90 to 50.']]);
   });
 });
+
+describe('harmless-looking excludes', () => {
+  const pytest = (extra: string) => `[tool.pytest.ini_options]\naddopts = "-ra${extra}"\nnorecursedirs = ["build"]\n`;
+  const check = (before: string, after: string) => repo({ 'pyproject.toml': before }).write({ 'pyproject.toml': after }).check();
+
+  it('still lets build output and environments be ignored', async () => {
+    const report = await check(pytest(''), pytest(' --ignore=build --ignore=**/.venv/ --ignore=docs/conf.py'));
+    expect(report.findings).toEqual([]);
+  });
+
+  it('flags excludes that only look harmless', async () => {
+    const report = await check(pytest(''), pytest(' --ignore=build/../tests'));
+    expect(only(report, 'config/test-config-weakened').map((f) => f.message)).toEqual(['Tests in "build/../tests" are no longer collected (--ignore in addopts in pyproject.toml).']);
+    const star = await check(pytest(''), pytest('').replace('["build"]', '["build", "*"]'));
+    expect(only(star, 'config/test-config-weakened').map((f) => f.message)).toEqual(['pytest no longer looks for tests in "*" (norecursedirs in pyproject.toml).']);
+    const mypy = await check('[tool.mypy]\nstrict = true\n', '[tool.mypy]\nstrict = true\nexclude = "build|tests"\n');
+    expect(only(mypy, 'config/typecheck-loosened').map((f) => f.message)).toEqual(['Excluded "build|tests" from type checking in pyproject.toml.']);
+  });
+});

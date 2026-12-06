@@ -93,18 +93,39 @@ function readCall(e: Ex): Call | null {
   return { callee: m[1]!.replace(/\s+/g, ''), args, kwargs, positional };
 }
 
-const STRING_LIT = /^(?:(?:[rRbBuU]|[bB][rR]|[rR][bB])?("""|'''|"|')[^]*?\1\s*)+$/;
+/**
+ * A run of adjacent string literals (`"a" 'b'`), read in one pass over the masked text, where the
+ * insides of strings are already blank. (A regex with a lazy group here took exponential time.)
+ */
+function isStringRun(mask: string): boolean {
+  const n = mask.length;
+  let i = 0;
+  let count = 0;
+  while (i < n) {
+    while (i < n && /\s/.test(mask[i]!)) i++;
+    if (i >= n) break;
+    let j = i;
+    while (j < n && j - i < 2 && /[rRbBuU]/.test(mask[j]!)) j++;
+    const q = mask.startsWith('"""', j) ? '"""' : mask.startsWith("'''", j) ? "'''" : mask[j] === '"' || mask[j] === "'" ? mask[j]! : '';
+    if (!q) return false;
+    const close = mask.indexOf(q, j + q.length);
+    if (close < 0) return false;
+    i = close + q.length;
+    count++;
+  }
+  return count > 0;
+}
 const LITERAL = /^(?:True|False|None|-?\d[\d_]*(?:\.\d*)?(?:[eE][+-]?\d+)?j?|-?\.\d+|0[xXoObB][\da-fA-F_]+|\(\s*\)|\[\s*\]|\{\s*\}|\.\.\.)$/;
 
 function isLiteral(e: Ex): boolean {
-  return LITERAL.test(e.mask) || STRING_LIT.test(e.mask);
+  return LITERAL.test(e.mask) || isStringRun(e.mask);
 }
 
 /** Literals that are always true: `True`, `1`, `"text"`, a non-empty tuple. */
 function isTruthyLiteral(e: Ex): boolean {
   const { e: inner, tuple } = stripParens(e);
   if (tuple) return true;
-  if (STRING_LIT.test(inner.mask)) return !/^(?:[rRbBuU]{0,2})("""|'''|"|')\1$/.test(inner.code.replace(/\s+/g, ''));
+  if (isStringRun(inner.mask)) return !/^(?:[rRbBuU]{0,2})("""|'''|"|')\1$/.test(inner.code.replace(/\s+/g, ''));
   if (!LITERAL.test(inner.mask)) return false;
   return !/^(False|None|-?0+(\.0*)?|0[xXoObB]0+|\(\s*\)|\[\s*\]|\{\s*\})$/.test(inner.code) && inner.code !== '...';
 }

@@ -407,3 +407,13 @@ describe('python suppressions', () => {
     expect(report.findings.map((f) => [f.rule, f.severity])).toEqual([['suppress/type-check', 'error']]);
   });
 });
+
+describe('reader limits', () => {
+  it('reads an assert over many adjacent string literals in linear time', () => {
+    const many = Array.from({ length: 400 }, () => '""').join(' ');
+    const text = `def test_strings():\n    assert ${many} x\n    assert ${many} == "${'a'.repeat(10)}"\n`;
+    const started = Date.now();
+    analyzePythonTestFile(FILE, text);
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+});
