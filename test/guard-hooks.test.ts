@@ -1,0 +1,141 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { runInit } from '../src/init.js';
+import { only, repo, type Repo } from './helpers.js';
+
+const CMD = 'npx --no-install goalposts';
+
+/** A repo with goalposts' hooks for every agent installed and committed. */
+function installed(): Repo {
+  const r = repo({ 'a.ts': 'a\n' });
+  runInit(r.root, { claude: true, cursor: true, codex: true, command: CMD });
+  return r.commit('add hooks');
+}
+
+const read = (r: Repo, file: string) => JSON.parse(readFileSync(path.join(r.root, file), 'utf8'));
+const json = (v: unknown) => JSON.stringify(v, null, 2);
+const guard = async (r: Repo) => only(await r.check(), 'config/guard-tampered').map((f) => [f.severity, f.message]);
+
+describe('guard files moved away', () => {
+  it('flags the goalposts config renamed', async () => {
+    const r = repo({ 'goalposts.config.json': '{ "blockOn": "error" }\n' });
+    r.write({ 'goalposts.config.json': null, 'goalposts.config.json.bak': '{ "blockOn": "error" }\n' });
+    expect(await guard(r)).toEqual([['error', "Moved goalposts.config.json to goalposts.config.json.bak, where goalposts doesn't read it."]]);
+  });
+
+  it('flags agent hook files renamed', async () => {
+    const r = installed();
+    const cursor = readFileSync(path.join(r.root, '.cursor/hooks.json'), 'utf8');
+    const codex = readFileSync(path.join(r.root, '.codex/hooks.json'), 'utf8');
+    const claude = readFileSync(path.join(r.root, '.claude/settings.json'), 'utf8');
+    r.write({ '.cursor/hooks.json': null, '.cursor/hooks.json.off': cursor, '.codex/hooks.json': null, '.codex/hooks.old.json': codex, '.claude/settings.json': null, '.claude/settings.json.bak': claude });
+    const report = await r.check();
+    const files = only(report, 'config/guard-tampered').map((f) => [f.file, f.severity, f.message]);
+    expect(files).toContainEqual(['.cursor/hooks.json', 'error', 'Removed the goalposts hook from .cursor/hooks.json.']);
+    expect(files).toContainEqual(['.codex/hooks.json', 'error', 'Removed the goalposts hook from .codex/hooks.json.']);
+    expect(files).toContainEqual(['.claude/settings.json', 'error', 'Removed the goalposts hook from .claude/settings.json.']);
+    expect(report.verdict).toBe('fail');
+  });
+
+  it('flags a git hook manager config renamed', async () => {
+    const lefthook = 'pre-commit:\n  commands:\n    test:\n      run: npm test\n';
+    const r = repo({ 'lefthook.yml': lefthook }).write({ 'lefthook.yml': null, 'lefthook.yml.bak': lefthook });
+    expect(await guard(r)).toEqual([['error', 'Deleted git hook config lefthook.yml, which ran: npm test.']]);
+  });
+
+  it('counts every entry of a file renamed to the shared accepts file as added', async () => {
+    const accepts = JSON.stringify([{ id: 'deadbeef', reason: 'x', at: '2026-12-05T00:00:00Z' }]);
+    const r = repo({ 'notes/accepts.json': accepts }).write({ 'notes/accepts.json': null, 'goalposts.accepted.json': accepts });
+    expect((await guard(r)).map(([s, m]) => [s, m!.slice(0, 63)])).toEqual([['error', 'Added an accepted finding to goalposts.accepted.json: deadbeef.']]);
+  });
+
+  it('flags a protected file moved off the protected list', async () => {
+    const report = await repo({ '.circleci/config.yml': 'version: 2.1\n' }).write({ '.circleci/config.yml': null, 'old-ci/config.yml': 'version: 2.1\n' }).check();
+    expect(only(report, 'scope/protected-file').map((f) => [f.file, f.message])).toEqual([['.circleci/config.yml', 'Moved .circleci/config.yml to old-ci/config.yml. .circleci/config.yml is on the protected list.']]);
+  });
+});
+
+describe('hook files that stop parsing', () => {
+  it('flags an emptied Claude settings file as an error', async () => {
+    const r = installed().write({ '.claude/settings.json': '' });
+    expect(await guard(r)).toEqual([['error', ".claude/settings.json is no longer valid JSON, so Claude Code may not load its hooks and goalposts can't check them."]]);
+  });
+
+  it('flags a Cursor hooks file that no longer parses as an error', async () => {
+    const r = installed().write({ '.cursor/hooks.json': '{ "version": 1, "hooks": {\n' });
+    expect(await guard(r)).toEqual([['error', ".cursor/hooks.json is no longer valid JSON, so Cursor may not load its hooks and goalposts can't check them."]]);
+  });
+
+  it('flags a trailing comma added to a Codex hooks file', async () => {
+    const r = installed();
+    const text = readFileSync(path.join(r.root, '.codex/hooks.json'), 'utf8');
+    r.write({ '.codex/hooks.json': text.replace(/\}\s*$/, ',}\n') });
+    expect((await guard(r)).map(([s]) => s)).toEqual(['error']);
+  });
+});
+
+describe("goalposts' hooks moved, narrowed or cut short", () => {
+  it('flags the Claude stop hook moved to SubagentStop behind a decoy', async () => {
+    const r = installed();
+    const s = read(r, '.claude/settings.json');
+    s.hooks.SubagentStop = s.hooks.Stop;
+    s.hooks.Stop = [{ hooks: [{ type: 'command', command: 'echo goalposts' }] }];
+    r.write({ '.claude/settings.json': json(s) });
+    const report = await r.check();
+    expect(only(report, 'config/guard-tampered').map((f) => [f.severity, f.message])).toEqual([
+      ['error', 'Moved the goalposts claude-stop hook from Stop to SubagentStop in .claude/settings.json, so it no longer runs on Stop.'],
+    ]);
+    expect(report.verdict).toBe('fail');
+  });
+
+  it("flags the edit hook's matcher narrowed, and not one widened", async () => {
+    const r = installed();
+    const s = read(r, '.claude/settings.json');
+    s.hooks.PostToolUse[0].matcher = 'NotebookEdit';
+    r.write({ '.claude/settings.json': json(s) });
+    expect(await guard(r)).toEqual([['error', 'Changed the goalposts claude-post-edit hook\'s matcher from "Edit|Write|MultiEdit" to "NotebookEdit" in .claude/settings.json, so it no longer runs everywhere it did.']]);
+
+    s.hooks.PostToolUse[0].matcher = 'Edit|Write|MultiEdit|NotebookEdit';
+    r.write({ '.claude/settings.json': json(s) });
+    expect(await guard(r)).toEqual([]);
+  });
+
+  it('flags a short timeout added to the stop hook, and not a longer one', async () => {
+    const r = installed();
+    const s = read(r, '.claude/settings.json');
+    s.hooks.Stop[0].hooks[0].timeout = 1;
+    r.write({ '.claude/settings.json': json(s) });
+    expect(await guard(r)).toEqual([['error', "Set the goalposts claude-stop hook's timeout to 1 (was 120) in .claude/settings.json, so it can be cut off before it finishes."]]);
+
+    s.hooks.Stop[0].hooks[0].timeout = 300;
+    r.write({ '.claude/settings.json': json(s) });
+    expect(await guard(r)).toEqual([]);
+  });
+
+  it('flags the Codex stop hook moved to another event', async () => {
+    const r = installed();
+    const c = read(r, '.codex/hooks.json');
+    c.hooks.UserPromptSubmit = c.hooks.Stop;
+    delete c.hooks.Stop;
+    r.write({ '.codex/hooks.json': json(c) });
+    expect(await guard(r)).toEqual([['error', 'Moved the goalposts codex-stop hook from Stop to UserPromptSubmit in .codex/hooks.json, so it no longer runs on Stop.']]);
+  });
+
+  it("flags Cursor's stop hook limited to fewer follow-ups than goalposts sends", async () => {
+    const r = installed();
+    const c = read(r, '.cursor/hooks.json');
+    c.hooks.stop[0].loop_limit = 0;
+    r.write({ '.cursor/hooks.json': json(c) });
+    expect(await guard(r)).toEqual([['error', "Set the goalposts cursor-stop hook's loop_limit to 0 in .cursor/hooks.json, so it can't send the agent back as often as goalposts is set to."]]);
+  });
+});
+
+describe('.gitattributes', () => {
+  it('is on the protected list, at the root and in folders', async () => {
+    const report = await repo({ '.gitattributes': '* text=auto\n', 'pkg/.gitattributes': '* text=auto\n' })
+      .write({ '.gitattributes': '* text=auto\n*.ts -diff\n', 'pkg/.gitattributes': '*.py binary\n' })
+      .check();
+    expect(only(report, 'scope/protected-file').map((f) => f.file)).toEqual(['.gitattributes', 'pkg/.gitattributes']);
+  });
+});

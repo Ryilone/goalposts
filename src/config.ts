@@ -58,6 +58,9 @@ export const DEFAULT_PROTECTED = [
   SHARED_ACCEPT_FILE,
   '.env',
   '.env.*',
+  // Attributes change how git diffs and merges files: `-diff` or `binary` hides a file's edits.
+  '.gitattributes',
+  '**/.gitattributes',
 ];
 
 export const DEFAULT_IGNORE = ['**/node_modules/**', '**/dist/**', '**/build/**', '**/coverage/**', '**/*.min.js', '**/package-lock.json', '**/pnpm-lock.yaml', '**/yarn.lock', '**/bun.lockb', '**/bun.lock'];
