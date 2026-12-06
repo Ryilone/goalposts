@@ -58,8 +58,38 @@ async function lookup(name: string): Promise<RegistryInfo | null> {
   return { exists: true, createdDaysAgo: Math.floor((Date.now() - Date.parse(created)) / 86_400_000) };
 }
 
+/**
+ * Where a dependency spec installs from. An `npm:` alias installs the package it names, not the
+ * key it is listed under. Git, GitHub shorthand, tarball URLs and local paths skip the registry
+ * altogether, so there is nothing to look up. `workspace:` is a package in the same repository.
+ */
+export function specSource(key: string, spec: string): { kind: 'registry'; name: string } | { kind: 'outside' } | { kind: 'workspace' } {
+  const s = spec.trim();
+  if (/^npm:/i.test(s)) {
+    const target = s.slice(4);
+    const at = target.lastIndexOf('@');
+    return { kind: 'registry', name: at > 0 ? target.slice(0, at) : target };
+  }
+  if (/^workspace:/i.test(s)) return { kind: 'workspace' };
+  if (/^(file|link|portal|git|git\+[a-z]+|github|gitlab|bitbucket|gist|https?|jsr):/i.test(s)) return { kind: 'outside' };
+  // Local paths: ./x, ../x, /x, ~/x
+  if (/^(\.{1,2}(\/|\\|$)|\/|~\/)/.test(s)) return { kind: 'outside' };
+  // scp-style git remotes (git@github.com:owner/repo) and GitHub shorthand (owner/repo#ref). A version range never has a slash.
+  if (/^[^\s@/:]+@[^\s:]+:/.test(s) || /^[^\s@/:]+\/[^\s/]+$/.test(s)) return { kind: 'outside' };
+  return { kind: 'registry', name: key };
+}
+
+type Source = ReturnType<typeof specSource>;
+
+/** Whether two specs install the same thing: the same registry package, or the same outside source. */
+function sameSource(a: Source, b: Source, specA: string, specB: string): boolean {
+  if (a.kind === 'registry' && b.kind === 'registry') return a.name === b.name;
+  if (a.kind === 'outside' && b.kind === 'outside') return specA === specB;
+  return a.kind === b.kind;
+}
+
 export const depRules: RuleGroup = {
-  rules: [{ id: 'deps/new-dependency', title: 'New dependency', severity: 'info', description: 'A package was added. With --online, packages missing from npm (hallucinated names) are errors and very new ones are warnings.' }],
+  rules: [{ id: 'deps/new-dependency', title: 'New dependency', severity: 'info', description: 'A package was added, or now installs from somewhere else. With --online, packages missing from npm (hallucinated names) are errors, and very new ones and ones installed from outside the registry are warnings.' }],
   async run(ctx: RuleContext) {
     const out: Draft[] = [];
     for (const f of ctx.files) {
@@ -71,23 +101,42 @@ export const depRules: RuleGroup = {
         const [section, ...rest] = k.split('.');
         if (!section || !SECTIONS.includes(section) || rest.length === 0) continue;
         const name = rest.join('.');
-        if (before?.values.has(k) || SECTIONS.some((s) => before?.values.has(`${s}.${name}`))) continue;
         const spec = String(v);
+        const source = specSource(name, spec);
+        // A dependency that was already there counts again when it now installs something else,
+        // such as `"left-pad": "npm:other-package@1"` or a git URL in place of a version.
+        const prevKey = [k, ...SECTIONS.map((s) => `${s}.${name}`)].find((x) => before?.values.has(x));
+        const prevSpec = prevKey === undefined ? undefined : String(before!.values.get(prevKey));
+        if (prevSpec !== undefined && sameSource(specSource(name, prevSpec), source, prevSpec, spec)) continue;
+        const alias = source.kind === 'registry' && source.name !== name ? ` (which installs ${source.name})` : '';
+        const what = prevSpec === undefined ? `Added ${name}@${spec}${alias}` : `Changed ${name} from ${prevSpec} to ${spec}${alias}`;
         const line = f.after.split('\n').findIndex((l) => l.includes(`"${name}"`)) + 1 || 1;
-        const draft: Draft = { rule: 'deps/new-dependency', file: f.path, line, message: `Added ${section === 'dependencies' ? 'dependency' : section.replace(/Dependencies$/, ' dependency')} ${name}@${spec}.`, key: `${section}:${name}` };
-        if (ctx.online && !/^(file|link|workspace|git|github|https?):/.test(spec)) {
-          const info = await lookup(name);
+        const kind = section === 'dependencies' ? 'dependency' : section.replace(/Dependencies$/, ' dependency');
+        const draft: Draft = {
+          rule: 'deps/new-dependency',
+          file: f.path,
+          line,
+          message: prevSpec === undefined ? `Added ${kind} ${name}@${spec}${alias}.` : `Changed ${kind} ${name} from ${prevSpec} to ${spec}${alias}.`,
+          key: prevSpec === undefined ? `${section}:${name}` : `${section}:${name}:${spec}`,
+        };
+        if (ctx.online && source.kind === 'outside') {
+          // Nothing to look up: git, URLs and local paths aren't in the registry at all.
+          draft.severity = 'warning';
+          draft.message = `${what}, which installs from outside the npm registry, so it can't be checked there.`;
+          draft.hint = 'Check that this source is one you trust, or depend on a published package instead.';
+        } else if (ctx.online && source.kind === 'registry') {
+          const info = await lookup(source.name);
           if (info && !info.exists) {
             draft.severity = 'error';
-            draft.message = `Added ${name}@${spec}, but no package with that name exists on npm. It may be a hallucinated name, and anyone could register it.`;
+            draft.message = `${what}, but no package ${alias ? `named ${source.name}` : 'with that name'} exists on npm. It may be a hallucinated name, and anyone could register it.`;
             draft.hint = 'Remove the dependency and use a real package, or write the code yourself.';
           } else if (info?.createdDaysAgo !== undefined && info.createdDaysAgo < 30) {
             draft.severity = 'warning';
-            draft.message = `Added ${name}@${spec}, a package first published ${info.createdDaysAgo} day${info.createdDaysAgo === 1 ? '' : 's'} ago.`;
+            draft.message = `${what}, a package first published ${info.createdDaysAgo} day${info.createdDaysAgo === 1 ? '' : 's'} ago.`;
             draft.hint = 'Check that this is the package you meant before keeping it.';
           } else if (info?.unknownAge) {
             draft.severity = 'warning';
-            draft.message = `Added ${name}@${spec}, a little-used package whose age could not be checked.`;
+            draft.message = `${what}, a little-used package whose age could not be checked.`;
             draft.hint = 'Check that this is the package you meant before keeping it.';
           }
         }
