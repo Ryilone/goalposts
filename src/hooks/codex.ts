@@ -29,6 +29,11 @@ interface CodexInput {
   tool_input?: { command?: unknown };
 }
 
+/**
+ * Codex's cwd is the session's working directory, which Codex also runs the hook in. Unlike Claude
+ * Code's, it does not follow the agent: each shell command names its own workdir, and a `cd` inside
+ * one doesn't move the session.
+ */
 function refFor(input: Partial<CodexInput>): SessionRef | null {
   const root = findRoot(input.cwd);
   return root ? { root, id: input.session_id || 'default', agent: 'codex' } : null;

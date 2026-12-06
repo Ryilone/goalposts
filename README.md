@@ -84,6 +84,8 @@ It has no dependencies and works offline. It follows your system's light or dark
 - **PostToolUse** (Edit, Write, MultiEdit) checks the edited file right away, so the agent hears about a skipped test while it still has the context.
 - **Stop** checks everything the session changed. If a check got weaker, the agent is blocked from finishing and gets the list of findings and what to do about each one. If the agent is sent back and changes nothing, it has made its case, so goalposts tells you instead of sending it back again. When the agent keeps changing things, it stops after three attempts (`maxBlocksPerSession`) and tells you, so it can never trap a session. It also tells you about every finding accepted on your machine during the session, so an accept you didn't make doesn't go unnoticed.
 
+The hooks check the repository of the folder you started Claude Code in (`CLAUDE_PROJECT_DIR`), wherever the agent's shell has `cd`-ed since, so an agent can't step into a repository of its own and have that one checked instead.
+
 A hook that fails for any reason prints to stderr and lets the agent continue, so a bug in goalposts can't trap a session. If the Stop hook fails, it also tells you the session wasn't checked.
 
 ## In Cursor

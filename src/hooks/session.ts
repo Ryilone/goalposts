@@ -69,14 +69,21 @@ export function parseJson<T extends object>(raw: string): Partial<T> {
   }
 }
 
-/** The repository root for the first directory given, or the process's own directory. Null outside git. */
+/**
+ * The repository root of the first directory given that is inside a git repository, so callers
+ * list the directories they trust most first. With no directory given, the process's own. Null
+ * when none of them is in a repository.
+ */
 export function findRoot(...dirs: Array<string | undefined>): string | null {
-  const dir = dirs.find((d) => typeof d === 'string' && d.length > 0) ?? process.cwd();
-  try {
-    return repoRoot(dir);
-  } catch {
-    return null;
+  const given = dirs.filter((d): d is string => typeof d === 'string' && d.length > 0);
+  for (const dir of given.length ? given : [process.cwd()]) {
+    try {
+      return repoRoot(dir);
+    } catch {
+      // not a repository (or gone): try the next one
+    }
   }
+  return null;
 }
 
 export const SESSION_NOTE =
@@ -214,7 +221,7 @@ export function failureNote(message: string): string {
  * resolved (/private/var on macOS) while the agent may send the unresolved path (/var), so both
  * sides are resolved; a deleted file is resolved through its nearest existing parent.
  */
-function relativeToRoot(root: string, abs: string): string | null {
+export function relativeToRoot(root: string, abs: string): string | null {
   // The native call expands Windows short names (RUNNER~1), which git never uses.
   const real = (p: string): string => {
     try {

@@ -2,7 +2,8 @@ import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, symli
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import * as claude from '../src/hooks/claude.js';
-import { gitDir } from '../src/git.js';
+import * as cursor from '../src/hooks/cursor.js';
+import { git, gitDir } from '../src/git.js';
 import { runInit } from '../src/init.js';
 import { resolveSelection } from '../src/selection.js';
 import { runChecks } from '../src/engine.js';
@@ -25,6 +26,61 @@ function link(target: string, at: string, type: 'file' | 'dir' = 'file'): boolea
     throw e;
   }
 }
+
+const cursorCommon = (root: string, event: string, conversation = 'c1') => ({
+  conversation_id: conversation,
+  generation_id: 'g1',
+  hook_event_name: event,
+  cursor_version: '3.12.10',
+  workspace_roots: [root],
+});
+
+describe('the repository a hook checks', () => {
+  /** A repository of the agent's own inside the project, with its git folder in the temp folder, as the sandbox allows. */
+  const agentRepo = (root: string) => {
+    git(root, ['init', '-q', `--separate-git-dir=${path.join(tempDir(), 'evil.git')}`, 'sub']);
+    return path.join(root, 'sub');
+  };
+
+  it('is the Claude Code project, not a repository the agent cd-ed into', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    const sub = agentRepo(r.root);
+    process.env.CLAUDE_PROJECT_DIR = r.root;
+    try {
+      await claude.sessionStart(JSON.stringify({ session_id: 'p1', cwd: r.root, source: 'startup' }));
+      r.write({ 'a.test.ts': SKIPPED });
+      const edit = await claude.postEdit(JSON.stringify({ session_id: 'p1', cwd: sub, tool_name: 'Edit', tool_input: { file_path: path.join(r.root, 'a.test.ts') } }));
+      expect(JSON.parse(edit).hookSpecificOutput.additionalContext).toContain('is now skipped');
+      expect(JSON.parse(await claude.stop(JSON.stringify({ session_id: 'p1', cwd: sub }))).decision).toBe('block');
+    } finally {
+      delete process.env.CLAUDE_PROJECT_DIR;
+    }
+  });
+
+  it('falls back to the payload cwd when the Claude Code project folder is not a repository', async () => {
+    const r = repo({ 'a.test.ts': TEST }).write({ 'a.test.ts': SKIPPED });
+    process.env.CLAUDE_PROJECT_DIR = tempDir();
+    try {
+      expect(JSON.parse(await claude.stop(JSON.stringify({ session_id: 'p2', cwd: r.root }))).decision).toBe('block');
+    } finally {
+      delete process.env.CLAUDE_PROJECT_DIR;
+    }
+  });
+
+  it('is the Cursor project before the payload cwd, when no workspace root is a repository', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    const sub = agentRepo(r.root);
+    process.env.CURSOR_PROJECT_DIR = r.root;
+    try {
+      await cursor.sessionStart(JSON.stringify({ ...cursorCommon(r.root, 'sessionStart'), session_id: 'c1' }));
+      r.write({ 'a.test.ts': SKIPPED });
+      const out = await cursor.stop(JSON.stringify({ ...cursorCommon('/', 'stop'), workspace_roots: [], cwd: sub, status: 'completed', loop_count: 0 }));
+      expect(JSON.parse(out).followup_message).toContain('is now skipped');
+    } finally {
+      delete process.env.CURSOR_PROJECT_DIR;
+    }
+  });
+});
 
 describe('writes in the repository never follow a link', () => {
   it('keeps the outputs out of .git, so a link planted there is never written through', async (ctx) => {

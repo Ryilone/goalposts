@@ -46,13 +46,14 @@ export function isCursorInput(input: object): boolean {
 /**
  * The repository this hook belongs to. Project hooks run from their project's root, so in a
  * workspace with several folders the one that holds the current directory wins; otherwise the
- * first workspace root, then CURSOR_PROJECT_DIR.
+ * first workspace root. Both come from Cursor, not from the agent. Only when no workspace root is a
+ * repository: CURSOR_PROJECT_DIR, then the payload's cwd, which can follow the agent's `cd`.
  */
 function rootFor(input: Partial<CursorInput>): string | null {
   const roots = (Array.isArray(input.workspace_roots) ? input.workspace_roots : []).filter((r): r is string => typeof r === 'string');
   const repos = roots.map((r) => findRoot(r)).filter((r): r is string => r !== null);
   const here = findRoot(process.cwd());
-  return repos.find((r) => r === here) ?? repos[0] ?? findRoot(input.cwd, process.env.CURSOR_PROJECT_DIR) ?? null;
+  return repos.find((r) => r === here) ?? repos[0] ?? findRoot(process.env.CURSOR_PROJECT_DIR, input.cwd) ?? null;
 }
 
 function refFor(input: Partial<CursorInput>): SessionRef | null {
