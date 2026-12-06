@@ -1,4 +1,4 @@
-import { readFileSync, rmSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { postEdit, sessionStart, stop } from '../src/hooks/claude.js';
@@ -6,7 +6,8 @@ import { runInit } from '../src/init.js';
 import { formatHtml } from '../src/output/html.js';
 import { formatMarkdown } from '../src/output/markdown.js';
 import { formatSarif } from '../src/output/sarif.js';
-import { addAccepted, loadLastReport } from '../src/store.js';
+import { acceptedFile, addAccepted, loadLastReport, trustedDir } from '../src/store.js';
+import { git } from '../src/git.js';
 import { repo } from './helpers.js';
 
 const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
@@ -60,7 +61,8 @@ describe('Claude Code hooks', () => {
     const r = repo({ 'a.test.ts': TEST });
     const input = JSON.stringify({ session_id: 's4', cwd: r.root });
     await sessionStart(JSON.stringify({ session_id: 's4', cwd: r.root, source: 'startup' }));
-    r.write({ 'a.test.ts': SKIPPED, '.git/goalposts/accepted.json': JSON.stringify([{ id: 'x', reason: 123 }, null, 'y']) });
+    r.write({ 'a.test.ts': SKIPPED });
+    writeFileSync(acceptedFile(r.root), JSON.stringify([{ id: 'x', reason: 123 }, null, 'y']));
     expect(JSON.parse(await stop(input)).decision).toBe('block');
   });
 
@@ -72,7 +74,7 @@ describe('Claude Code hooks', () => {
     await stop(input);
     const id = loadLastReport(r.root)!.findings[0]!.id;
     addAccepted(r.root, [{ id, reason: 'fine', at: new Date().toISOString() }], false);
-    rmSync(path.join(r.root, '.git/goalposts/sessions/s5.json'));
+    rmSync(path.join(trustedDir(r.root), 'sessions/s5.json'));
     const msg = JSON.parse(await stop(input)).systemMessage;
     expect(msg).toContain(id);
     expect(msg).toContain('no record of when this session started');
@@ -133,5 +135,22 @@ describe('output', () => {
     expect(html).toContain('renders &lt;b&gt;tags&lt;/b&gt;');
     expect(html).not.toContain('<b>tags</b>');
     expect(html).toContain('1 change weakens tests or checks');
+  });
+});
+
+describe('trusted state', () => {
+  it('lives outside the repository, one folder per repository, shared by its worktrees', async () => {
+    const a = repo({ 'a.ts': 'a\n' });
+    const b = repo({ 'b.ts': 'b\n' });
+    expect(trustedDir(a.root).startsWith(process.env.GOALPOSTS_STATE_HOME!)).toBe(true);
+    expect(trustedDir(a.root).startsWith(a.root)).toBe(false);
+    expect(trustedDir(a.root)).not.toBe(trustedDir(b.root));
+    const wt = `${a.root}-wt`;
+    git(a.root, ['worktree', 'add', '-q', wt]);
+    try {
+      expect(trustedDir(wt)).toBe(trustedDir(a.root));
+    } finally {
+      git(a.root, ['worktree', 'remove', '--force', wt]);
+    }
   });
 });

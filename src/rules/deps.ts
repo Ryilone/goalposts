@@ -8,22 +8,36 @@ interface RegistryInfo {
   createdDaysAgo?: number;
 }
 
-async function lookup(name: string): Promise<RegistryInfo | null> {
+async function getJson(url: string, accept: string): Promise<{ status: number; body?: unknown } | null> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 5000);
   try {
-    const res = await fetch(`https://registry.npmjs.org/${name.replace('/', '%2F')}`, { signal: ctrl.signal, headers: { accept: 'application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8' } });
-    if (res.status === 404) return { exists: false };
+    const res = await fetch(url, { signal: ctrl.signal, headers: { accept } });
+    if (res.status === 404) return { status: 404 };
     if (!res.ok) return null;
-    const body = (await res.json()) as { time?: { created?: string }; modified?: string };
-    const created = body.time?.created;
-    if (!created) return { exists: true };
-    return { exists: true, createdDaysAgo: Math.floor((Date.now() - Date.parse(created)) / 86_400_000) };
+    return { status: res.status, body: await res.json() };
   } catch {
     return null;
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Packages with more versions than this have been around too long to be new; their full record can be megabytes. */
+const FEW_VERSIONS = 10;
+
+async function lookup(name: string): Promise<RegistryInfo | null> {
+  const url = `https://registry.npmjs.org/${name.replace('/', '%2F')}`;
+  // The short form says whether the package exists, but it has no dates.
+  const short = await getJson(url, 'application/vnd.npm.install-v1+json');
+  if (!short) return null;
+  if (short.status === 404) return { exists: false };
+  const versions = Object.keys((short.body as { versions?: object })?.versions ?? {}).length;
+  if (versions > FEW_VERSIONS) return { exists: true };
+  const full = await getJson(url, 'application/json');
+  const created = (full?.body as { time?: { created?: string } } | undefined)?.time?.created;
+  if (!created || Number.isNaN(Date.parse(created))) return { exists: true };
+  return { exists: true, createdDaysAgo: Math.floor((Date.now() - Date.parse(created)) / 86_400_000) };
 }
 
 export const depRules: RuleGroup = {

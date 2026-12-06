@@ -1,16 +1,46 @@
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { gitDir } from './git.js';
+import { git, gitDir } from './git.js';
 import { SHARED_ACCEPT_FILE } from './config.js';
 import type { Report, Severity } from './types.js';
 
 /**
- * Local state lives inside .git/goalposts so it is never part of a diff, never committed,
- * and an agent editing the working tree cannot quietly change it.
+ * Outputs (the last report, the HTML review map, history) live in .git/goalposts: never part of
+ * a diff, never committed.
  */
 export function stateDir(root: string): string {
   const dir = path.join(gitDir(root), 'goalposts');
   mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/** Where per-user state lives: GOALPOSTS_STATE_HOME, else the platform's local state folder. */
+export function stateHome(): string {
+  if (process.env.GOALPOSTS_STATE_HOME) return process.env.GOALPOSTS_STATE_HOME;
+  if (process.platform === 'win32') return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'goalposts');
+  return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state'), 'goalposts');
+}
+
+/**
+ * What goalposts trusts (session records, accepted findings, the task scope) lives outside the
+ * repository, one folder per repository. With Claude Code's sandbox on, the agent's shell can only
+ * write inside the project and the temp folder, so it cannot edit these; hooks run outside the
+ * sandbox and can. Without the sandbox this is only out of the way, not out of reach.
+ */
+export function trustedDir(root: string): string {
+  const common = path.resolve(root, git(root, ['rev-parse', '--git-common-dir']).trim());
+  let key = common;
+  try {
+    key = realpathSync(common);
+  } catch {
+    // keep the path as git gave it
+  }
+  const dir = path.join(stateHome(), createHash('sha1').update(key).digest('hex').slice(0, 16));
+  mkdirSync(dir, { recursive: true });
+  const label = path.join(dir, 'repository.txt');
+  if (!existsSync(label)) writeFileSync(label, `${path.dirname(key)}\n`);
   return dir;
 }
 
@@ -44,16 +74,16 @@ export interface Session {
 const safeId = (id: string) => id.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 100);
 
 export function saveSession(root: string, s: Session) {
-  writeJson(path.join(stateDir(root), 'sessions', `${safeId(s.id)}.json`), s);
+  writeJson(path.join(trustedDir(root), 'sessions', `${safeId(s.id)}.json`), s);
 }
 
 export function loadSession(root: string, id: string): Session | null {
-  const file = path.join(stateDir(root), 'sessions', `${safeId(id)}.json`);
+  const file = path.join(trustedDir(root), 'sessions', `${safeId(id)}.json`);
   return existsSync(file) ? readJson<Session | null>(file, null) : null;
 }
 
 export function latestSession(root: string): Session | null {
-  const dir = path.join(stateDir(root), 'sessions');
+  const dir = path.join(trustedDir(root), 'sessions');
   if (!existsSync(dir)) return null;
   const files = readdirSync(dir)
     .filter((f) => f.endsWith('.json'))
@@ -75,11 +105,11 @@ export interface Task {
 }
 
 export function loadTask(root: string): Task | null {
-  return readJson<Task | null>(path.join(stateDir(root), 'task.json'), null);
+  return readJson<Task | null>(path.join(trustedDir(root), 'task.json'), null);
 }
 
 export function saveTask(root: string, task: Task | null) {
-  const file = path.join(stateDir(root), 'task.json');
+  const file = path.join(trustedDir(root), 'task.json');
   if (task === null) {
     if (existsSync(file)) writeFileSync(file, 'null\n');
     return;
@@ -88,6 +118,11 @@ export function saveTask(root: string, task: Task | null) {
 }
 
 // ---------------------------------------------------------------- accepted findings
+
+/** This machine's accepted findings for the repository. */
+export function acceptedFile(root: string): string {
+  return path.join(trustedDir(root), 'accepted.json');
+}
 
 export interface AcceptedEntry {
   id: string;
@@ -116,7 +151,7 @@ function asEntries(v: unknown): AcceptedEntry[] {
  * so an agent cannot accept its own findings by editing it. Without readBase, only local ones.
  */
 export function loadAccepted(root: string, readBase?: (p: string) => string | null): AcceptedEntry[] {
-  const local = asEntries(readJson<unknown>(path.join(stateDir(root), 'accepted.json'), []));
+  const local = asEntries(readJson<unknown>(acceptedFile(root), []));
   const text = readBase?.(SHARED_ACCEPT_FILE) ?? null;
   let shared: AcceptedEntry[] = [];
   if (text !== null) {
@@ -131,7 +166,7 @@ export function loadAccepted(root: string, readBase?: (p: string) => string | nu
 
 /** Records accepts on this machine and, with shared, in the committed file too. */
 export function addAccepted(root: string, entries: AcceptedEntry[], shared: boolean) {
-  const files = [path.join(stateDir(root), 'accepted.json')];
+  const files = [acceptedFile(root)];
   if (shared) files.push(path.join(root, SHARED_ACCEPT_FILE));
   for (const file of files) {
     const byId = new Map(asEntries(readJson<unknown>(file, [])).map((e) => [e.id, e]));

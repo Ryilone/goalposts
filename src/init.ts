@@ -120,11 +120,17 @@ function installGitHook(root: string, cmd: string, steps: InitStep[]) {
 
 const WORKFLOW = `name: goalposts
 
+# Fails a pull request that weakens tests or checks, unless a person with write access approved
+# the pull request at its current commit. Bots and the pull request's author don't count, and any
+# new push needs a new approval.
 on:
   pull_request:
+  pull_request_review:
+    types: [submitted, dismissed]
 
 permissions:
   contents: read
+  pull-requests: read
   security-events: write
 
 jobs:
@@ -138,17 +144,50 @@ jobs:
         with:
           node-version: 22
       - name: Check for weakened tests and checks
+        env:
+          BASE_REF: \${{ github.event.pull_request.base.ref }}
         run: >-
           npx --yes goalposts@latest check
-          --base "origin/\${{ github.base_ref }}"
+          --base "origin/$BASE_REF"
+          --format json
+          --fail-on never
           --sarif-file goalposts.sarif
           --summary-file "$GITHUB_STEP_SUMMARY"
+          > goalposts.json
       - name: Upload findings to code scanning
         if: always()
         uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: goalposts.sarif
           category: goalposts
+      - name: Pass only if nothing was weakened, or a person approved this commit
+        env:
+          GH_TOKEN: \${{ github.token }}
+          REPO: \${{ github.repository }}
+          PR: \${{ github.event.pull_request.number }}
+          HEAD_SHA: \${{ github.event.pull_request.head.sha }}
+          AUTHOR: \${{ github.event.pull_request.user.login }}
+        run: |
+          verdict=$(jq -r .verdict goalposts.json || true)
+          case "$verdict" in
+            pass|warn) exit 0;;
+            fail) ;;
+            *) echo "::error title=goalposts::goalposts did not produce a result."; exit 1;;
+          esac
+          # Each reviewer's latest review on this exact commit.
+          approvers=$(gh api "repos/$REPO/pulls/$PR/reviews" --paginate --jq '.[]' | jq -rs \\
+            --arg sha "$HEAD_SHA" --arg author "$AUTHOR" '
+              map(select(.commit_id == $sha and .user.type == "User" and .user.login != $author))
+              | group_by(.user.login) | map(last) | map(select(.state == "APPROVED")) | .[].user.login')
+          for user in $approvers; do
+            permission=$(gh api "repos/$REPO/collaborators/$user/permission" --jq .permission)
+            case "$permission" in admin|maintain|write)
+              echo "Weakened checks approved by @$user at $HEAD_SHA." | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0;;
+            esac
+          done
+          echo "::error title=goalposts::This pull request weakens tests or checks. Fix them, or have a person with write access approve the pull request at this commit."
+          exit 1
 `;
 
 function installAction(root: string, steps: InitStep[]) {

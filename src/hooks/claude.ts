@@ -11,7 +11,7 @@ import { guardRules } from '../rules/guard.js';
 import { suppressRules } from '../rules/suppress.js';
 import { testRules } from '../rules/tests.js';
 import { clip } from '../rules/types.js';
-import { appendHistory, loadAccepted, loadSession, loadTask, saveLastReport, saveSession, type Session } from '../store.js';
+import { acceptedFile, appendHistory, loadAccepted, loadSession, loadTask, saveLastReport, saveSession, type Session } from '../store.js';
 import type { ChangeSet } from '../types.js';
 
 interface HookInput {
@@ -101,7 +101,7 @@ function newAccepts(root: string, session: Session): string | null {
   if (!fresh.length) return null;
   const list = fresh.slice(0, 5).map((e) => `${e.id}${e.rule ? ` ${e.rule}` : ''}${e.file ? ` in ${e.file}` : ''} ("${clip(e.reason, 60)}")`).join('; ');
   const more = fresh.length > 5 ? ` and ${fresh.length - 5} more` : '';
-  return `goalposts: ${fresh.length === 1 ? 'a finding was' : `${fresh.length} findings were`} accepted during this session: ${list}${more}. If you did not accept ${fresh.length === 1 ? 'it' : 'them'}, remove ${fresh.length === 1 ? 'it' : 'them'} from .git/goalposts/accepted.json.`;
+  return `goalposts: ${fresh.length === 1 ? 'a finding was' : `${fresh.length} findings were`} accepted during this session: ${list}${more}. If you did not accept ${fresh.length === 1 ? 'it' : 'them'}, remove ${fresh.length === 1 ? 'it' : 'them'} from ${acceptedFile(root)}.`;
 }
 
 export async function stop(raw: string): Promise<string> {

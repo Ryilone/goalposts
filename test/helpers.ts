@@ -8,6 +8,9 @@ import { resolveSelection } from '../src/selection.js';
 import type { Finding, Report } from '../src/types.js';
 
 const made: string[] = [];
+
+// Trusted state goes to a per-run folder, never the real ~/.local/state.
+process.env.GOALPOSTS_STATE_HOME ??= mkdtempSync(path.join(tmpdir(), 'goalposts-state-'));
 afterEach(() => {
   while (made.length) rmSync(made.pop()!, { recursive: true, force: true });
 });

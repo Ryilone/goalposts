@@ -42,7 +42,7 @@ npx goalposts init --all
 | --- | --- |
 | `--claude` | Claude Code hooks in `.claude/settings.json` (session start, every edit, stop) |
 | `--git-hook` | A pre-commit hook that checks staged changes (Husky if you use it, `.git/hooks` otherwise) |
-| `--github-action` | `.github/workflows/goalposts.yml`, which posts findings to code scanning and the job summary |
+| `--github-action` | `.github/workflows/goalposts.yml`, which posts findings to code scanning and the job summary, and fails until a person approves a pull request that weakens a check |
 | `--agents-md` | A short section in `AGENTS.md`, read by Codex, Cursor and other agents |
 
 Commit `goalposts.config.json`. Rules are always read from the version before the change, so an agent can't switch a rule off in the same change that breaks it. A config file that is new in a change is not used for that change: the defaults apply until it is committed, and a new config that relaxes the defaults is itself an error.
@@ -134,17 +134,32 @@ Test files are read with the TypeScript parser and cover Vitest, Jest, Mocha, Ja
 
 ## Accepting a finding
 
-Sometimes a check really should change. A person runs `goalposts accept <id> --reason "…"` in a terminal and the finding stops counting on that machine. The id is stable across runs, so accepting it once is enough. Accepted findings are stored in `.git/goalposts/accepted.json`.
+Sometimes a check really should change. A person runs `goalposts accept <id> --reason "…"` in a terminal and the finding stops counting on that machine. The id is stable across runs, so accepting it once is enough. Accepted findings are stored outside the repository, with the rest of what goalposts trusts (see [Where state lives](#where-state-lives)).
 
-With `--shared` the entry also goes to `goalposts.accepted.json`, which you commit and review like any other file. Like the config, that file is read from the version before the change, so an entry counts from the next change on and an agent can't accept its own findings by editing it. Adding entries to it is an error, so the pre-commit hook and CI make a person look at it. In CI that means a pull request that has to weaken a check fails its goalposts job, and a maintainer decides whether to merge past it.
+With `--shared` the entry also goes to `goalposts.accepted.json`, which you commit and review like any other file. Like the config, that file is read from the version before the change, so an entry counts from the next change on and an agent can't accept its own findings by editing it. Adding entries to it is an error, so the pre-commit hook and CI make a person look at it.
+
+In a pull request, the GitHub Action from `init --github-action` is the way to accept. Its goalposts job fails while a check is weakened, until a person with write access approves the pull request at its current commit. Bots and the pull request's author don't count, and a new push needs a new approval. With branch protection requiring the job, a weakened check can't merge without a person signing off on that exact code.
+
+## Where state lives
+
+What goalposts trusts, meaning session records, accepted findings and the task scope, lives outside the repository, one folder per repository:
+
+| System | Folder |
+| --- | --- |
+| macOS, Linux | `~/.local/state/goalposts/` (or `$XDG_STATE_HOME/goalposts/`) |
+| Windows | `%LOCALAPPDATA%\goalposts\` |
+
+Set `GOALPOSTS_STATE_HOME` to use another folder. Each repository's folder has a `repository.txt` that says which repository it belongs to. Outputs, meaning the last report, the HTML review map and history, stay in `.git/goalposts/`.
+
+With [Claude Code's sandbox](https://code.claude.com/docs/en/sandboxing) on, the agent's shell can only write inside the project and the temp folder, so it can't edit that state, while goalposts' hooks run outside the sandbox and can. That makes the sandbox the setting to use with goalposts.
 
 ## Limits
 
-These are speed bumps for an agent that is cutting corners, not security against one that is trying to get around them. An agent with shell access can do anything you can.
+Without the sandbox, these are speed bumps for an agent that is cutting corners, not security against one that is trying to get around them. An agent with unrestricted shell access can do anything you can.
 
-- `accept` refuses to run without a terminal, so an agent can't accept its own findings in passing. An agent with a shell can still fake a terminal or edit `.git/goalposts/accepted.json`, which is why the Stop hook tells you about every accept made during a session.
-- An agent can run `goalposts task --scope` to widen its own scope. The scope rule only warns.
-- Session state lives in `.git/goalposts/`, outside the diff. An agent could edit it there. If the record of a session's start goes missing, the Stop hook says so and reports every accept on the machine, but a careful edit of that record is not detected.
+- `accept` refuses to run without a terminal, so an agent can't accept its own findings in passing. Without the sandbox, an agent can still fake a terminal or edit the accepted file, which is why the Stop hook tells you about every accept made during a session.
+- Without the sandbox, an agent can run `goalposts task --scope` to widen its own scope. The scope rule only warns.
+- Without the sandbox, an agent could edit its session record. If the record goes missing, the Stop hook says so and reports every accept on the machine, but a careful edit is not detected.
 - Test analysis covers JavaScript and TypeScript. Python, Go and Rust tests are not read yet, but their CI workflows, scripts and suppression comments are.
 - Pairing old assertions with new ones is a heuristic. When a test is rewritten from scratch, a removal or loosening may be reported that a person needs to accept.
 
