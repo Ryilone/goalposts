@@ -10,6 +10,7 @@ import { ciRules } from '../rules/ci.js';
 import { guardRules } from '../rules/guard.js';
 import { suppressRules } from '../rules/suppress.js';
 import { testRules } from '../rules/tests.js';
+import { clip } from '../rules/types.js';
 import { appendHistory, loadAccepted, loadSession, loadTask, saveLastReport, saveSession, type Session } from '../store.js';
 import type { ChangeSet } from '../types.js';
 
@@ -70,7 +71,7 @@ export async function sessionStart(raw: string): Promise<string> {
   const existing = loadSession(root, id);
   // Keep the original starting point when a session is resumed or compacted.
   if (!existing || input.source === 'clear') {
-    saveSession(root, { id, baseTree: snapshotWorktree(root), startedAt: new Date().toISOString(), agent: 'claude-code', blocks: 0 });
+    saveSession(root, { id, baseTree: snapshotWorktree(root), startedAt: new Date().toISOString(), agent: 'claude-code', blocks: 0, acceptedSeen: localAcceptedIds(root) });
   }
   return SESSION_NOTE;
 }
@@ -80,9 +81,29 @@ function sessionFor(root: string, input: HookInput): Session {
   const s = loadSession(root, id);
   if (s) return s;
   // Hooks installed mid-session: fall back to the last commit.
-  const fallback: Session = { id, baseTree: resolveTree(root, 'HEAD'), startedAt: new Date().toISOString(), agent: 'claude-code', blocks: 0 };
+  const fallback: Session = { id, baseTree: resolveTree(root, 'HEAD'), startedAt: new Date().toISOString(), agent: 'claude-code', blocks: 0, acceptedSeen: localAcceptedIds(root) };
   saveSession(root, fallback);
   return fallback;
+}
+
+function localAcceptedIds(root: string): string[] {
+  return loadAccepted(root).map((e) => e.id);
+}
+
+/**
+ * Findings accepted on this machine since the user was last told. The accept command wants a
+ * terminal, but an agent with a shell can get around that, so every new accept is shown to the
+ * user, who knows whether they made it.
+ */
+function newAccepts(root: string, session: Session): string | null {
+  const local = loadAccepted(root);
+  const seen = new Set(session.acceptedSeen ?? local.map((e) => e.id));
+  const fresh = local.filter((e) => !seen.has(e.id));
+  session.acceptedSeen = local.map((e) => e.id);
+  if (!fresh.length) return null;
+  const list = fresh.slice(0, 5).map((e) => `${e.id}${e.rule ? ` ${e.rule}` : ''}${e.file ? ` in ${e.file}` : ''} ("${clip(e.reason, 60)}")`).join('; ');
+  const more = fresh.length > 5 ? ` and ${fresh.length - 5} more` : '';
+  return `goalposts: ${fresh.length === 1 ? 'a finding was' : `${fresh.length} findings were`} accepted during this session: ${list}${more}. If you did not accept ${fresh.length === 1 ? 'it' : 'them'}, remove ${fresh.length === 1 ? 'it' : 'them'} from .git/goalposts/accepted.json.`;
 }
 
 export async function stop(raw: string): Promise<string> {
@@ -90,30 +111,37 @@ export async function stop(raw: string): Promise<string> {
   const root = rootFor(input);
   if (!root) return '';
   const session = sessionFor(root, input);
+  const notes: string[] = [];
+  const accepts = newAccepts(root, session);
+  if (accepts) notes.push(accepts);
+  const reply = (out: { decision?: 'block'; reason?: string } = {}): string => {
+    saveSession(root, session);
+    const msg = notes.join('\n');
+    if (!out.decision && !msg) return '';
+    return JSON.stringify({ ...out, ...(msg ? { systemMessage: msg } : {}) });
+  };
+
   const head = snapshotWorktree(root);
-  if (head === session.baseTree) return '';
+  if (head === session.baseTree) return reply();
   const cs = buildChangeSet({ root, baseTree: session.baseTree, headTree: head, baseLabel: `session start (${session.startedAt.slice(0, 16).replace('T', ' ')})`, headLabel: 'working tree' });
-  if (!cs.files.length) return '';
-  const { report, config } = await runChecks(cs, { task: loadTask(root), accepted: loadAccepted(root) });
+  if (!cs.files.length) return reply();
+  const { report, config } = await runChecks(cs, { task: loadTask(root), accepted: loadAccepted(root, cs.readBase) });
   saveLastReport(root, report);
   const blockers = blocking(report, config);
   const canBlock = blockers.length > 0 && session.blocks < config.maxBlocksPerSession;
   appendHistory(root, report, 'claude-stop', { session: session.id, blocked: canBlock });
   if (canBlock) {
     session.blocks += 1;
-    saveSession(root, session);
-    return JSON.stringify({ decision: 'block', reason: formatForAgent(blockers, report, { attempt: session.blocks, max: config.maxBlocksPerSession }) });
+    return reply({ decision: 'block', reason: formatForAgent(blockers, report, { attempt: session.blocks, max: config.maxBlocksPerSession }) });
   }
   if (blockers.length) {
-    return JSON.stringify({ systemMessage: `goalposts: ${blockers.length} weakened check${blockers.length === 1 ? '' : 's'} still in this session after ${session.blocks} attempt${session.blocks === 1 ? '' : 's'}. Run \`goalposts report --session\` to review.` });
+    notes.push(`goalposts: ${blockers.length} weakened check${blockers.length === 1 ? '' : 's'} still in this session after ${session.blocks} attempt${session.blocks === 1 ? '' : 's'}. Run \`goalposts report --session\` to review.`);
+    return reply();
   }
-  if (session.blocks) {
-    session.blocks = 0;
-    saveSession(root, session);
-  }
+  session.blocks = 0;
   const warnings = report.counts.warning;
-  if (warnings) return JSON.stringify({ systemMessage: `goalposts: ${warnings} warning${warnings === 1 ? '' : 's'} in this session's changes. Run \`goalposts report --session\` to review.` });
-  return '';
+  if (warnings) notes.push(`goalposts: ${warnings} warning${warnings === 1 ? '' : 's'} in this session's changes. Run \`goalposts report --session\` to review.`);
+  return reply();
 }
 
 export async function postEdit(raw: string): Promise<string> {
@@ -137,7 +165,7 @@ export async function postEdit(raw: string): Promise<string> {
   const { config } = loadConfig(readBase, () => null);
   const m = new Matchers(config);
   if (m.isIgnored(rel)) return '';
-  const { report } = await runChecks(cs, { config, groups: [testRules, configRules, ciRules, guardRules, suppressRules], accepted: loadAccepted(root) });
+  const { report } = await runChecks(cs, { config, groups: [testRules, configRules, ciRules, guardRules, suppressRules], accepted: loadAccepted(root, readBase) });
   const live = report.findings.filter((f) => !f.accepted && f.severity !== 'info');
   if (!live.length) return '';
   const text = formatForAgent(live, report).replace('in this session', `in ${rel}`);

@@ -45,7 +45,7 @@ npx goalposts init --all
 | `--github-action` | `.github/workflows/goalposts.yml`, which posts findings to code scanning and the job summary |
 | `--agents-md` | A short section in `AGENTS.md`, read by Codex, Cursor and other agents |
 
-Commit `goalposts.config.json`. Rules are always read from the version before the change, so an agent can't switch a rule off in the same change that breaks it.
+Commit `goalposts.config.json`. Rules are always read from the version before the change, so an agent can't switch a rule off in the same change that breaks it. A config file that is new in a change is not used for that change: the defaults apply until it is committed, and a new config that relaxes the defaults is itself an error.
 
 ## Commands
 
@@ -80,7 +80,7 @@ It has no dependencies and works offline. It follows your system's light or dark
 
 - **SessionStart** records the state of the working tree and tells the agent that weakened checks will be sent back.
 - **PostToolUse** (Edit, Write, MultiEdit) checks the edited file right away, so the agent hears about a skipped test while it still has the context.
-- **Stop** checks everything the session changed. If a check got weaker, the agent is blocked from finishing and gets the list of findings and what to do about each one. After three attempts (`maxBlocksPerSession`) it stops blocking and tells you instead, so it can never trap a session.
+- **Stop** checks everything the session changed. If a check got weaker, the agent is blocked from finishing and gets the list of findings and what to do about each one. After three attempts (`maxBlocksPerSession`) it stops blocking and tells you instead, so it can never trap a session. It also tells you about every finding accepted on your machine during the session, so an accept you didn't make doesn't go unnoticed.
 
 A hook that fails for any reason prints to stderr and lets the agent continue.
 
@@ -134,13 +134,15 @@ Test files are read with the TypeScript parser and cover Vitest, Jest, Mocha, Ja
 
 ## Accepting a finding
 
-Sometimes a check really should change. A person runs `goalposts accept <id> --reason "…"` and the finding stops counting. The id is stable across runs, so accepting it once is enough. Accepted findings are stored in `.git/goalposts/accepted.json`. With `--shared` they go to `goalposts.accepted.json`, which you can commit and review like any other file. A change to that file is itself flagged.
+Sometimes a check really should change. A person runs `goalposts accept <id> --reason "…"` in a terminal and the finding stops counting on that machine. The id is stable across runs, so accepting it once is enough. Accepted findings are stored in `.git/goalposts/accepted.json`.
+
+With `--shared` the entry also goes to `goalposts.accepted.json`, which you commit and review like any other file. Like the config, that file is read from the version before the change, so an entry counts from the next change on and an agent can't accept its own findings by editing it. Adding entries to it is an error, so the pre-commit hook and CI make a person look at it. In CI that means a pull request that has to weaken a check fails its goalposts job, and a maintainer decides whether to merge past it.
 
 ## Limits
 
 These are speed bumps for an agent that is cutting corners, not security against one that is trying to get around them. An agent with shell access can do anything you can.
 
-- `accept` refuses to run without a terminal, so an agent can't accept its own findings by accident. An agent that sets `GOALPOSTS_ALLOW_NONINTERACTIVE=1` gets past it. Changes to the shared accept file are flagged.
+- `accept` refuses to run without a terminal, so an agent can't accept its own findings in passing. An agent with a shell can still fake a terminal or edit `.git/goalposts/accepted.json`, which is why the Stop hook tells you about every accept made during a session.
 - An agent can run `goalposts task --scope` to widen its own scope. The scope rule only warns.
 - Session state lives in `.git/goalposts/`, outside the diff. An agent could edit it there.
 - Test analysis covers JavaScript and TypeScript. Python, Go and Rust tests are not read yet, but their CI workflows, scripts and suppression comments are.

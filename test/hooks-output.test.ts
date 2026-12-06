@@ -6,6 +6,7 @@ import { runInit } from '../src/init.js';
 import { formatHtml } from '../src/output/html.js';
 import { formatMarkdown } from '../src/output/markdown.js';
 import { formatSarif } from '../src/output/sarif.js';
+import { addAccepted, loadLastReport } from '../src/store.js';
 import { repo } from './helpers.js';
 
 const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
@@ -37,6 +38,22 @@ describe('Claude Code hooks', () => {
     const input = JSON.stringify({ session_id: 's2', cwd: r.root, source: 'startup' });
     await sessionStart(input);
     expect(await stop(JSON.stringify({ session_id: 's2', cwd: r.root }))).toBe('');
+  });
+
+  it('tells the user about findings accepted during the session', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    const input = (extra: object = {}) => JSON.stringify({ session_id: 's3', cwd: r.root, ...extra });
+    await sessionStart(input({ source: 'startup' }));
+    r.write({ 'a.test.ts': SKIPPED });
+    expect(JSON.parse(await stop(input())).decision).toBe('block');
+
+    const id = loadLastReport(r.root)!.findings[0]!.id;
+    addAccepted(r.root, [{ id, reason: 'the agent says it is fine', at: new Date().toISOString(), rule: 'tests/skipped-test', file: 'a.test.ts' }], false);
+    const out = JSON.parse(await stop(input()));
+    expect(out.decision).toBeUndefined();
+    expect(out.systemMessage).toContain('accepted during this session');
+    expect(out.systemMessage).toContain(id);
+    expect(await stop(input())).toBe('');
   });
 
   it('stays quiet outside a git repository', async () => {

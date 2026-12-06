@@ -70,7 +70,7 @@ export function defaultConfig(): Config {
 export interface LoadedConfig {
   config: Config;
   /** Where the config came from. */
-  source: 'base' | 'head' | 'default';
+  source: 'base' | 'default';
   /** Problems reading the config file. */
   problems: string[];
 }
@@ -113,14 +113,14 @@ export function parseConfig(text: string, problems: string[]): Partial<Config> {
 
 /**
  * Config is read from the BASE of the change, so an agent cannot switch a rule off in the same
- * change it is being checked on. A brand-new config file (no base version) is read from the head.
+ * change it is being checked on. A config file that is new in this change is never used for it:
+ * the defaults apply until it is committed.
  */
 export function loadConfig(readBase: (p: string) => string | null, readHead: (p: string) => string | null): LoadedConfig {
   const problems: string[] = [];
   const base = readBase(CONFIG_FILE);
   if (base !== null) return { config: { ...defaultConfig(), ...parseConfig(base, problems) }, source: 'base', problems };
-  const head = readHead(CONFIG_FILE);
-  if (head !== null) return { config: { ...defaultConfig(), ...parseConfig(head, problems) }, source: 'head', problems };
+  if (readHead(CONFIG_FILE) !== null) problems.push(`${CONFIG_FILE} is new in this change, so this run used the defaults. It takes effect once it is committed.`);
   return { config: defaultConfig(), source: 'default', problems };
 }
 

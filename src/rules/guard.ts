@@ -1,8 +1,8 @@
 import { parse as parseJsonc } from 'jsonc-parser';
 import YAML from 'yaml';
-import { CONFIG_FILE, SHARED_ACCEPT_FILE } from '../config.js';
+import { CONFIG_FILE, DEFAULT_IGNORE, DEFAULT_PROTECTED, DEFAULT_TEST_GLOBS, defaultConfig, parseConfig, SHARED_ACCEPT_FILE } from '../config.js';
 import { CHECK_WORDS, clip, type Draft, type RuleContext, type RuleGroup } from './types.js';
-import type { FileChange } from '../types.js';
+import { SEVERITY_RANK, type FileChange, type Severity } from '../types.js';
 
 function strings(v: unknown, out: string[] = []): string[] {
   if (typeof v === 'string') out.push(v);
@@ -85,6 +85,35 @@ function checkHookManager(f: FileChange, out: Draft[]) {
   });
 }
 
+const rank = (s: Severity | 'off') => (s === 'off' ? -1 : SEVERITY_RANK[s]);
+
+/** What a new config would relax compared with the defaults it replaces. */
+function relaxedSettings(text: string | null, ruleDefaults: Map<string, Severity>): string[] {
+  if (text === null) return [];
+  const cfg = parseConfig(text, []);
+  const out: string[] = [];
+  for (const [key, level] of Object.entries(cfg.rules ?? {})) {
+    const ids = key.endsWith('/*') ? [...ruleDefaults.keys()].filter((id) => id.startsWith(key.slice(0, -1))) : [key];
+    if (ids.some((id) => rank(level) < rank(ruleDefaults.get(id) ?? 'info'))) out.push(`sets ${key} to ${level}`);
+  }
+  const extraIgnore = (cfg.ignore ?? []).filter((g) => !DEFAULT_IGNORE.includes(g));
+  if (extraIgnore.length) out.push(`ignores ${clip(extraIgnore.join(', '), 60)}`);
+  const unprotected = DEFAULT_PROTECTED.filter((g) => cfg.protected && !cfg.protected.includes(g));
+  if (unprotected.length) out.push(`removes ${clip(unprotected.join(', '), 60)} from the protected list`);
+  if (cfg.testFiles && cfg.testFiles.join('|') !== DEFAULT_TEST_GLOBS.join('|')) out.push('replaces the test file globs');
+  if (cfg.maxBlocksPerSession !== undefined && cfg.maxBlocksPerSession < defaultConfig().maxBlocksPerSession) out.push(`lowers maxBlocksPerSession to ${cfg.maxBlocksPerSession}`);
+  return out;
+}
+
+function acceptedIds(text: string | null): Set<string> {
+  try {
+    const v: unknown = text === null ? [] : JSON.parse(text);
+    return new Set(Array.isArray(v) ? v.map((e) => (e as { id?: unknown })?.id).filter((id): id is string => typeof id === 'string') : []);
+  } catch {
+    return new Set();
+  }
+}
+
 export const guardRules: RuleGroup = {
   rules: [{ id: 'config/guard-tampered', title: 'Guard tampered', severity: 'error', description: 'The goalposts config, accepted findings, agent hooks or git hooks were changed or removed.' }],
   run(ctx: RuleContext) {
@@ -101,8 +130,33 @@ export const guardRules: RuleGroup = {
           hint: 'Leave the goalposts config to the user.',
           key: 'config',
         });
+      } else if (p === CONFIG_FILE) {
+        // A new config is not used for this change, but it would govern every change after it.
+        const relaxed = relaxedSettings(f.after, ctx.ruleDefaults);
+        if (relaxed.length) {
+          out.push({
+            rule: 'config/guard-tampered',
+            file: p,
+            line: 1,
+            message: `Added ${CONFIG_FILE}, which ${relaxed.join('; ')}. It is not used for this change but would apply to every later one.`,
+            hint: 'Leave the goalposts config to the user.',
+            key: `config-added:${relaxed.join('|')}`,
+          });
+        }
       } else if (p === SHARED_ACCEPT_FILE) {
-        out.push({ rule: 'config/guard-tampered', severity: 'warning', file: p, line: 1, message: `Accepted findings in ${SHARED_ACCEPT_FILE} changed. Confirm a person approved them.`, key: 'accepted' });
+        // Shared accepts are read from the base, so new entries do not count here. Once committed they would.
+        const before = acceptedIds(f.before);
+        const added = [...acceptedIds(f.after)].filter((id) => !before.has(id)).sort();
+        if (added.length) {
+          out.push({
+            rule: 'config/guard-tampered',
+            file: p,
+            line: 1,
+            message: `Added ${added.length === 1 ? 'an accepted finding' : `${added.length} accepted findings`} to ${SHARED_ACCEPT_FILE}: ${clip(added.join(', '), 80)}. They do not count for this change; once committed they would.`,
+            hint: 'Only a person accepts findings, with `goalposts accept`. Leave this file to the user.',
+            key: `accepted:${added.join(',')}`,
+          });
+        }
       } else if (/^\.claude\/settings(\.local)?\.json$/.test(p)) {
         checkClaudeSettings(f, out);
       } else if (p.startsWith('.husky/') || p === 'lefthook.yml' || p === '.lefthook.yml' || p === '.pre-commit-config.yaml' || p === '.cursor/hooks.json') {

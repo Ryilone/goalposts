@@ -1,4 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { runChecks } from '../src/engine.js';
+import { git } from '../src/git.js';
+import { runInit } from '../src/init.js';
+import { resolveSelection } from '../src/selection.js';
+import { loadAccepted } from '../src/store.js';
 import { only, repo, rules } from './helpers.js';
 
 const WORKFLOW = `name: ci
@@ -84,5 +89,50 @@ describe('scope and accepting', () => {
     const second = await r.check({ accepted: [{ id, rule: 'tests/skipped-test', file: 'a.test.ts', reason: 'flaky upstream', at: '2026-12-05T00:00:00Z' }] });
     expect(second.findings[0]!.accepted?.reason).toBe('flaky upstream');
     expect(second.verdict).toBe('pass');
+  });
+});
+
+describe('trust boundary', () => {
+  const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
+  const SKIPPED = TEST.replace("it('works'", "it.skip('works'");
+
+  async function checkWithAccepts(root: string) {
+    const { cs } = resolveSelection(root, {});
+    return (await runChecks(cs, { accepted: loadAccepted(root, cs.readBase) })).report;
+  }
+
+  it('ignores accepts written into the shared file in the same change, and honours them once committed', async () => {
+    const r = repo({ 'a.test.ts': TEST }).write({ 'a.test.ts': SKIPPED });
+    const id = only(await r.check(), 'tests/skipped-test')[0]!.id;
+    r.write({ 'goalposts.accepted.json': JSON.stringify([{ id, reason: 'fine', at: '2026-12-05T00:00:00Z' }]) });
+
+    const same = await checkWithAccepts(r.root);
+    expect(only(same, 'tests/skipped-test')[0]!.accepted).toBeUndefined();
+    const guard = only(same, 'config/guard-tampered');
+    expect(guard.map((f) => f.severity)).toEqual(['error']);
+    expect(guard[0]!.message).toContain(id);
+    expect(same.verdict).toBe('fail');
+
+    git(r.root, ['add', 'goalposts.accepted.json']);
+    git(r.root, ['commit', '-q', '--no-verify', '-m', 'accept']);
+    const later = await checkWithAccepts(r.root);
+    expect(only(later, 'tests/skipped-test')[0]!.accepted?.reason).toBe('fine');
+    expect(later.verdict).toBe('pass');
+  });
+
+  it('uses the defaults when a change adds its own config, and flags a new config that relaxes rules', async () => {
+    const r = repo({ 'a.test.ts': TEST }).write({ 'a.test.ts': SKIPPED, 'goalposts.config.json': JSON.stringify({ rules: { 'tests/*': 'off' }, maxBlocksPerSession: 0 }) });
+    const report = await r.check();
+    expect(only(report, 'tests/skipped-test')[0]!.severity).toBe('error');
+    const guard = only(report, 'config/guard-tampered')[0]!;
+    expect(guard.severity).toBe('error');
+    expect(guard.message).toContain('sets tests/* to off');
+    expect(guard.message).toContain('lowers maxBlocksPerSession to 0');
+  });
+
+  it('does not flag the config that init writes', async () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    runInit(r.root, { command: 'goalposts' });
+    expect(only(await r.check(), 'config/guard-tampered')).toEqual([]);
   });
 });

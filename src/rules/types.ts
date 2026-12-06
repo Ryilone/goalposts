@@ -1,5 +1,5 @@
 import type { Config, Matchers } from '../config.js';
-import type { ChangeSet, FileChange, Finding, RuleMeta } from '../types.js';
+import type { ChangeSet, FileChange, Finding, RuleMeta, Severity } from '../types.js';
 
 export interface RuleContext {
   cs: ChangeSet;
@@ -8,6 +8,8 @@ export interface RuleContext {
   /** Changed files minus ignored paths. */
   files: FileChange[];
   online: boolean;
+  /** Each rule's built-in severity, before any config. */
+  ruleDefaults: Map<string, Severity>;
 }
 
 export type Draft = Omit<Finding, 'id' | 'severity'> & { severity?: Finding['severity'] };

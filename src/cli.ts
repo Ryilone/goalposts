@@ -140,7 +140,7 @@ async function checkReport(v: Parsed['values'], root: string): Promise<{ report:
     scope: (v.scope as string[] | undefined) ?? [],
     task: loadTask(root),
     online: v.online as boolean | undefined,
-    accepted: loadAccepted(root),
+    accepted: loadAccepted(root, resolved.cs.readBase),
   });
   for (const p of configProblems) process.stderr.write(`${pc.yellow('goalposts:')} ${p}\n`);
   return { report, blockOn: config.blockOn, mode: resolved.mode, session: resolved.session?.id, files: resolved.cs.files };
@@ -236,15 +236,14 @@ async function cmdAccept(v: Parsed['values'], ids: string[]) {
   if (!ids.length) fail('give the id of at least one finding (shown in brackets by `goalposts check`)');
   const reason = (v.reason as string | undefined)?.trim();
   if (!reason) fail('--reason is required: say why this change is fine');
-  if (!process.stdin.isTTY && process.env.GOALPOSTS_ALLOW_NONINTERACTIVE !== '1') {
-    fail('accept has to be run by a person in a terminal. (Scripts can set GOALPOSTS_ALLOW_NONINTERACTIVE=1.)');
-  }
+  // A speed bump, not a lock: the Stop hook also tells the user about every accept made during a session.
+  if (!process.stdin.isTTY || !process.stdout.isTTY) fail('accept has to be run by a person in a terminal.');
   const last = loadLastReport(root);
   const found = ids.map((id) => ({ id, f: last?.findings.find((x) => x.id === id) }));
   const missing = found.filter((x) => !x.f).map((x) => x.id);
   if (missing.length && !v.force) fail(`not in the last check: ${missing.join(', ')}. Run \`goalposts check\` first, or pass --force.`);
   for (const { id, f } of found) process.stdout.write(`  ${pc.dim(id)}  ${f ? `${f.rule}  ${f.file}${f.line ? `:${f.line}` : ''}\n        ${f.message}` : '(not in the last check)'}\n`);
-  if (!v.yes && process.stdin.isTTY) {
+  if (!v.yes) {
     const rl = createInterface({ input: process.stdin, output: process.stdout });
     const answer = (await rl.question(`Accept ${ids.length === 1 ? 'this finding' : `these ${ids.length} findings`}? [y/N] `)).trim().toLowerCase();
     rl.close();
@@ -255,7 +254,7 @@ async function cmdAccept(v: Parsed['values'], ids: string[]) {
   }
   const at = new Date().toISOString();
   addAccepted(root, found.map(({ id, f }) => ({ id, reason, at, rule: f?.rule, file: f?.file, message: f?.message })), Boolean(v.shared));
-  process.stdout.write(`Accepted ${ids.length} finding${ids.length === 1 ? '' : 's'}${v.shared ? ' in goalposts.accepted.json (commit it so CI sees it)' : ' on this machine'}.\n`);
+  process.stdout.write(`Accepted ${ids.length} finding${ids.length === 1 ? '' : 's'}${v.shared ? ' on this machine and in goalposts.accepted.json (it counts in CI from the next change after it is committed)' : ' on this machine'}.\n`);
 }
 
 function cmdHistory(v: Parsed['values']) {

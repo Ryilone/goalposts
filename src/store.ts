@@ -35,6 +35,8 @@ export interface Session {
   startedAt: string;
   agent: string;
   blocks: number;
+  /** Ids accepted on this machine that the user has already been told about. */
+  acceptedSeen?: string[];
 }
 
 const safeId = (id: string) => id.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 100);
@@ -94,19 +96,38 @@ export interface AcceptedEntry {
   message?: string;
 }
 
-export function loadAccepted(root: string): AcceptedEntry[] {
-  const local = readJson<AcceptedEntry[]>(path.join(stateDir(root), 'accepted.json'), []);
-  const sharedFile = path.join(root, SHARED_ACCEPT_FILE);
-  const shared = existsSync(sharedFile) ? readJson<AcceptedEntry[]>(sharedFile, []) : [];
-  return [...(Array.isArray(local) ? local : []), ...(Array.isArray(shared) ? shared : [])];
+function asEntries(v: unknown): AcceptedEntry[] {
+  return Array.isArray(v) ? v.filter((e): e is AcceptedEntry => Boolean(e) && typeof (e as AcceptedEntry).id === 'string') : [];
 }
 
+/**
+ * Findings a person accepted: those on this machine, plus the shared file as it was at the BASE
+ * of the change. Like the config, the shared file is never read from the change being checked,
+ * so an agent cannot accept its own findings by editing it. Without readBase, only local ones.
+ */
+export function loadAccepted(root: string, readBase?: (p: string) => string | null): AcceptedEntry[] {
+  const local = asEntries(readJson<unknown>(path.join(stateDir(root), 'accepted.json'), []));
+  const text = readBase?.(SHARED_ACCEPT_FILE) ?? null;
+  let shared: AcceptedEntry[] = [];
+  if (text !== null) {
+    try {
+      shared = asEntries(JSON.parse(text));
+    } catch {
+      // an unreadable shared file accepts nothing
+    }
+  }
+  return [...local, ...shared];
+}
+
+/** Records accepts on this machine and, with shared, in the committed file too. */
 export function addAccepted(root: string, entries: AcceptedEntry[], shared: boolean) {
-  const file = shared ? path.join(root, SHARED_ACCEPT_FILE) : path.join(stateDir(root), 'accepted.json');
-  const current = readJson<AcceptedEntry[]>(file, []);
-  const byId = new Map(current.map((e) => [e.id, e]));
-  for (const e of entries) byId.set(e.id, e);
-  writeJson(file, [...byId.values()]);
+  const files = [path.join(stateDir(root), 'accepted.json')];
+  if (shared) files.push(path.join(root, SHARED_ACCEPT_FILE));
+  for (const file of files) {
+    const byId = new Map(asEntries(readJson<unknown>(file, [])).map((e) => [e.id, e]));
+    for (const e of entries) byId.set(e.id, e);
+    writeJson(file, [...byId.values()]);
+  }
 }
 
 // ---------------------------------------------------------------- history

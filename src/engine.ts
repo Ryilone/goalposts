@@ -54,7 +54,8 @@ export async function runChecks(cs: ChangeSet, opts: CheckOptions = {}): Promise
   const scope = [...(opts.task?.scope ?? []), ...(opts.scope ?? [])];
   const m = new Matchers(cfg, scope);
   const files = cs.files.filter((f) => !m.isIgnored(f.path));
-  const ctx: RuleContext = { cs, cfg, m, files, online: opts.online ?? cfg.online };
+  const ruleDefaults = new Map(ALL_RULES.map((r) => [r.id, r.severity]));
+  const ctx: RuleContext = { cs, cfg, m, files, online: opts.online ?? cfg.online, ruleDefaults };
 
   const drafts: Draft[] = [];
   for (const group of opts.groups ?? RULE_GROUPS) drafts.push(...(await group.run(ctx)));
