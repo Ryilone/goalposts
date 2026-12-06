@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { readBlob } from '../git.js';
 import { loadSession } from '../store.js';
-import { checkEdit, checkStop, findRoot, parseJson, startSession, type SessionRef } from './session.js';
+import { checkEdit, checkStop, failureNote, findRoot, parseJson, startSession, type SessionRef } from './session.js';
 
 /**
  * Cursor agent hooks, installed in the project's .cursor/hooks.json. Cursor's docs now live at
@@ -89,6 +89,19 @@ export async function stop(raw: string): Promise<string> {
   const quiet = result.notes.filter((n) => n !== result.accepts);
   if (quiet.length) process.stderr.write(`${quiet.join('\n')}\n`);
   return parts.length ? JSON.stringify({ followup_message: parts.join('\n\n') }) : '';
+}
+
+/**
+ * Printed when the stop hook crashed. Cursor's only answer is a follow-up, which sends the agent
+ * back, so it goes out on the first stop of a run of follow-ups only (loop_count 0): it asks the
+ * agent to tell the user the session went unchecked, and a crash that keeps happening can't keep
+ * the agent going. A crash could be provoked on purpose, so it must not pass in silence.
+ */
+export function stopFailed(message: string, raw: string): string {
+  const input = parseJson<CursorInput>(raw);
+  if (input.status && input.status !== 'completed') return '';
+  if (input.loop_count !== 0) return '';
+  return JSON.stringify({ followup_message: `${FOR_USER}\n${failureNote(message)}` });
 }
 
 /** The edited file's path from a Write tool call. Cursor documents tool_input as an object; a JSON string is also read. */

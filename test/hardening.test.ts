@@ -3,6 +3,7 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import * as claude from '../src/hooks/claude.js';
 import * as cursor from '../src/hooks/cursor.js';
+import { callHook, HOOKS } from '../src/hooks/index.js';
 import { git, gitDir } from '../src/git.js';
 import { runInit } from '../src/init.js';
 import { resolveSelection } from '../src/selection.js';
@@ -202,5 +203,44 @@ describe('a broken .git/goalposts', () => {
     appendHistory(r.root, report, 'range');
     expect(loadLastReport(r.root)?.findings.map((f) => f.rule)).toEqual(['tests/skipped-test']);
     expect(readHistory(r.root)).toHaveLength(1);
+  });
+
+  it('a crashed Cursor stop hook asks the agent, once, to tell the user', async () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const stopInput = (extra: object) => JSON.stringify({ ...cursorCommon(r.root, 'stop'), status: 'completed', loop_count: 0, ...extra });
+    const hook = HOOKS['cursor-stop']!;
+    const run = hook.run;
+    hook.run = async () => {
+      throw new Error('EEXIST: file already exists, mkdir .git/goalposts');
+    };
+    try {
+      const first = await callHook('cursor-stop', stopInput({}));
+      expect(first.code).toBe(0);
+      expect(first.err).toContain('goalposts hook cursor-stop failed: EEXIST');
+      const message = JSON.parse(first.out).followup_message as string;
+      expect(message).toContain('Repeat it to the user word for word');
+      expect(message).toContain('goalposts could not check this session (EEXIST');
+      // Not again in the same run of follow-ups, so a crash that keeps happening can't keep the agent going.
+      expect((await callHook('cursor-stop', stopInput({ loop_count: 1 }))).out).toBe('');
+      expect((await callHook('cursor-stop', stopInput({ status: 'aborted' }))).out).toBe('');
+    } finally {
+      hook.run = run;
+    }
+  });
+
+  it('a crashed Claude Code or Codex stop hook tells the user directly', async () => {
+    for (const name of ['claude-stop', 'codex-stop']) {
+      const hook = HOOKS[name]!;
+      const run = hook.run;
+      hook.run = async () => {
+        throw new Error('boom');
+      };
+      try {
+        const out = JSON.parse((await callHook(name, '{}')).out);
+        expect(out).toEqual({ systemMessage: expect.stringContaining('goalposts could not check this session (boom)') });
+      } finally {
+        hook.run = run;
+      }
+    }
   });
 });
