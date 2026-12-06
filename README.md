@@ -144,7 +144,7 @@ These are speed bumps for an agent that is cutting corners, not security against
 
 - `accept` refuses to run without a terminal, so an agent can't accept its own findings in passing. An agent with a shell can still fake a terminal or edit `.git/goalposts/accepted.json`, which is why the Stop hook tells you about every accept made during a session.
 - An agent can run `goalposts task --scope` to widen its own scope. The scope rule only warns.
-- Session state lives in `.git/goalposts/`, outside the diff. An agent could edit it there.
+- Session state lives in `.git/goalposts/`, outside the diff. An agent could edit it there. If the record of a session's start goes missing, the Stop hook says so and reports every accept on the machine, but a careful edit of that record is not detected.
 - Test analysis covers JavaScript and TypeScript. Python, Go and Rust tests are not read yet, but their CI workflows, scripts and suppression comments are.
 - Pairing old assertions with new ones is a heuristic. When a test is rewritten from scratch, a removal or loosening may be reported that a person needs to accept.
 

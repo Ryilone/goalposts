@@ -3,7 +3,7 @@ import path from 'node:path';
 import { buildChangeSet, singleFileChange } from '../changeset.js';
 import { loadConfig, Matchers } from '../config.js';
 import { blocking, runChecks } from '../engine.js';
-import { blobId, git, GitError, hashFile, readBlob, repoRoot, resolveTree, snapshotWorktree } from '../git.js';
+import { blobId, GitError, hashFile, readBlob, repoRoot, resolveTree, snapshotWorktree } from '../git.js';
 import { formatForAgent } from '../output/text.js';
 import { configRules } from '../rules/config.js';
 import { ciRules } from '../rules/ci.js';
@@ -71,7 +71,7 @@ export async function sessionStart(raw: string): Promise<string> {
   const existing = loadSession(root, id);
   // Keep the original starting point when a session is resumed or compacted.
   if (!existing || input.source === 'clear') {
-    saveSession(root, { id, baseTree: snapshotWorktree(root), startedAt: new Date().toISOString(), agent: 'claude-code', blocks: 0, acceptedSeen: [] });
+    saveSession(root, { id, baseTree: snapshotWorktree(root), startedAt: new Date().toISOString(), agent: 'claude-code', blocks: 0, acceptedSeen: loadAccepted(root).map((e) => e.id) });
   }
   return SESSION_NOTE;
 }
@@ -80,32 +80,23 @@ function sessionFor(root: string, input: HookInput): Session {
   const id = input.session_id || 'default';
   const s = loadSession(root, id);
   if (s) return s;
-  // Hooks installed mid-session, or the session file is gone: fall back to the last commit, and
-  // treat the session as starting then, so accepts made since are still reported.
-  const fallback: Session = { id, baseTree: resolveTree(root, 'HEAD'), startedAt: headTime(root), agent: 'claude-code', blocks: 0, acceptedSeen: [] };
+  // Hooks installed mid-session, or the session file is gone: fall back to the last commit. With no
+  // record of which accepts existed at the start, every local accept is reported, and so is the rebuild.
+  const fallback: Session = { id, baseTree: resolveTree(root, 'HEAD'), startedAt: new Date().toISOString(), agent: 'claude-code', blocks: 0, acceptedSeen: [], rebuilt: true };
   saveSession(root, fallback);
   return fallback;
 }
 
-function headTime(root: string): string {
-  try {
-    return new Date(git(root, ['log', '-1', '--format=%cI', 'HEAD']).trim()).toISOString();
-  } catch {
-    return new Date(0).toISOString();
-  }
-}
-
 /**
- * Findings accepted on this machine since the session started that the user has not been told
- * about. The accept command wants a terminal, but an agent with a shell can get around that, so
- * every new accept is shown to the user, who knows whether they made it. An accept with no
- * readable time counts as new.
+ * Findings accepted on this machine that were not there when the session started and that the user
+ * has not been told about. The accept command wants a terminal, but an agent with a shell can get
+ * around that, so every new accept is shown to the user, who knows whether they made it. The time
+ * written in an entry is never used to hide it, since whoever writes the entry chooses it.
  */
 function newAccepts(root: string, session: Session): string | null {
   const local = loadAccepted(root);
-  const since = Date.parse(session.startedAt);
   const seen = new Set(session.acceptedSeen ?? []);
-  const fresh = local.filter((e) => !seen.has(e.id) && !(Date.parse(e.at) < since));
+  const fresh = local.filter((e) => !seen.has(e.id));
   session.acceptedSeen = [...seen, ...fresh.map((e) => e.id)];
   if (!fresh.length) return null;
   const list = fresh.slice(0, 5).map((e) => `${e.id}${e.rule ? ` ${e.rule}` : ''}${e.file ? ` in ${e.file}` : ''} ("${clip(e.reason, 60)}")`).join('; ');
@@ -119,6 +110,10 @@ export async function stop(raw: string): Promise<string> {
   if (!root) return '';
   const session = sessionFor(root, input);
   const notes: string[] = [];
+  if (session.rebuilt) {
+    notes.push('goalposts: there was no record of when this session started, so it was checked against the last commit. Changes committed during the session were not checked.');
+    session.rebuilt = false;
+  }
   const accepts = newAccepts(root, session);
   if (accepts) notes.push(accepts);
   const reply = (out: { decision?: 'block'; reason?: string } = {}): string => {

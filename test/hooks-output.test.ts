@@ -73,7 +73,24 @@ describe('Claude Code hooks', () => {
     const id = loadLastReport(r.root)!.findings[0]!.id;
     addAccepted(r.root, [{ id, reason: 'fine', at: new Date().toISOString() }], false);
     rmSync(path.join(r.root, '.git/goalposts/sessions/s5.json'));
-    expect(JSON.parse(await stop(input)).systemMessage).toContain(id);
+    const msg = JSON.parse(await stop(input)).systemMessage;
+    expect(msg).toContain(id);
+    expect(msg).toContain('no record of when this session started');
+  });
+
+  it('reports an accept even when its recorded time is before the session', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    const input = JSON.stringify({ session_id: 's6', cwd: r.root });
+    await sessionStart(JSON.stringify({ session_id: 's6', cwd: r.root, source: 'startup' }));
+    addAccepted(r.root, [{ id: 'deadbeef', reason: 'old, honest', at: '2020-01-01T00:00:00Z' }], false);
+    expect(JSON.parse(await stop(input)).systemMessage).toContain('deadbeef');
+  });
+
+  it('does not report accepts that existed before the session started', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    addAccepted(r.root, [{ id: 'cafef00d', reason: 'from last week', at: '2026-11-28T00:00:00Z' }], false);
+    await sessionStart(JSON.stringify({ session_id: 's7', cwd: r.root, source: 'startup' }));
+    expect(await stop(JSON.stringify({ session_id: 's7', cwd: r.root }))).toBe('');
   });
 
   it('stays quiet outside a git repository', async () => {

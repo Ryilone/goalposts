@@ -35,8 +35,10 @@ export interface Session {
   startedAt: string;
   agent: string;
   blocks: number;
-  /** Ids accepted on this machine that the user has already been told about. */
+  /** Ids accepted on this machine when the session started, plus those the user has been told about since. */
   acceptedSeen?: string[];
+  /** The session record was missing and was rebuilt from HEAD; the user has not been told yet. */
+  rebuilt?: boolean;
 }
 
 const safeId = (id: string) => id.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 100);
