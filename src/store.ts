@@ -16,6 +16,24 @@ export function stateDir(root: string): string {
   return dir;
 }
 
+/**
+ * One spelling per folder. Windows has several (C:/x and C:\\x, short 8.3 names like RUNNER~1, any
+ * letter case), and git and the hook payloads don't agree on which they use.
+ */
+export function canonicalPath(p: string): string {
+  let key = path.resolve(p);
+  try {
+    key = realpathSync.native(key);
+  } catch {
+    try {
+      key = realpathSync(key);
+    } catch {
+      // keep the resolved path
+    }
+  }
+  return process.platform === 'win32' ? key.replace(/\//g, '\\').toLowerCase() : key;
+}
+
 /** Where per-user state lives: GOALPOSTS_STATE_HOME, else the platform's local state folder. */
 export function stateHome(): string {
   if (process.env.GOALPOSTS_STATE_HOME) return process.env.GOALPOSTS_STATE_HOME;
@@ -31,12 +49,7 @@ export function stateHome(): string {
  */
 export function trustedDir(root: string): string {
   // Keyed on the working copy's real path, not on anything inside .git that the agent could redirect.
-  let key = path.resolve(root);
-  try {
-    key = realpathSync(key);
-  } catch {
-    // keep the resolved path
-  }
+  const key = canonicalPath(root);
   const dir = path.join(stateHome(), createHash('sha1').update(key).digest('hex').slice(0, 16));
   mkdirSync(dir, { recursive: true });
   const label = path.join(dir, 'repository.txt');
