@@ -109,6 +109,23 @@ describe('agent hooks run a pinned copy of goalposts', () => {
       expect(JSON.parse(await claude.stop(cursorStop(other.root))).decision).toBe('block');
     }
   });
+
+  it('steps aside only for the pinned copy in the state folder, not any cli.js outside the repository', async () => {
+    // The sandbox lets the agent write $TMPDIR too, so a cli.js there is as much the agent's as one in the repository,
+    // even laid out like the pinned copy.
+    const loose = path.join(tempDir(), 'cli.js');
+    const lookalike = path.join(tempDir(), 'runtime', '1.0.0', 'node_modules', 'goalposts', 'dist', 'cli.js');
+    for (const cli of [loose, lookalike]) {
+      mkdirSync(path.dirname(cli), { recursive: true });
+      writeFileSync(cli, 'process.exit(0);\n');
+      const other = repo({ 'a.test.ts': TEST });
+      runInit(other.root, { cursor: true, command: `node "${cli.replace(/\\/g, '/')}"` });
+      other.commit('hooks');
+      await cursor.sessionStart(JSON.stringify({ ...cursorCommon(other.root, 'sessionStart'), session_id: 'c1' }));
+      other.write({ 'a.test.ts': SKIPPED });
+      expect(JSON.parse(await claude.stop(cursorStop(other.root))).decision).toBe('block');
+    }
+  });
 });
 
 describe('the repository a hook checks', () => {

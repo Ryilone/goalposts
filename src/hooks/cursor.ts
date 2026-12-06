@@ -1,9 +1,9 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { readBlob } from '../git.js';
-import { parseHookCommand } from '../init.js';
+import { isPinnedCli, parseHookCommand } from '../init.js';
 import { loadSession } from '../store.js';
-import { checkEdit, checkStop, failureNote, findRoot, parseJson, relativeToRoot, startSession, type SessionRef } from './session.js';
+import { checkEdit, checkStop, failureNote, findRoot, parseJson, startSession, type SessionRef } from './session.js';
 
 /**
  * Cursor agent hooks, installed in the project's .cursor/hooks.json. Cursor's docs now live at
@@ -127,14 +127,15 @@ const CURSOR_EVENT: Record<string, string> = { 'cursor-session-start': 'sessionS
 
 /**
  * A goalposts hook command in a form `goalposts init` writes that runs code out of the agent's reach:
- * the bare name, or node with an absolute path to a cli.js outside the repository (the pinned copy).
- * `npx goalposts` runs node_modules/.bin/goalposts and a cli.js in the repository is a file the
- * agent can edit, so with those Cursor's hook would run the agent's code and nothing would check.
+ * the bare name, or node with the pinned copy's cli.js, which is in the state folder. `npx
+ * goalposts` runs node_modules/.bin/goalposts, and any other cli.js could be one the agent wrote
+ * (in the repository, or in $TMPDIR, which the sandbox lets it write too), so with those Cursor's
+ * hook could run the agent's code and nothing would check.
  */
-function isOurCommand(command: string, hook: string, root: string): boolean {
+function isOurCommand(command: string, hook: string): boolean {
   const c = parseHookCommand(command);
   if (!c || c.hook !== hook || c.runner === 'npx') return false;
-  return c.runner === 'bare' || (c.cli !== undefined && path.isAbsolute(c.cli) && relativeToRoot(root, c.cli) === null);
+  return c.runner === 'bare' || (c.cli !== undefined && path.isAbsolute(c.cli) && isPinnedCli(c.cli));
 }
 
 /**
@@ -157,7 +158,7 @@ export function hasCursorHook(root: string, hook: string, sessionId?: string): b
     if (!Array.isArray(entries)) return false;
     return entries.some((e) => {
       const cmd = (e as { command?: unknown })?.command;
-      return typeof cmd === 'string' && isOurCommand(cmd, hook, root);
+      return typeof cmd === 'string' && isOurCommand(cmd, hook);
     });
   } catch {
     return false;
