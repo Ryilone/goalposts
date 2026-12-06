@@ -131,6 +131,7 @@ The Grok Build terminal UI reads `.cursor/hooks.json` too, but it ignores the ou
 | `config/script-weakened` | error | A `test`, `lint`, `typecheck` or `build` script removed, neutered with `|| true`, or a step dropped |
 | `config/ci-weakened` | error | GitHub Actions jobs or check steps removed, disabled or set to `continue-on-error` |
 | `config/guard-tampered` | error | goalposts' own config, accepted findings, agent hooks or git hooks changed or removed |
+| `integrity/replaced-by-link` | error | A test, a config goalposts reads or a protected file replaced by a symlink or a submodule, whose contents goalposts can't read. A warning for other files |
 | `suppress/type-check` | warning | New `@ts-ignore`, `@ts-nocheck`, `as any`, `as unknown as`, `@ts-expect-error` outside tests, `# type: ignore` and `# pyright: ignore` |
 | `suppress/lint` | warning | New `eslint-disable` (a blanket one is an error), `biome-ignore`, `noqa` (a file-wide `# ruff: noqa` is an error) |
 | `suppress/coverage` | warning | New `istanbul ignore`, `c8 ignore`, `pragma: no cover`, `pragma: no branch` |
@@ -187,6 +188,7 @@ Without the sandbox, these are speed bumps for an agent that is cutting corners,
 - `accept` refuses to run without a terminal, so an agent can't accept its own findings in passing. Without the sandbox, an agent can still fake a terminal or edit the accepted file, which is why the Stop hook tells you about every accept made during a session.
 - Without the sandbox, an agent can run `goalposts task --scope` to widen its own scope. The scope rule only warns.
 - Without the sandbox, an agent could edit its session record. If the record goes missing, the Stop hook says so and reports every accept on the machine, but a careful edit is not detected.
+- `.gitattributes` can't hide a diff: a file counts as binary only when its contents are.
 - Turning hooks off is flagged when it happens in a file in the repo: removing a goalposts hook from `.claude/settings.json`, `.cursor/hooks.json`, `.codex/hooks.json` or `.codex/config.toml`, or setting `[features] hooks = false` in `.codex/config.toml`. Turning hooks off in a user-level setting, or in Cursor's settings, is not seen.
 - In Cursor, the agent hears about a single edit only if Cursor passes `additional_context` on to the model, and you hear about accepts only through the agent's follow-up (see In Cursor). Cursor cloud agents don't run `sessionStart`, so they are checked against the last commit.
 - Test analysis covers JavaScript, TypeScript and Python. Go and Rust tests are not read yet, but their CI workflows, scripts and suppression comments are. In Python, `parametrize` cases are not tracked one by one, so a single case dropped or marked `skip` is not reported, and tox `commands` are not compared.

@@ -1,8 +1,8 @@
-import { diffBlobs, diffNameStatus, diffPatch, readBlob, type NameStatus } from './git.js';
-import { isBinarySection, parseHunks, sectionNewPath, splitPatch } from './diff.js';
+import { diffBlobs, diffPatch, diffRaw, isLinkMode, readBlob, readBlobId, readLink, type BlobRead, type RawChange } from './git.js';
+import { parseHunks, sectionNewPath, splitPatch } from './diff.js';
 import type { ChangeSet, FileChange, FileStatus, Hunk } from './types.js';
 
-function statusOf(ns: NameStatus): FileStatus {
+function statusOf(ns: RawChange): FileStatus {
   switch (ns.status) {
     case 'A':
     case 'C':
@@ -40,13 +40,36 @@ export interface BuildOptions {
   policyTree?: string;
 }
 
+const NOTHING: BlobRead = { text: null, binary: false };
+
+/** One side of a change. A symlink or submodule has no text: what its blob holds is not a file's contents. */
+function readSide(root: string, mode: string | undefined, id: string | undefined): BlobRead {
+  if (!mode || !id) return NOTHING;
+  if (isLinkMode(mode)) return { text: null, binary: false, mode };
+  return { ...readBlobId(root, id), mode };
+}
+
 export function buildChangeSet(opts: BuildOptions): ChangeSet {
   const { root, baseTree, headTree } = opts;
-  let entries = diffNameStatus(root, baseTree, headTree);
+  let entries = diffRaw(root, baseTree, headTree);
   if (opts.only) entries = entries.filter((e) => opts.only!(e.path) || (e.oldPath !== undefined && opts.only!(e.oldPath)));
 
-  const sections = entries.length ? splitPatch(diffPatch(root, baseTree, headTree, entries.flatMap((e) => (e.oldPath ? [e.oldPath, e.path] : [e.path])))) : [];
-  const aligned = sections.length === entries.length;
+  const sides = entries.map((e) => {
+    const status = statusOf(e);
+    return {
+      status,
+      before: status === 'added' ? NOTHING : readSide(root, e.oldMode, e.oldId),
+      after: status === 'deleted' ? NOTHING : readSide(root, e.newMode, e.newId),
+    };
+  });
+  // Only text files get a patch. Whether a file is binary comes from its contents, never from
+  // .gitattributes, which the change itself can edit; a symlink or submodule has no lines to show.
+  const textual = entries.map((e, i) => !sides[i]!.before.binary && !sides[i]!.after.binary && !isLinkMode(e.oldMode) && !isLinkMode(e.newMode));
+  const patched = entries.filter((_, i) => textual[i]);
+  const pathsOf = (e: RawChange) => (e.oldPath ? [e.oldPath, e.path] : [e.path]);
+  const everything = patched.length === entries.length && !opts.only;
+  const sections = patched.length ? splitPatch(diffPatch(root, baseTree, headTree, everything ? undefined : patched.flatMap(pathsOf))) : [];
+  const aligned = sections.length === patched.length;
 
   const baseCache = new Map<string, string | null>();
   const headCache = new Map<string, string | null>();
@@ -59,28 +82,33 @@ export function buildChangeSet(opts: BuildOptions): ChangeSet {
     return headCache.get(p) ?? null;
   };
 
+  let k = 0;
   const files: FileChange[] = entries.map((e, i) => {
-    let section = aligned ? sections[i]! : undefined;
-    if (section !== undefined) {
-      const named = sectionNewPath(section);
-      if (named !== null && named !== e.path && e.status !== 'D') section = undefined;
+    const { status, before, after } = sides[i]!;
+    if (status !== 'added') baseCache.set(e.oldPath ?? e.path, before.text);
+    if (status !== 'deleted') headCache.set(e.path, after.text);
+    let hunks: Hunk[] = [];
+    if (textual[i]) {
+      let section = aligned ? sections[k] : undefined;
+      k++;
+      if (section !== undefined) {
+        const named = sectionNewPath(section);
+        if (named !== null && named !== e.path && e.status !== 'D') section = undefined;
+      }
+      if (section === undefined) section = splitPatch(diffPatch(root, baseTree, headTree, pathsOf(e)))[0] ?? '';
+      hunks = parseHunks(section);
     }
-    if (section === undefined) {
-      section = splitPatch(diffPatch(root, baseTree, headTree, e.oldPath ? [e.oldPath, e.path] : [e.path]))[0] ?? '';
-    }
-    const status = statusOf(e);
-    const oldPath = status === 'renamed' ? e.oldPath : undefined;
-    const beforeRead = status === 'added' ? { text: null, binary: false } : readBlob(root, baseTree, e.oldPath ?? e.path);
-    const afterRead = status === 'deleted' ? { text: null, binary: false } : readBlob(root, headTree, e.path);
-    const binary = isBinarySection(section) || beforeRead.binary || afterRead.binary;
-    const hunks = binary ? [] : parseHunks(section);
+    const link = status !== 'deleted' && e.newMode && e.newId && isLinkMode(e.newMode) ? { linkTarget: readLink(root, e.newMode, e.newId) } : {};
     return {
       path: e.path,
-      oldPath,
+      oldPath: status === 'renamed' ? e.oldPath : undefined,
       status,
-      before: beforeRead.text,
-      after: afterRead.text,
-      binary,
+      before: before.text,
+      after: after.text,
+      binary: before.binary || after.binary,
+      ...(e.oldMode ? { oldMode: e.oldMode } : {}),
+      ...(e.newMode ? { newMode: e.newMode } : {}),
+      ...link,
       hunks,
       ...lineSets(hunks),
     };

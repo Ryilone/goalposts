@@ -27,6 +27,12 @@ export function git(cwd: string, args: string[], opts: GitOptions = {}): string 
   return r.stdout ?? '';
 }
 
+function gitBuffer(cwd: string, args: string[]): Buffer | null {
+  const r = spawnSync('git', ['-c', 'core.quotePath=false', ...args], { cwd, maxBuffer: MAX_BUFFER });
+  if (r.error || r.status !== 0) return null;
+  return r.stdout;
+}
+
 export function repoRoot(cwd: string): string {
   const out = git(cwd, ['rev-parse', '--show-toplevel'], { allowFail: true }).trim();
   if (!out) throw new GitError(`${cwd} is not inside a git repository`);
@@ -82,45 +88,76 @@ export function stagedTree(root: string): string {
   return git(root, ['write-tree']).trim();
 }
 
-export interface NameStatus {
+// ---------------------------------------------------------------- diffs
+
+export const SYMLINK_MODE = '120000';
+export const GITLINK_MODE = '160000';
+
+/** A symlink or a submodule: the blob (or commit) is not the contents of a file. */
+export function isLinkMode(mode: string | undefined): boolean {
+  return mode === SYMLINK_MODE || mode === GITLINK_MODE;
+}
+
+export interface RawChange {
   status: 'A' | 'M' | 'D' | 'R' | 'C' | 'T';
   path: string;
   oldPath?: string;
+  /** Absent on the side where the path doesn't exist. */
+  oldMode?: string;
+  newMode?: string;
+  oldId?: string;
+  newId?: string;
 }
 
-export function diffNameStatus(root: string, a: string, b: string): NameStatus[] {
-  const out = git(root, ['diff-tree', '-r', '-z', '-M', '--name-status', '--no-commit-id', a, b]);
+const ABSENT_MODE = '000000';
+const ABSENT_ID = /^0+$/;
+
+/** Every changed path between two trees, with its modes and object ids on each side. */
+export function diffRaw(root: string, a: string, b: string): RawChange[] {
+  const out = git(root, ['diff-tree', '-r', '-z', '-M', '--raw', '--no-abbrev', '--no-commit-id', a, b]);
   const parts = out.split('\0');
-  const result: NameStatus[] = [];
+  const result: RawChange[] = [];
   let i = 0;
   while (i < parts.length) {
-    const code = parts[i];
-    if (!code) {
+    const meta = parts[i];
+    if (!meta || !meta.startsWith(':')) {
       i++;
       continue;
     }
-    const letter = code[0] as NameStatus['status'];
-    if (letter === 'R' || letter === 'C') {
-      const oldPath = parts[i + 1] ?? '';
-      const newPath = parts[i + 2] ?? '';
-      result.push({ status: letter, path: newPath, oldPath });
+    const [oldMode, newMode, oldId, newId, code] = meta.slice(1).split(' ');
+    const status = (code ?? 'M')[0] as RawChange['status'];
+    const sides = {
+      oldMode: oldMode === ABSENT_MODE ? undefined : oldMode,
+      newMode: newMode === ABSENT_MODE ? undefined : newMode,
+      oldId: !oldId || ABSENT_ID.test(oldId) ? undefined : oldId,
+      newId: !newId || ABSENT_ID.test(newId) ? undefined : newId,
+    };
+    if (status === 'R' || status === 'C') {
+      result.push({ status, path: parts[i + 2] ?? '', oldPath: parts[i + 1] ?? '', ...sides });
       i += 3;
     } else {
-      result.push({ status: letter, path: parts[i + 1] ?? '' });
+      result.push({ status, path: parts[i + 1] ?? '', ...sides });
       i += 2;
     }
   }
   return result;
 }
 
-/** Unified diff for one path (and its old path on a rename) between two trees. */
-export function diffPatch(root: string, a: string, b: string, paths: string[]): string {
-  return git(root, ['diff-tree', '-r', '-p', '-M', '--no-color', '--no-ext-diff', '-U3', a, b, '--', ...paths]);
+/**
+ * Patch options that ignore the repository's .gitattributes and diff config: `-diff` or `binary`
+ * would print "Binary files differ" and hide every line, and a textconv or external diff driver
+ * would run a command. Whether a file is binary is decided from its contents (readBlob).
+ */
+const PATCH = ['--text', '--no-textconv', '--no-ext-diff', '--no-color', '-U3'];
+
+/** Unified diff between two trees, for these paths (old and new on a rename), or all when paths is omitted. */
+export function diffPatch(root: string, a: string, b: string, paths?: string[]): string {
+  return git(root, ['diff-tree', '-r', '-p', '-M', ...PATCH, a, b, ...(paths ? ['--', ...paths] : [])]);
 }
 
 /** Unified diff between two blob ids. */
 export function diffBlobs(root: string, a: string, b: string): string {
-  return git(root, ['diff', '--no-color', '--no-ext-diff', '-U3', a, b]);
+  return git(root, ['diff', ...PATCH, a, b]);
 }
 
 export function blobId(root: string, tree: string, filePath: string): string | null {
@@ -137,16 +174,33 @@ const MAX_FILE_BYTES = 2 * 1024 * 1024;
 export interface BlobRead {
   text: string | null;
   binary: boolean;
+  /** The entry's mode, when known. A symlink's or submodule's text is never returned. */
+  mode?: string;
 }
 
-export function readBlob(root: string, tree: string, filePath: string): BlobRead {
-  const r = spawnSync('git', ['cat-file', 'blob', `${tree}:${filePath}`], { cwd: root, maxBuffer: MAX_BUFFER });
-  if (r.status !== 0 || !r.stdout) return { text: null, binary: false };
-  const buf = r.stdout as Buffer;
+/** Reads a blob by id. Binary (a NUL byte near the start) and oversized blobs have no text. */
+export function readBlobId(root: string, id: string): BlobRead {
+  const buf = gitBuffer(root, ['cat-file', 'blob', id]);
+  if (!buf) return { text: null, binary: false };
   if (buf.length > MAX_FILE_BYTES) return { text: null, binary: true };
-  const probe = buf.subarray(0, 8000);
-  if (probe.includes(0)) return { text: null, binary: true };
+  if (buf.subarray(0, 8000).includes(0)) return { text: null, binary: true };
   return { text: buf.toString('utf8'), binary: false };
+}
+
+/** The raw text of a symlink blob (its target) or a submodule's commit id. */
+export function readLink(root: string, mode: string, id: string): string {
+  if (mode === GITLINK_MODE) return id;
+  return gitBuffer(root, ['cat-file', 'blob', id])?.toString('utf8') ?? '';
+}
+
+/** A file in a tree-ish. Symlinks and submodules have no text: what they hold is not the file's contents. */
+export function readBlob(root: string, tree: string, filePath: string): BlobRead {
+  const listed = git(root, ['--literal-pathspecs', 'ls-tree', '-z', '--full-tree', tree, '--', filePath], { allowFail: true });
+  const m = /^(\d+) (\w+) ([0-9a-f]+)\t(.*)$/s.exec(listed.split('\0')[0] ?? '');
+  if (!m || m[4] !== filePath) return { text: null, binary: false };
+  const [, mode, type, id] = m;
+  if (type !== 'blob' || isLinkMode(mode)) return { text: null, binary: false, mode };
+  return { ...readBlobId(root, id!), mode };
 }
 
 /** The commit both revisions grew from, or null when either isn't a commit or history is missing. */
