@@ -104,5 +104,5 @@ jobs:
               exit 0;;
             esac
           done
-          echo "::error title=goalposts::This pull request weakens tests or checks. Fix them, or have a person with write access approve the pull request at this commit, then re-run this check."
+          echo "::error title=goalposts::This pull request weakens tests or checks. Fix them, or have a person with write access other than the author approve the pull request at this commit, then re-run this check. With no one else to approve, read the findings and decide; this check only blocks merging where branch protection requires it."
           exit 1
