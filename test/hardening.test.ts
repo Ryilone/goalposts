@@ -10,7 +10,8 @@ import { git, gitDir } from '../src/git.js';
 import { pinRuntime, runInit } from '../src/init.js';
 import { resolveSelection } from '../src/selection.js';
 import { runChecks } from '../src/engine.js';
-import { addAccepted, appendHistory, isReadOnlyError, loadAccepted, loadLastReport, readHistory, saveLastReport, stateHome, trustedDir, UnsafePathError, writeUserFile } from '../src/store.js';
+import { addAccepted, appendHistory, isReadOnlyError, isWithin, loadAccepted, loadLastReport, readHistory, saveLastReport, stateHome, trustedDir, UnsafePathError, writeInside, writeUserFile } from '../src/store.js';
+import { relativeToRoot } from '../src/hooks/session.js';
 import { fakeInstall, link, repo, tempDir } from './helpers.js';
 
 const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
@@ -237,6 +238,30 @@ describe('writes in the repository never follow a link', () => {
     if (!link(real, alias, 'dir')) ctx.skip();
     writeUserFile(r.root, path.join(alias, 'report.html'), 'out');
     expect(readFileSync(path.join(real, 'report.html'), 'utf8')).toBe('out');
+  });
+
+  it('counts a folder whose name starts with two dots (..foo) as in the repository', (ctx) => {
+    const r = repo({ '..foo/keep.txt': 'x\n', '..foo/a.test.ts': TEST });
+    const victim = tempDir();
+    if (!link(victim, path.join(r.root, '..foo', 'out'), 'dir')) ctx.skip();
+    // So a link in it is the agent's, and is not written through,
+    expect(() => writeUserFile(r.root, path.join(r.root, '..foo', 'out', 'report.html'), 'x')).toThrow(/out is a symbolic link/);
+    expect(readdirSync(victim)).toEqual([]);
+    // and a file in it is the repository's, which the hooks check.
+    expect(relativeToRoot(r.root, path.join(r.root, '..foo', 'a.test.ts'))).toBe('..foo/a.test.ts');
+    expect(isWithin(r.root, path.join(r.root, '..foo'))).toBe(true);
+    expect(isWithin(r.root, path.join(r.root, '..'))).toBe(false);
+  });
+
+  it('never writes into .git, where git runs hooks from', () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const hook = path.join(r.root, '.git', 'hooks', 'pre-commit');
+    expect(() => writeUserFile(r.root, hook, '#!/bin/sh\necho agent\n')).toThrow(/\.git/);
+    expect(() => writeInside(r.root, 'sub/.git/config', 'x')).toThrow(/\.git/);
+    expect(existsSync(hook)).toBe(false);
+    // The pre-commit hook init installs is written below the git folder, not through a .git in the path.
+    runInit(r.root, { gitHook: true, command: 'goalposts' });
+    expect(readFileSync(hook, 'utf8')).toContain('goalposts');
   });
 
   it('carries on with a note when the state folder is read-only, as in a sandbox', async (ctx) => {

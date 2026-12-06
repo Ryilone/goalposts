@@ -232,7 +232,8 @@ export function relativeToRoot(root: string, abs: string): string | null {
     }
   };
   const rel = path.relative(real(root), real(abs)).split(path.sep).join('/');
-  return rel === '' || rel.startsWith('..') || path.isAbsolute(rel) ? null : rel;
+  // `..foo` is a name in the root; only `..` itself, or `../`, climbs out of it.
+  return rel === '' || rel === '..' || rel.startsWith('../') || path.isAbsolute(rel) ? null : rel;
 }
 
 function readText(abs: string): string | null {

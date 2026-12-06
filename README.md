@@ -184,7 +184,7 @@ Set `GOALPOSTS_STATE_HOME` to use another folder. Each repository's folder has a
 
 With [Claude Code's sandbox](https://code.claude.com/docs/en/sandboxing) on, the agent's shell can only write inside the project and the temp folder, so it can't edit that state or the copy the hooks run, while goalposts' hooks run outside the sandbox and can. That makes the sandbox the setting to use with goalposts. When goalposts runs inside the sandbox, as when the agent runs `goalposts check`, it can't save its outputs: it says so in one line on stderr and goes on, and `report` writes the review map to a new temp folder instead.
 
-The only files goalposts writes inside the repository are the ones `init` adds and `goalposts.accepted.json` (with `accept --shared`). It never writes them through a symbolic link: it stops with an error instead.
+The only files goalposts writes inside the repository are the ones `init` adds, `goalposts.accepted.json` (with `accept --shared`) and a file you name with `--out` or `--sarif-file`. It never writes them through a symbolic link in the repository, and never into a `.git` folder other than the pre-commit hook `init --git-hook` adds: it stops with an error instead.
 
 ## Limits
 
