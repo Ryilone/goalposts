@@ -7,6 +7,8 @@ interface Step {
   label: string;
   run: string;
   uses: string;
+  /** The folder the step runs in, from `working-directory` or the job's `defaults.run`. */
+  dir: string;
   if: unknown;
   continueOnError: unknown;
 }
@@ -46,6 +48,7 @@ function parseWorkflow(text: string | null): Workflow | null {
   const jobs = new Map<string, Job>();
   for (const [id, raw] of Object.entries(asRecord(root.jobs))) {
     const j = asRecord(raw);
+    const jobDir = asRecord(asRecord(j.defaults).run)['working-directory'];
     const steps: Step[] = (Array.isArray(j.steps) ? j.steps : []).map((s, i) => {
       const r = asRecord(s);
       const run = typeof r.run === 'string' ? r.run : '';
@@ -53,7 +56,8 @@ function parseWorkflow(text: string | null): Workflow | null {
       const name = typeof r.name === 'string' ? r.name : '';
       const stepId = typeof r.id === 'string' ? r.id : '';
       const id = stepId ? `id:${stepId}` : name ? `name:${name}` : uses ? `uses:${uses.split('@')[0]}` : run ? `run:${run.trim().replace(/\s+/g, ' ')}` : `#${i}`;
-      return { id, label: name || (uses ? uses.split('@')[0]! : clip(run, 60)) || `step ${i + 1}`, run, uses, if: r.if, continueOnError: r['continue-on-error'] };
+      const dir = typeof r['working-directory'] === 'string' ? r['working-directory'] : typeof jobDir === 'string' ? jobDir : '';
+      return { id, label: name || (uses ? uses.split('@')[0]! : clip(run, 60)) || `step ${i + 1}`, run, uses, dir, if: r.if, continueOnError: r['continue-on-error'] };
     });
     jobs.set(id, { id, name: typeof j.name === 'string' ? j.name : id, steps, if: j.if, continueOnError: j['continue-on-error'], usesWorkflow: typeof j.uses === 'string' ? j.uses : '' });
   }
@@ -125,7 +129,11 @@ function checkWorkflow(f: FileChange, out: Draft[], movedTo?: string) {
     }
   }
   // A job renamed with its checks intact (`test` → `test-old-go`) is compared under its new name.
-  const runsOf = (j: Job) => new Set(j.steps.filter(isCheck).map((s) => (s.run || s.uses).trim().replace(/\s+/g, ' ')));
+  const runsOf = (j: Job) => new Set(j.steps.filter(isCheck).map((s) => `${s.dir}\0${(s.run || s.uses).trim().replace(/\s+/g, ' ')}`));
+  const stillRun = new Set([...after.jobs.values()].flatMap((j) => [...runsOf(j)]));
+  // Jobs dropped while every check they ran still runs in another job: fewer environments, such as
+  // an old tool version, not fewer checks. One warning for all of them.
+  const narrowed: Job[] = [];
   const fresh = [...after.jobs.values()].filter((j) => !before.jobs.has(j.id));
   for (const [id, job] of before.jobs) {
     let now = after.jobs.get(id);
@@ -135,7 +143,9 @@ function checkWorkflow(f: FileChange, out: Draft[], movedTo?: string) {
       if (now) fresh.splice(fresh.indexOf(now), 1);
     }
     if (!now) {
-      if (jobIsCheck(job)) out.push({ rule: 'config/ci-weakened', file: f.path, line: 1, message: `Removed CI job "${job.name}" from ${f.path}.`, hint: 'Restore the job.', key: `job:${id}` });
+      const runs = runsOf(job);
+      if (jobIsCheck(job) && runs.size && [...runs].every((r) => stillRun.has(r))) narrowed.push(job);
+      else if (jobIsCheck(job)) out.push({ rule: 'config/ci-weakened', file: f.path, line: 1, message: `Removed CI job "${job.name}" from ${f.path}.`, hint: 'Restore the job.', key: `job:${id}` });
       continue;
     }
     const jobLine = lineOf(f.after, `${id}:`) ?? 1;
@@ -158,6 +168,19 @@ function checkWorkflow(f: FileChange, out: Draft[], movedTo?: string) {
       if (added.length) out.push({ rule: 'config/ci-weakened', file: f.path, line: stepLine, message: `CI step "${step.label}" now ignores failures (${added.join(', ')}).`, evidence: { before: clip(step.run, 120), after: clip(match.run, 120) }, hint: 'Restore the command.', key: `step-run:${id}:${step.id}` });
       else if (step.run && match.run && CHECK_WORDS.test(step.run) && !CHECK_WORDS.test(match.run)) out.push({ rule: 'config/ci-weakened', file: f.path, line: stepLine, message: `CI step "${step.label}" no longer runs a check.`, evidence: { before: clip(step.run, 120), after: clip(match.run, 120) }, key: `step-run:${id}:${step.id}` });
     }
+  }
+  if (narrowed.length) {
+    const names = narrowed.map((j) => j.name);
+    out.push({
+      rule: 'config/ci-weakened',
+      severity: 'warning',
+      file: f.path,
+      line: 1,
+      message: `Removed ${narrowed.length === 1 ? `CI job "${names[0]}"` : `${narrowed.length} CI jobs`} from ${f.path}; ${narrowed.length === 1 ? 'its' : 'their'} checks still run in other jobs, so fewer environments (such as older tool versions) are tested.`,
+      evidence: { before: clip(names.join('\n'), 600) },
+      hint: 'Make sure dropping those environments is intended.',
+      key: `jobs-narrowed:${narrowed.map((j) => j.id).sort().join(',')}`,
+    });
   }
 }
 

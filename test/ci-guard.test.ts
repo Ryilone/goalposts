@@ -170,3 +170,20 @@ describe('CI job renames', () => {
     expect(await ci(renamed.replace('go test -race ./...', 'go test -race ./... || true'))).toBe(1);
   });
 });
+
+describe('CI jobs dropped for old environments', () => {
+  const job = (id: string, dir: string) => `  ${id}:\n    runs-on: ubuntu-latest\n    defaults:\n      run:\n        working-directory: ${dir}\n    steps:\n      - run: dart test\n`;
+  const wf = (...jobs: string[]) => `on: [push]\njobs:\n${jobs.join('')}`;
+  it('warns once when the dropped jobs’ checks still run elsewhere', async () => {
+    const before = wf(job('test_old', 'pkgs/a'), job('test_new', 'pkgs/a'), job('test_b_old', 'pkgs/b'), job('test_b_new', 'pkgs/b'));
+    const after = wf(job('test_new', 'pkgs/a'), job('test_b_new', 'pkgs/b'));
+    const found = only(await repo({ '.github/workflows/ci.yml': before }).write({ '.github/workflows/ci.yml': after }).check(), 'config/ci-weakened');
+    expect(found.map((f) => f.severity)).toEqual(['warning']);
+  });
+  it('is still an error when a dropped job ran checks nothing else runs', async () => {
+    const before = wf(job('test_a', 'pkgs/a'), job('test_b', 'pkgs/b'));
+    const after = wf(job('test_a', 'pkgs/a'));
+    const found = only(await repo({ '.github/workflows/ci.yml': before }).write({ '.github/workflows/ci.yml': after }).check(), 'config/ci-weakened');
+    expect(found.map((f) => f.severity)).toEqual(['error']);
+  });
+});

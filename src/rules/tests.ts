@@ -246,19 +246,33 @@ function pairRenames(before: TestCase[], after: TestCase[], news: NewTests): Map
     const next = same.slice(i + 1).find(kept)?.key ?? '$';
     return `${path}|${prev}|${next}`;
   };
+  const out = new Map<string, TestCase>();
+  // A test moved to another suite of the file under the same name (`test` prefix aside) is one
+  // test moved, when no other test that changed has that name.
+  const byName = (list: TestCase[]) => {
+    const m = new Map<string, TestCase[]>();
+    for (const t of list) if (bareName(t.name)) m.set(bareName(t.name), [...(m.get(bareName(t.name)) ?? []), t]);
+    return m;
+  };
+  const goneByName = byName(before.filter((t) => !afterKeys.has(t.key) && !movedElsewhere(t, news)));
+  const freshByName = byName(after.filter((t) => !beforeKeys.has(t.key)));
+  for (const [name, olds] of goneByName) {
+    const fresh = freshByName.get(name);
+    if (olds.length === 1 && fresh?.length === 1) out.set(fresh[0]!.key, olds[0]!);
+  }
+  const paired = new Set(out.values());
   const gone = new Map<string, TestCase[]>();
   for (const t of before) {
-    if (afterKeys.has(t.key) || movedElsewhere(t, news)) continue;
+    if (afterKeys.has(t.key) || movedElsewhere(t, news) || paired.has(t)) continue;
     const k = slot(before, t);
     gone.set(k, [...(gone.get(k) ?? []), t]);
   }
   const fresh = new Map<string, TestCase[]>();
   for (const t of after) {
-    if (beforeKeys.has(t.key)) continue;
+    if (beforeKeys.has(t.key) || out.has(t.key)) continue;
     const k = slot(after, t);
     fresh.set(k, [...(fresh.get(k) ?? []), t]);
   }
-  const out = new Map<string, TestCase>();
   // Pair only when each is the other's single best match.
   for (const [k, olds] of gone) {
     const candidates = fresh.get(k) ?? [];

@@ -383,3 +383,13 @@ describe('swift: checking helpers', () => {
     expect(rules(await repo({ 'Tests/ErrorTests.swift': xc }).write({ 'Tests/ErrorTests.swift': st }).check())).toEqual([]);
   });
 });
+
+describe('swift: a test moved to another suite of the file', () => {
+  it('pairs it by name and still compares its checks', async () => {
+    const before = `import XCTest\nfinal class FlagsTests: XCTestCase {\n  func testHelp() throws {\n    AssertHelp(.default, for: A.self, equals: "USAGE: a")\n  }\n}\n`;
+    const after = `import Testing\nfinal class FlagsTests: XCTestCase {}\n@Suite struct FlagsTestsSWT {\n  @Test func testHelp() async throws {\n    try requireHelp(.default, for: A.self, equals: "USAGE: a")\n  }\n}\n`;
+    expect(rules(await repo({ 'Tests/FlagsTests.swift': before }).write({ 'Tests/FlagsTests.swift': after }).check())).toEqual([]);
+    const emptied = after.replace('    try requireHelp(.default, for: A.self, equals: "USAGE: a")\n', '');
+    expect(rules(await repo({ 'Tests/FlagsTests.swift': before }).write({ 'Tests/FlagsTests.swift': emptied }).check())).toEqual(['tests/removed-assertion']);
+  });
+});

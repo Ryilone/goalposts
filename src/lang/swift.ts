@@ -396,8 +396,8 @@ function bodyBlock(s: Stmt): Block | undefined {
 
 const CLEANUP = /\b(?:remove\w*|delete\w*|clean\w*|close|cancel\w*|stop\w*|tearDown|reset\w*|unlink|disconnect|shutdown|invalidate|destroy\w*|drop\w*)\s*\(/i;
 /** A local function, or a closure kept in a variable: failures caught in there are the helper's. */
-/** Functions named for the check they make (`AssertParse`, `assertSnapshot`, `expectParse`); not `expectation(...)`. */
-const CHECKING_HELPER = /^(?:[Aa]ssert|expect|check|verify|validate|ensure)[A-Z_][\p{L}\p{N}_]*$/u;
+/** Functions named for the check they make (`AssertParse`, `assertSnapshot`, `expectParse`, `requireHelp`); not `expectation(...)`. */
+const CHECKING_HELPER = /^(?:[Aa]ssert|expect|require|check|verify|validate|ensure)[A-Z_][\p{L}\p{N}_]*$/u;
 
 const HELPER_HEAD = /^(?:(?:private|fileprivate|static)\s+)*func\b|^(?:let|var)\s+[\p{L}_][\p{L}\p{N}_]*\s*(?::[^=]*)?=\s*$/u;
 
