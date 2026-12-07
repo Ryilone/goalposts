@@ -31,8 +31,12 @@ export interface Config {
 /** Test files of every language goalposts reads (see src/lang/index.ts). */
 export const DEFAULT_TEST_GLOBS = [...LANGUAGE_TEST_GLOBS];
 
-/** Files under these folders match the test globs but are inputs for tests, not tests. */
-export const TEST_FIXTURE_GLOBS = ['**/fixtures/**', '**/__fixtures__/**', '**/fixture/**', '**/__mocks__/**'];
+/**
+ * Files under these folders match the test globs but are inputs for tests, not tests. Maven and
+ * Gradle keep test inputs in src/test/resources (and src/<set>/resources), which can hold sources
+ * that are deliberately broken or are fixtures for a code generator.
+ */
+export const TEST_FIXTURE_GLOBS = ['**/fixtures/**', '**/__fixtures__/**', '**/fixture/**', '**/__mocks__/**', '**/src/*/resources/**'];
 
 export const DEFAULT_PROTECTED = [
   '.github/workflows/**',
