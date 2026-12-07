@@ -58,7 +58,11 @@ function lineAt(text: string | null, needle: RegExp | string): number {
 // ------------------------------------------------------------------ MSBuild
 
 const NULLABLE: Record<string, number> = { disable: 0, annotations: 1, warnings: 2, enable: 3 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(NULLABLE, null);
 const MODE: Record<string, number> = { none: 0, alldisabledbydefault: 0, minimum: 1, default: 2, recommended: 3, all: 4, allenabledbydefault: 4 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(MODE, null);
 
 /** `latest-recommended`, `8.0-all`, `none`, `5.0`: a version rank and a mode rank. */
 function analysisLevel(v: string | undefined): [number, number] {
@@ -200,6 +204,8 @@ function hintFor(rule: string): string {
 // ------------------------------------------------------------------ .editorconfig
 
 const SEVERITY: Record<string, number> = { none: 0, silent: 1, suggestion: 2, warning: 3, error: 4 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(SEVERITY, null);
 const SEVERITY_KEY = /^(dotnet_diagnostic\.[\w-]+\.severity|dotnet_analyzer_diagnostic(?:\.category-[\w-]+)?\.severity)$/;
 
 /** Analyzer severities by section and key. */

@@ -170,6 +170,8 @@ const NIMBLE: Record<string, Strength> = {
   satisfyAllOf: 1, allPass: 1, succeed: 1, beSuccess: 1, beFailure: 1, beWithin: 1, postNotifications: 1, haveValue: 1, beOneOf: 1, map: 1, elementsEqual: 2,
   beTruthy: 0, beFalsy: 0, satisfyAnyOf: 0,
 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(NIMBLE, null);
 
 const OPERATOR = /^(===|!==|==|!=|>=|<=|>|<|≈)/;
 

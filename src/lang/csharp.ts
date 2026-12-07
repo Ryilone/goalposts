@@ -338,6 +338,8 @@ const ASSERT: Record<string, Spec> = {
   Raises: [1, 1, -1], RaisesAsync: [1, 1, -1], RaisesAny: [1, 1, -1], RaisesAnyAsync: [1, 1, -1], PropertyChanged: [1, 0, 1], PropertyChangedAsync: [1, 0, 1],
   Collection: [2, 0, -1], All: [1, 0, -1], AllAsync: [1, 0, -1],
 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(ASSERT, null);
 
 const THROWS = /^(Throws|ThrowsAsync|ThrowsAny|ThrowsAnyAsync|ThrowsException|ThrowsExceptionAsync|ThrowsExactly|ThrowsExactlyAsync|Catch|CatchAsync)$/;
 const NO_THROW = /^(DoesNotThrow|DoesNotThrowAsync)$/;
@@ -350,6 +352,8 @@ const COLLECTION_ASSERT: Record<string, Spec> = {
   Contains: [1, 0, 1], DoesNotContain: [1, 0, 1, true], AllItemsAreNotNull: [0, 0, -1], AllItemsAreUnique: [1, 0, -1], AllItemsAreInstancesOfType: [1, 0, 1],
   IsSubsetOf: [1, 0, 1], IsNotSubsetOf: [1, 0, 1, true], IsSupersetOf: [1, 0, 1], IsEmpty: [2, 0, -1], IsNotEmpty: [0, 0, -1, true], IsOrdered: [1, 0, -1],
 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(COLLECTION_ASSERT, null);
 
 /** Value-checking calls in a condition: `a.Equals(b)`, `s.Contains(x)`, `x is null`. */
 function csPredicate(code: string, mask: string): Check | null {
@@ -508,6 +512,8 @@ const FLUENT: Record<string, Strength> = {
   BeSubsetOf: 1, HaveProperty: 1, Raise: 1, BeAfter: 1, BeBefore: 1, BeOnOrAfter: 1, BeOnOrBefore: 1, BeSuccessful: 1, HaveElement: 1, CompleteWithin: 1, CompleteWithinAsync: 1, BeUpperCased: 1, BeLowerCased: 1,
   NotBeNull: 0, NotBeEmpty: 0, NotThrow: 0, NotThrowAsync: 0, NotThrowAfter: 0, NotThrowAfterAsync: 0, HaveValue: 0, NotBeNullOrEmpty: 0, NotBeNullOrWhiteSpace: 0, BeDefined: 0, NotRaise: 0, NotBeDefault: 0,
 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(FLUENT, null);
 
 function fluentChecks(e: Ex): Check[] | null {
   const at = topLevel(e.mask, /^\.\s*Should\s*\(/);
@@ -559,6 +565,8 @@ const SHOULDLY: Record<string, Strength> = {
   ShouldSatisfyAllConditions: 1, ShouldBeUnique: 1, ShouldBeSubsetOf: 1, ShouldAllBe: 1, ShouldBeOneOf: 1, ShouldMatch: 1, ShouldBePositive: 1, ShouldBeNegative: 1, ShouldContainKey: 1, ShouldBeInOrder: 1,
   ShouldNotBeNull: 0, ShouldNotBeEmpty: 0, ShouldNotBeNullOrEmpty: 0, ShouldNotBeNullOrWhiteSpace: 0, ShouldNotThrow: 0, ShouldNotThrowAsync: 0, ShouldNotBeDefault: 0,
 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(SHOULDLY, null);
 
 function shouldlyChecks(e: Ex, head: Link | undefined): Check[] | null {
   if (head && /^Should\.(Throw|ThrowAsync|NotThrow|NotThrowAsync|CompleteIn)$/.test(head.name)) {

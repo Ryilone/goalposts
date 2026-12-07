@@ -56,6 +56,8 @@ function parseYaml(text: string | null): Obj | null | 'broken' {
 }
 
 const SEVERITY: Record<string, number> = { warning: 1, error: 2 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(SEVERITY, null);
 const LISTS = new Set(['disabled_rules', 'opt_in_rules', 'only_rules', 'analyzer_rules', 'included', 'excluded', 'reporter', 'strict', 'lenient', 'warning_threshold', 'allow_zero_lintable_files', 'baseline', 'write_baseline', 'check_for_updates', 'child_config', 'parent_config', 'custom_rules']);
 
 /** A rule's severity: `force_cast: error` or `line_length: { severity: error }`. */

@@ -210,6 +210,8 @@ function modLabel(tc: TestCase, file: string): string {
 }
 
 const SNAPSHOT_MATCHERS = new Set(['toMatchInlineSnapshot', 'toThrowErrorMatchingInlineSnapshot', 'toMatchSnapshot', 'toThrowErrorMatchingSnapshot', 'toMatchFileSnapshot']);
+// Rust: insta's inline snapshots, `assert_snapshot!(x, @"...")` (see src/lang/rust.ts).
+SNAPSHOT_MATCHERS.add('insta_inline_snapshot');
 
 function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[], models: Models, news: NewTests) {
   const file = f.path;

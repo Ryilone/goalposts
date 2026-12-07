@@ -17,6 +17,8 @@ const XCT: Record<string, [Strength, 'pair' | 'one' | 'ordered', boolean?]> = {
   XCTAssertThrowsError: [1, 'one'], XCTAssertThrows: [1, 'one'], XCTAssertThrowsSpecific: [1, 'ordered'], XCTAssertThrowsSpecificNamed: [1, 'ordered'],
   XCTAssertNoThrow: [0, 'one', true], XCTAssertNoThrowSpecific: [0, 'ordered', true], XCTAssertNoThrowSpecificNamed: [0, 'ordered', true],
 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(XCT, null);
 
 /** Swift's `.empty` or `.failed(reason)` names a value, so it is the expected side, like a literal. */
 const MEMBER = /^\.[\p{L}_][\p{L}\p{N}_]*(?:\(.*\))?$/su;
