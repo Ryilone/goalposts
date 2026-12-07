@@ -1,0 +1,543 @@
+import type { Assertion, Strength, TestFileModel } from '../testModel.js';
+import { alwaysEqual, buildModel, check, comparison, isTrueLiteral, symmetric, type Check, type Found, type Reader } from './build.js';
+import { blankDirectives } from './directives.js';
+import { chain, lastName, matching, norm, raw, readSource, splitTop, walk, type Block, type Ex, type Lit, type Source, type Stmt, type Syntax } from './source.js';
+import { pairSides, truth, xctestCheck } from './xctest.js';
+
+/**
+ * Swift tests: XCTest's `func test...()` methods, Swift Testing's `@Test` functions and `@Suite`
+ * types, and Quick specs. Assertions are XCTAssert*, `#expect` and `#require`, and Nimble's
+ * `expect(...)`. Each argument in `@Test(arguments: [...])` counts as one check.
+ */
+
+// ------------------------------------------------------------------ syntax
+
+/** The rest of a `\(...)` interpolation from `k` (just past the `(`); returns the index after its `)`. */
+function skipInterpolation(src: string, k: number): number {
+  let depth = 1;
+  while (k < src.length) {
+    const lit = src[k] === '"' || src[k] === '#' ? swiftLiteral(src, k) : null;
+    if (lit) {
+      k = Math.max(lit.end, k + 1);
+      continue;
+    }
+    const ch = src[k]!;
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) return k + 1;
+    }
+    k++;
+  }
+  return src.length;
+}
+
+/** A string whose first quote is at `q`, raw with `hashes` #s around it: "...", """...""", #"..."#. */
+function swiftString(src: string, q: number, hashes: number): Lit {
+  const multiline = src.startsWith('"""', q);
+  const open = multiline ? 3 : 1;
+  const pad = '#'.repeat(hashes);
+  const closer = `${multiline ? '"""' : '"'}${pad}`;
+  const escape = `\\${pad}`;
+  let k = q + open;
+  while (k < src.length) {
+    if (src.startsWith(closer, k)) return { end: k + closer.length, from: q + open, to: k };
+    if (src.startsWith(escape, k)) {
+      const after = k + escape.length;
+      if (src[after] === '(') k = skipInterpolation(src, after + 1);
+      else k = after + 1;
+      continue;
+    }
+    if (!multiline && src[k] === '\n') return { end: k, from: q + open, to: k };
+    k++;
+  }
+  return { end: src.length, from: q + open, to: src.length };
+}
+
+/** Swift literals: strings with `\(...)` interpolation, multiline and raw strings, `#/regex/#`, and `` `names` ``. */
+function swiftLiteral(src: string, i: number): Lit | null {
+  const c = src[i];
+  if (c === '"') return swiftString(src, i, 0);
+  if (c === '#') {
+    let k = i;
+    while (src[k] === '#') k++;
+    const hashes = k - i;
+    if (src[k] === '"') return swiftString(src, k, hashes);
+    // `#/.../#` regex literals. A bare `/.../` regex is left alone: `/` is far more often division.
+    if (src[k] === '/') return raw(src, k + 1, `/${'#'.repeat(hashes)}`);
+    return null;
+  }
+  if (c === '`') {
+    // An escaped or raw identifier: `default`, `adds two numbers`.
+    const end = src.indexOf('`', i + 1);
+    const nl = src.indexOf('\n', i + 1);
+    if (end > 0 && (nl < 0 || end < nl)) return { end: end + 1, from: i + 1, to: end };
+  }
+  return null;
+}
+
+export const SWIFT_SYNTAX: Syntax = {
+  lineComments: ['//'],
+  blockComments: true,
+  nestedComments: true,
+  newlineEnds: true,
+  literal: swiftLiteral,
+};
+
+/** Reads Swift source, reading only the first branch of an `#if` and leaving out `#if false`. */
+export function readSwift(text: string): Source {
+  const first = readSource(text, SWIFT_SYNTAX);
+  return readSource(blankDirectives(text, first.mask, false, /^(if|elseif|else|endif)$/), SWIFT_SYNTAX);
+}
+
+// ------------------------------------------------------------------ helpers
+
+const part = (e: Ex, from: number, to = e.mask.length): Ex => ({ code: e.code.slice(from, to), mask: e.mask.slice(from, to) });
+
+function trimmed(e: Ex): Ex {
+  const lead = e.mask.length - e.mask.trimStart().length;
+  const len = e.mask.trim().length;
+  return { code: e.code.slice(lead, lead + len), mask: e.mask.slice(lead, lead + len) };
+}
+
+const label = (e: Ex) => /^([A-Za-z_]\w*)\s*:(?!:)/.exec(e.mask)?.[1] ?? null;
+const unlabeled = (e: Ex) => {
+  const m = /^[A-Za-z_]\w*\s*:(?!:)\s*/.exec(e.mask);
+  return m ? trimmed(part(e, m[0].length)) : e;
+};
+
+/** The text of a string literal, or null. */
+function stringValue(code: string): string | null {
+  const m = /^"((?:[^"\\]|\\.)*)"$/.exec(code.trim());
+  return m ? m[1]! : null;
+}
+
+/** Strips `try`, `await`, `let x =`, `_ =` and `return` off the front of a statement. */
+function peel(e: Ex): Ex {
+  let cur = trimmed(e);
+  for (let guard = 0; guard < 20; guard++) {
+    const w = /^(?:try[?!]?|await|return)\s+/.exec(cur.mask) ?? /^(?:(?:let|var)\s+(?:\([^()]*\)|[\p{L}_][\p{L}\p{N}_]*)(?:\s*:\s*[^=]+?)?|_|[\p{L}_][\p{L}\p{N}_.]*)\s*=(?!=)\s*/u.exec(cur.mask);
+    if (!w) break;
+    cur = trimmed(part(cur, w[0].length));
+  }
+  return cur;
+}
+
+const FAIL = /^(?:XCTFail|Issue\.record|fail|fatalError|preconditionFailure|assertionFailure)\s*\(|^throw\b/;
+const failsIn = (b: Block) => b.body.some((s) => FAIL.test(peel(s).mask));
+
+/** Value-checking calls in a condition: `a.contains(b)`, `a.elementsEqual(b)`. */
+function swiftPredicate(code: string, mask: string): Check | null {
+  const c = chain({ code, mask });
+  if (c.end < mask.trim().length || !c.links.length) return null;
+  const last = c.links[c.links.length - 1]!;
+  const name = lastName(last.name);
+  const receiver = c.links.length === 1 ? last.name.split('.').slice(0, -1).join('.') : code.slice(0, last.at).replace(/\.\s*$/, '');
+  const arg = last.args[0] ? unlabeled(last.args[0]).code : '';
+  if (!receiver || !arg) return null;
+  if (/^(elementsEqual|isEqual)$/.test(name)) {
+    const [s, e] = symmetric(receiver, arg);
+    return check(s, name, e, 2, { tautology: alwaysEqual(receiver, arg) });
+  }
+  if (/^(contains|hasPrefix|hasSuffix|starts|isSubset|isSuperset|allSatisfy|range)$/.test(name)) return check(receiver, name, arg, 1);
+  return null;
+}
+
+/** Swift conditions separate clauses with commas; `let x = y` clauses unwrap an optional. */
+function swiftCondition(e: Ex, negated: boolean): Check[] {
+  const clauses = splitTop(e.mask).map(([a, b]) => trimmed(part(e, a, b)));
+  const one = (c: Ex): Check[] => {
+    if (/^(let|var|case)\b/.test(c.mask)) {
+      // `if let x` with no value unwraps the variable of the same name.
+      const eq = c.mask.indexOf('=');
+      const value = eq >= 0 ? trimmed(part(c, eq + 1)).code : c.code.replace(/^(let|var)\s+/, '');
+      // `if let x = y { fail }` wants y to be nil; `guard let x = y else { fail }` wants a value.
+      return [negated ? check(value, 'nil', '', 2) : check(value, 'unwrap', '', 0)];
+    }
+    if (/^#?available\b|^#unavailable\b/.test(c.mask)) return [];
+    return truth(c, negated, swiftPredicate);
+  };
+  if (negated && clauses.length > 1) return [{ subject: norm(e.code), matcher: 'or', negated: true, args: '', strength: 0, tautology: false }];
+  return clauses.flatMap(one);
+}
+
+// ------------------------------------------------------------------ Nimble
+
+const NIMBLE: Record<string, Strength> = {
+  equal: 2, beNil: 2, beEmpty: 2, haveCount: 2, beIdenticalTo: 2, be: 2, beVoid: 2, equalDiff: 2,
+  beTrue: 1, beFalse: 1, contain: 1, containElementSatisfying: 1, beGreaterThan: 1, beGreaterThanOrEqualTo: 1, beLessThan: 1, beLessThanOrEqualTo: 1,
+  beCloseTo: 1, beAKindOf: 1, beAnInstanceOf: 1, throwError: 1, throwAssertion: 1, raiseException: 1, match: 1, beginWith: 1, endWith: 1, beginWithPrefix: 1, endWithSuffix: 1,
+  satisfyAllOf: 1, allPass: 1, succeed: 1, beSuccess: 1, beFailure: 1, beWithin: 1, postNotifications: 1, haveValue: 1, beOneOf: 1, map: 1, elementsEqual: 2,
+  beTruthy: 0, beFalsy: 0, satisfyAnyOf: 0,
+};
+
+const OPERATOR = /^(===|!==|==|!=|>=|<=|>|<|≈)/;
+
+function nimbleChecks(e: Ex): Check[] | null {
+  const head = /^(?:Nimble\.)?(expect|expects|require|requirea|unwrap|pollUnwrap)\b\s*/.exec(e.mask);
+  if (!head) return null;
+  let k = head[0].length;
+  let subject: string;
+  if (e.mask[k] === '(') {
+    const close = matching(e.mask, k);
+    if (close < 0) return null;
+    subject = e.code.slice(k + 1, close).trim();
+    k = close + 1;
+    // `expect { ... }` passes a closure.
+    if (/^\s*\{/.test(e.mask.slice(k))) {
+      const open = e.mask.indexOf('{', k);
+      const c = matching(e.mask, open);
+      if (c < 0) return null;
+      subject = e.code.slice(open + 1, c).trim();
+      k = c + 1;
+    }
+  } else if (e.mask[k] === '{') {
+    const close = matching(e.mask, k);
+    if (close < 0) return null;
+    subject = e.code.slice(k + 1, close).trim();
+    k = close + 1;
+  } else return null;
+  const rest = trimmed(part(e, k));
+  const op = OPERATOR.exec(rest.mask);
+  if (op) {
+    const c = comparison(subject, op[1] === '≈' ? '==' : op[1]!, rest.code.slice(op[0].length).trim());
+    if (op[1] === '≈') c.strength = 1;
+    return [c];
+  }
+  if (!rest.mask.startsWith('.')) return null;
+  const links = chain(part(rest, 1)).links;
+  const verb = links[0];
+  if (!verb || !/^(to|toNot|notTo|toEventually|toEventuallyNot|toNever|toAlways|toNotEventually)$/.test(lastName(verb.name))) return [];
+  let negated = /Not|Never/.test(verb.name);
+  let m = verb.args[0];
+  if (!m) return [];
+  let inner = chain(m).links;
+  while (inner[0] && inner[0].name === 'not' && inner[0].args[0]) {
+    negated = !negated;
+    m = inner[0].args[0];
+    inner = chain(m).links;
+  }
+  const first = inner[0];
+  if (!first) return [];
+  const matcher = first.name;
+  let strength: Strength = NIMBLE[matcher] ?? 1;
+  if (matcher === 'throwError' && first.args.length && !first.args.some((a) => label(a) === 'errorType')) strength = 2;
+  if (inner.some((l) => l.name === 'within')) strength = Math.min(strength, 1) as Strength;
+  if (negated) strength = /^(beNil|beEmpty|throwError|raiseException|beVoid)$/.test(matcher) ? 0 : (Math.min(strength, 1) as Strength);
+  let args = first.argText.code;
+  let subj = subject;
+  let tautology = false;
+  if (!negated && /^(equal|beIdenticalTo|be)$/.test(matcher) && args) {
+    tautology = alwaysEqual(subj, args);
+    [subj, args] = pairSides(subj, args);
+  }
+  if (!negated && matcher === 'beTrue' && isTrueLiteral(subj)) tautology = true;
+  return [check(subj, matcher, args, strength, { negated, tautology })];
+}
+
+// ------------------------------------------------------------------ Swift Testing
+
+function expectMacro(e: Ex, s: Stmt | null, src: Source | null): Check[] | null {
+  const c = chain(e);
+  const head = c.links[0];
+  if (!head || !/^#(expect|require)$/.test(head.name)) return null;
+  const thrown = head.args.find((a) => label(a) === 'throws');
+  if (thrown) {
+    const value = unlabeled(thrown).code;
+    const performing = head.args.find((a) => label(a) === 'performing');
+    const block = s?.blocks.find((b) => b.open - s.start > head.at);
+    const subject = performing ? unlabeled(performing).code : block && src ? src.code.slice(block.open + 1, block.close) : '';
+    const strength: Strength = /^Never\.self$/.test(norm(value)) ? 0 : /\.self$/.test(norm(value)) ? 1 : 2;
+    return [check(subject, `${head.name}(throws:)`, value, strength, { negated: strength === 0 })];
+  }
+  if (head.args.some((a) => label(a) === 'processExitsWith' || label(a) === 'exitsWith')) return [check(norm(e.code), `${head.name}(exits)`, '', 1)];
+  const cond = head.args.find((a) => label(a) === null);
+  if (!cond) return head.args.length ? [] : [check('', `${head.name}(throws:)`, '', 1)];
+  return truth(cond, false, swiftPredicate);
+}
+
+interface Trait {
+  mods: string[];
+}
+
+/** Modifiers from Swift Testing traits: `.disabled("why")`, `.enabled(if: x)`, `.disabled(if: x)`. */
+function traits(args: Ex[]): Trait {
+  const mods: string[] = [];
+  for (const a of args) {
+    if (label(a) !== null) continue;
+    const m = /^\.?(?:Trait\.)?(disabled|enabled)\b/.exec(a.mask.trim());
+    if (!m) continue;
+    const link = chain(trimmed({ code: a.code.replace(/^\s*\./, ' '), mask: a.mask.replace(/^\s*\./, ' ') })).links[0];
+    const cond = link?.args.find((x) => label(x) === 'if');
+    if (!cond) {
+      if (m[1] === 'disabled') mods.push('skip');
+      continue;
+    }
+    const v = norm(unlabeled(cond).code);
+    if ((m[1] === 'disabled' && v === 'true') || (m[1] === 'enabled' && v === 'false')) mods.push('skip');
+    else mods.push('skipIf');
+  }
+  return { mods };
+}
+
+/** One row per item of each array literal after `arguments:`. */
+function argumentRows(args: Ex[]): Array<{ text: string; at: number }> {
+  const at = args.findIndex((a) => label(a) === 'arguments');
+  if (at < 0) return [];
+  const rows: Array<{ text: string; at: number }> = [];
+  const items = (e: Ex): Ex[] => {
+    if (!e.mask.startsWith('[') || matching(e.mask, 0) !== e.mask.length - 1) return [];
+    return splitTop(e.mask.slice(1, -1)).map(([a, b]) => trimmed(part(e, a + 1, b + 1)));
+  };
+  for (const raw of args.slice(at)) {
+    if (raw !== args[at] && label(raw) !== null) break;
+    const e = unlabeled(raw);
+    const z = /^zip\s*\(/.exec(e.mask);
+    if (z) {
+      const close = matching(e.mask, z[0].length - 1);
+      const inner = part(e, z[0].length, close);
+      const [l, r] = splitTop(inner.mask).map(([a, b]) => trimmed(part(inner, a, b)));
+      const left = l ? items(l) : [];
+      const right = r ? items(r) : [];
+      left.forEach((x, i) => rows.push({ text: `${x.code}, ${right[i]?.code ?? ''}`, at: 0 }));
+      continue;
+    }
+    for (const x of items(e)) rows.push({ text: x.code, at: 0 });
+  }
+  return rows;
+}
+
+// ------------------------------------------------------------------ declarations
+
+interface Attribute {
+  name: string;
+  args: Ex[];
+}
+
+/** The `@Name` and `@Name(...)` attributes at the start of a declaration, and where it starts. */
+function attributes(e: Ex): { attrs: Attribute[]; rest: number } {
+  const attrs: Attribute[] = [];
+  let k = 0;
+  const m = e.mask;
+  for (;;) {
+    while (k < m.length && /\s/.test(m[k]!)) k++;
+    const a = /^@([\w.]+)/.exec(m.slice(k, k + 200));
+    if (!a) break;
+    k += a[0].length;
+    let j = k;
+    while (j < m.length && (m[j] === ' ' || m[j] === '\t')) j++;
+    let args: Ex[] = [];
+    if (m[j] === '(') {
+      const close = matching(m, j);
+      if (close < 0) break;
+      args = splitTop(m.slice(j + 1, close)).map(([x, y]) => trimmed(part(e, j + 1 + x, j + 1 + y)));
+      k = close + 1;
+    }
+    attrs.push({ name: lastName(a[1]!), args });
+  }
+  return { attrs, rest: k };
+}
+
+const MODIFIERS = '(?:(?:public|private|fileprivate|internal|open|final|static|class|override|nonisolated|mutating|nonmutating|dynamic|required|convenience|indirect|package|distributed|isolated|consuming|borrowing)(?:\\([^)]*\\))?\\s+)*';
+const TYPE_DECL = new RegExp(`^${MODIFIERS}(class|struct|actor|enum|extension)\\s+(?!func\\b|var\\b|let\\b)([\\p{L}_][\\p{L}\\p{N}_.]*|\`[^\`]*\`)`, 'u');
+const FUNC_DECL = new RegExp(`^(${MODIFIERS})func\\s+`, 'u');
+
+/** A `func` declaration's name, whether its parameter list is empty, and its modifiers. */
+function funcDecl(e: Ex): { name: string; noParams: boolean; modifiers: string } | null {
+  const f = FUNC_DECL.exec(e.mask);
+  if (!f) return null;
+  let k = f[0].length;
+  let name: string;
+  if (e.code[k] === '`') {
+    const end = e.code.indexOf('`', k + 1);
+    if (end < 0) return null;
+    name = e.code.slice(k + 1, end);
+    k = end + 1;
+  } else {
+    const n = /^[\p{L}_][\p{L}\p{N}_]*/u.exec(e.mask.slice(k));
+    if (!n) return null;
+    name = n[0];
+    k += n[0].length;
+  }
+  while (/\s/.test(e.mask[k] ?? '')) k++;
+  if (e.mask[k] === '<') {
+    let depth = 0;
+    for (; k < e.mask.length; k++) {
+      if (e.mask[k] === '<') depth++;
+      else if (e.mask[k] === '>' && --depth === 0) break;
+    }
+    k++;
+    while (/\s/.test(e.mask[k] ?? '')) k++;
+  }
+  if (e.mask[k] !== '(') return null;
+  const close = matching(e.mask, k);
+  if (close < 0) return null;
+  return { name, noParams: e.mask.slice(k + 1, close).trim() === '', modifiers: f[1]! };
+}
+
+const QUICK = /^(x|f)?(describe|context|it|pending|itBehavesLike|sharedExamples|aroundEach)\s*\(/;
+
+/** The block a declaration's body is in: the first one outside any brackets of the statement. */
+function bodyBlock(s: Stmt): Block | undefined {
+  for (const b of s.blocks) {
+    let depth = 0;
+    const end = b.open - s.start;
+    for (let k = 0; k < end; k++) {
+      const ch = s.mask[k]!;
+      if (ch === '(' || ch === '[') depth++;
+      else if (ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
+    }
+    if (depth === 0) return b;
+  }
+  return undefined;
+}
+
+const CLEANUP = /\b(?:remove\w*|delete\w*|clean\w*|close|cancel\w*|stop\w*|tearDown|reset\w*|unlink|disconnect|shutdown|invalidate|destroy\w*|drop\w*)\s*\(/i;
+/** A local function, or a closure kept in a variable: failures caught in there are the helper's. */
+const HELPER_HEAD = /^(?:(?:private|fileprivate|static)\s+)*func\b|^(?:let|var)\s+[\p{L}_][\p{L}\p{N}_]*\s*(?::[^=]*)?=\s*$/u;
+
+function makeReader(rows: Map<string, Assertion[]>, bodies: Map<string, Block>): Reader {
+  return {
+    declares(s, at) {
+      if (at.test) return [];
+      const quick = QUICK.exec(s.mask);
+      if (quick) {
+        const c = chain(s).links[0];
+        const body = s.blocks.find((b) => b.open - s.start > (c ? c.at : 0));
+        if (!c || !body) return [];
+        const name = stringValue(c.args[0]?.code ?? '') ?? norm(c.args[0]?.code ?? '');
+        const kind = /^(describe|context|sharedExamples)$/.test(quick[2]!) ? 'suite' : 'test';
+        const mods = quick[1] === 'f' ? ['only'] : quick[1] === 'x' || quick[2] === 'pending' ? ['skip'] : [];
+        if (quick[2] === 'aroundEach' || quick[2] === 'itBehavesLike') return [];
+        const f: Found = { kind, name, mods, body };
+        if (kind === 'test') bodies.set([...at.suitePath, name].join(' › '), body);
+        return [f];
+      }
+      const body = bodyBlock(s);
+      if (!body) return [];
+      const decl = { code: s.code.slice(0, body.open - s.start), mask: s.mask.slice(0, body.open - s.start) };
+      const { attrs, rest } = attributes(decl);
+      const after = trimmed(part(decl, rest));
+      const t = TYPE_DECL.exec(after.mask);
+      if (t) {
+        const name = t[2]!.startsWith('`') ? after.code.slice(t[0].length - t[2]!.length + 1, t[0].length - 1) : t[2]!;
+        const suite = attrs.find((a) => a.name === 'Suite');
+        return [{ kind: 'suite', name, mods: suite ? traits(suite.args).mods : [], body }];
+      }
+      const fn = funcDecl(after);
+      if (!fn) return [];
+      const testAttr = attrs.find((a) => a.name === 'Test');
+      const xctest = !testAttr && at.suitePath.length > 0 && /^test/.test(fn.name) && fn.noParams && !/\b(private|fileprivate|static|class)\b/.test(fn.modifiers);
+      if (!testAttr && !xctest) return [];
+      const key = [...at.suitePath, fn.name].join(' › ');
+      const found: Assertion[] = [];
+      if (testAttr) {
+        const line = at.src.lineAt(s.start);
+        for (const r of argumentRows(testAttr.args)) {
+          found.push({ line, subject: norm(`case ${r.text}`), matcher: 'case', negated: false, args: norm(r.text), strength: 2, tautology: false, text: `@Test(arguments: ... ${r.text} ...)`.slice(0, 200) });
+        }
+      }
+      rows.set(key, found);
+      bodies.set(key, body);
+      return [{ kind: 'test', name: fn.name, mods: testAttr ? traits(testAttr.args).mods : [], body }];
+    },
+
+    checks(s, at) {
+      const out: Check[] = [];
+      // if cond { XCTFail() } wants cond false; guard cond else { XCTFail() } wants it true.
+      s.blocks.forEach((b) => {
+        if (!failsIn(b)) return;
+        const ifc = /^(?:\}?\s*else\s+)?if\s+/.exec(b.head);
+        const guard = /^guard\s+/.exec(b.head);
+        if (ifc) {
+          const cond = trimmed({ code: b.headCode.slice(ifc[0].length), mask: b.head.slice(ifc[0].length) });
+          if (cond.mask) out.push(...swiftCondition(cond, true));
+        } else if (guard && /\belse$/.test(b.head)) {
+          const end = b.head.length - 4;
+          const cond = trimmed({ code: b.headCode.slice(guard[0].length, end), mask: b.head.slice(guard[0].length, end) });
+          if (cond.mask) out.push(...swiftCondition(cond, false));
+        }
+      });
+      const e = peel(s);
+      const macro = expectMacro(e, s, at.src);
+      if (macro) return [...out, ...macro];
+      const nimble = nimbleChecks(e);
+      if (nimble) return [...out, ...nimble];
+      const head = chain(e).links[0];
+      if (head) {
+        const x = xctestCheck(head.name, head.args, swiftPredicate);
+        if (x) return [...out, ...x];
+      }
+      return out;
+    },
+
+    skip(s) {
+      const m = peel(s).mask;
+      if (/^throw\s+XCTSkip\s*\(/.test(s.mask.trim()) || /^XCTSkip\s*\(/.test(m)) return 'skip';
+      if (/^XCTSkip(If|Unless)\s*\(/.test(m)) return 'skipIf';
+      if (/^XCTExpectFailure\b/.test(m) || /^withKnownIssue\b/.test(m)) return 'fails';
+      return null;
+    },
+
+    swallows(s, b) {
+      if (!/^(?:\}\s*)?catch(?:\s+(?:let|var)\s+[\p{L}_][\p{L}\p{N}_]*)?$/u.test(b.head)) return false;
+      const doBlock = s.blocks.find((x) => /^do$/.test(x.head));
+      // do { try act(); XCTFail("should throw") } catch { } expects the throw.
+      if (doBlock && [...walk(doBlock.body)].some((x) => FAIL.test(peel(x).mask))) return false;
+      return ![...walk(b.body)].some((x) => FAIL.test(peel(x).mask) || /\b(?:XCTAssert\w*|XCTUnwrap|expect|#expect|#require|require)\s*[({]/.test(x.mask));
+    },
+
+    returns(s) {
+      if (/^return\b/.test(s.mask)) return true;
+      const b = s.blocks[0];
+      if (!b || failsIn(b) || !b.body.some((x) => /^return\b/.test(x.mask))) return false;
+      return /^if\b/.test(b.head) || (/^guard\b/.test(b.head) && /\belse$/.test(b.head));
+    },
+
+    isHelper(s) {
+      const b = s.blocks[0];
+      return !!b && HELPER_HEAD.test(b.head);
+    },
+  };
+}
+
+/** `_ = try? save()` or `try? save()` throws the error away; cleanup calls are left out. */
+function discardsErrors(tc: { swallowingTry: number[] }, body: Block, isHelper: (s: Stmt) => boolean) {
+  const visit = (stmts: Stmt[]) => {
+    for (const s of stmts) {
+      const m = s.mask.replace(/^(?:_\s*=\s*)?(?:await\s+)?/, '');
+      if (/^try\?\s/.test(m) && !s.blocks.length && !CLEANUP.test(s.mask)) tc.swallowingTry.push(s.line);
+      if (isHelper(s)) continue;
+      for (const b of s.blocks) visit(b.body);
+    }
+  };
+  visit(body.body);
+}
+
+export function analyzeSwiftTestFile(_file: string, text: string): TestFileModel {
+  const src = readSwift(text);
+  const rows = new Map<string, Assertion[]>();
+  const bodies = new Map<string, Block>();
+  const reader = makeReader(rows, bodies);
+  const model = buildModel(src, reader);
+  for (const t of model.tests) {
+    const r = rows.get(t.key);
+    if (r?.length) t.assertions.unshift(...r);
+    const body = bodies.get(t.key);
+    if (body) discardsErrors(t, body, (s) => !!reader.isHelper?.(s));
+    t.swallowingTry.sort((a, b) => a - b);
+  }
+  return model;
+}
+
+/** `Tests/ShopTests/CartTests.swift` tests `Sources/Shop/Cart.swift`, or `Cart.swift` beside it. */
+export function swiftSubjects(testPath: string): string[] {
+  const m = /^(.*?)([^/]+?)(?:Tests?|Spec)\.swift$/.exec(testPath);
+  if (!m) return [];
+  const dir = m[1]!;
+  const base = `${m[2]}.swift`;
+  const out = new Set<string>([`${dir}${base}`]);
+  const moved = dir.replace(/(^|\/)Tests\/([^/]+?)Tests\//, '$1Sources/$2/');
+  out.add(`${moved}${base}`);
+  return [...out];
+}

@@ -1,9 +1,12 @@
 import { analyzePythonTestFile } from '../pyTestModel.js';
 import { analyzeTestFile, type TestFileModel } from '../testModel.js';
+import { analyzeCSharpTestFile, csharpSubjects } from './csharp.js';
 import { analyzeGoTestFile, goSubjects } from './go.js';
 import { analyzeJavaTestFile, jvmSubjects } from './java.js';
 import { analyzeKotlinTestFile } from './kotlin.js';
 import { analyzeScalaTestFile } from './scala.js';
+import { analyzeObjCTestFile, objcSubjects } from './objc.js';
+import { analyzeSwiftTestFile, swiftSubjects } from './swift.js';
 
 /**
  * The languages goalposts reads tests in. Each one says which files it reads, how to read a test
@@ -148,6 +151,57 @@ export const LANGUAGES: Language[] = [
       { rule: 'suppress/lint', re: /\/[/*]\s*scalafix:(?:off|ok)\b/, label: 'scalafix:off', hint: 'Remove the comment and fix the Scalafix finding.' },
       { rule: 'suppress/lint', re: /@(?:java\.lang\.)?SuppressWarnings\b/, label: '@SuppressWarnings (WartRemover, Scapegoat)', hint: 'Remove the annotation and fix the lint finding.' },
       { rule: 'suppress/coverage', re: /\$COVERAGE-OFF\$/, label: '$COVERAGE-OFF$', hint: 'Test the code instead of hiding it from coverage.' },
+    ],
+  },
+  {
+    id: 'csharp',
+    name: 'C#',
+    extensions: /\.cs$/,
+    // xUnit, NUnit and MSTest projects, by the usual file and project names.
+    testGlobs: ['**/*Tests.cs', '**/*Test.cs', '**/*.Tests/**/*.cs', '**/*.Test/**/*.cs', '**/*.UnitTests/**/*.cs', '**/*.IntegrationTests/**/*.cs', '**/*.Specs/**/*.cs', '**/test/**/*.cs', '**/tests/**/*.cs'],
+    analyze: analyzeCSharpTestFile,
+    subjectsOf: csharpSubjects,
+    labels: { skipIf: 'made conditional (an assumption, a platform or a skip condition)' },
+    suppressions: [
+      { rule: 'suppress/type-check', re: /^\s*#\s*pragma\s+warning\s+disable\s*(?:\/\/.*)?$/, label: '#pragma warning disable (all warnings)', severity: 'error', hint: 'Remove the pragma and fix the warnings.' },
+      { rule: 'suppress/type-check', re: /^\s*#\s*pragma\s+warning\s+disable\b[^/\n]*\b(?:CS)?\d{3,}\b/i, label: '#pragma warning disable (compiler warning)', hint: 'Remove the pragma and fix the warning.' },
+      { rule: 'suppress/lint', re: /^\s*#\s*pragma\s+warning\s+disable\b[^/\n]*\b(?!CS\d)[A-Za-z]+\d+/, label: '#pragma warning disable (analyzer rule)', hint: 'Remove the pragma and fix what the analyzer reports.' },
+      { rule: 'suppress/type-check', re: /^\s*#\s*nullable\s+disable\b/, label: '#nullable disable', hint: 'Remove the directive and fix the nullable warnings.' },
+      { rule: 'suppress/lint', re: /\b(?:Unconditional)?SuppressMessage(?:Attribute)?\s*\(/, label: '[SuppressMessage]', code: true, hint: 'Remove the attribute and fix what the analyzer reports.' },
+      { rule: 'suppress/lint', re: /\/\/\s*ReSharper\s+disable\b/, label: '// ReSharper disable', hint: 'Remove the comment and fix the inspection.' },
+      { rule: 'suppress/coverage', re: /\bExcludeFromCodeCoverage(?:Attribute)?\b/, label: '[ExcludeFromCodeCoverage]', code: true, hint: 'Test the code instead of hiding it from coverage.' },
+      // In tests `null!` is how a null argument is passed on purpose, and `= null!;` how a field set up per test is declared.
+      { rule: 'suppress/type-check', re: /=\s*null!\s*;|\bdefault(?:\([^()]*\))?!(?!=)/, label: 'null! / default! (null-forgiving)', code: true, notInTests: true, hint: 'Make the value non-null or the type nullable instead of silencing the warning.' },
+    ],
+  },
+  {
+    id: 'swift',
+    name: 'Swift',
+    extensions: /\.swift$/,
+    // XCTest, Swift Testing and Quick, in SwiftPM's Tests folder or named like a test.
+    testGlobs: ['**/Tests/**/*.swift', '**/*Tests.swift', '**/*Test.swift', '**/*Spec.swift', '**/*UITests/**/*.swift'],
+    analyze: analyzeSwiftTestFile,
+    subjectsOf: swiftSubjects,
+    labels: { skipIf: 'made conditional (XCTSkipIf, XCTSkipUnless or an .enabled(if:) or .disabled(if:) trait)', fails: 'marked as a known issue (XCTExpectFailure or withKnownIssue)' },
+    suppressions: [
+      { rule: 'suppress/lint', re: /swiftlint:disable(?![:\w])/, label: 'swiftlint:disable (rest of the file)', severity: 'error', hint: 'Remove the comment and fix what SwiftLint reports.' },
+      { rule: 'suppress/lint', re: /swiftlint:disable:(?:next|this|previous)\b/, label: 'swiftlint:disable', hint: 'Remove the comment and fix what SwiftLint reports.' },
+      { rule: 'suppress/lint', re: /swiftformat:disable\b/, label: 'swiftformat:disable', hint: 'Remove the comment and let SwiftFormat format the code.' },
+      { rule: 'suppress/lint', re: /\/\/\s*swift-format-ignore\b/, label: 'swift-format-ignore', hint: 'Remove the comment and fix what swift-format reports.' },
+      { rule: 'suppress/lint', re: /periphery:ignore\b/, label: 'periphery:ignore', hint: 'Remove the comment and remove the unused code instead.' },
+    ],
+  },
+  {
+    id: 'objc',
+    name: 'Objective-C',
+    extensions: /\.(m|mm)$/,
+    testGlobs: ['**/*Tests.m', '**/*Tests.mm', '**/*Test.m', '**/*Test.mm'],
+    analyze: analyzeObjCTestFile,
+    subjectsOf: objcSubjects,
+    labels: { skipIf: 'made conditional (XCTSkipIf or XCTSkipUnless)', fails: 'marked as expected to fail (XCTExpectFailure)' },
+    suppressions: [
+      { rule: 'suppress/type-check', re: /#\s*pragma\s+(?:clang|GCC)\s+diagnostic\s+ignored\b/, label: '#pragma clang diagnostic ignored', hint: 'Remove the pragma and fix the warning.' },
+      { rule: 'suppress/lint', re: /\/\/\s*NOLINT(?:NEXTLINE|BEGIN)?\b/, label: '// NOLINT', hint: 'Remove the comment and fix what clang-tidy reports.' },
     ],
   },
 ];

@@ -43,8 +43,8 @@ export interface Reader {
   checks(s: Stmt, at: Where): Check[];
   /**
    * A statement that skips the test or marks it as expected to fail when it runs (`t.Skip()`,
-   * `throw XCTSkip()`). `skipIf` is a skip that depends on a condition the statement itself
-   * holds, such as JUnit's `assumeTrue(cond)`.
+   * `throw XCTSkip()`). `skipIf` is a skip that depends on a condition, even at the top of the
+   * test, such as JUnit's `assumeTrue(cond)`, `try XCTSkipIf(cond)` or `Assume.That(...)`.
    */
   skip?(s: Stmt): 'skip' | 'skipIf' | 'fails' | null;
   /** True when block `index` of `s` catches errors and neither fails nor rethrows. */
