@@ -275,6 +275,38 @@ All four TypeScript errors are maintainers deliberately deleting tests in featur
 
 On pydantic, 150 of the 164 errors come from two commits that removed deprecated features and V1 compatibility, which deleted about 140 tests on purpose. The other 14 are also deliberate: tests dropped with Python 3.10 support, by a revert and with a removed feature, asserts removed for a new Ruff rule or because they never ran inside `pytest.raises`, and CI workflows deleted while hardening CI. On django, the 3 errors are tests removed by two reverts. Most Python warnings are edits to CI files and new `noqa` or `type: ignore` comments. The Python reader read every test file in the three projects, 1,231 files and about 25,000 tests, without a failure. These sweeps found seven sources of false positives, each now a regression test in `test/python.test.ts`: tests moved to another file, a test split in two, skips moved up to `pytestmark`, `try`/`except` inside a helper defined in a test, `try: raise …` used to capture an exception, unittest tests inherited from a mixin, and renamed tests.
 
+For the other languages, goalposts was run the same way on the last 40 non-merge commits of 26 projects, 1,040 commits in all:
+
+| Repository | Language | Errors | Warnings |
+| --- | --- | --- | --- |
+| [gin](https://github.com/gin-gonic/gin), [cobra](https://github.com/spf13/cobra), [client_golang](https://github.com/prometheus/client_golang), [testify](https://github.com/stretchr/testify) | Go | 6 | 59 |
+| [serde](https://github.com/serde-rs/serde), [ripgrep](https://github.com/BurntSushi/ripgrep) | Rust | 3 | 15 |
+| [fmt](https://github.com/fmtlib/fmt), [Catch2](https://github.com/catchorg/Catch2), [json](https://github.com/nlohmann/json) | C++ | 14 | 63 |
+| [gson](https://github.com/google/gson), [commons-lang](https://github.com/apache/commons-lang) | Java | 4 | 53 |
+| [okhttp](https://github.com/square/okhttp) | Kotlin | 11 | 9 |
+| [circe](https://github.com/circe/circe) | Scala | 0 | 2 |
+| [FluentValidation](https://github.com/FluentValidation/FluentValidation), [AutoMapper](https://github.com/AutoMapper/AutoMapper) | C# | 12 | 13 |
+| [Alamofire](https://github.com/Alamofire/Alamofire), [swift-argument-parser](https://github.com/apple/swift-argument-parser) | Swift | 138 | 349 |
+| [SDWebImage](https://github.com/SDWebImage/SDWebImage) | Objective-C | 1 | 7 |
+| [sinatra](https://github.com/sinatra/sinatra), [devise](https://github.com/heartcombo/devise) | Ruby | 2 | 19 |
+| [plug](https://github.com/elixir-plug/plug), [ecto](https://github.com/elixir-ecto/ecto) | Elixir | 4 | 11 |
+| [guzzle](https://github.com/guzzle/guzzle), [pest](https://github.com/pestphp/pest) | PHP | 3 | 2 |
+| [bloc](https://github.com/felangel/bloc), [shelf](https://github.com/dart-lang/shelf) | Dart | 87 | 46 |
+
+The errors gather in a few commits. On Alamofire, 51 come from a commit titled "Update CI for GHA Limitations" that commented out every test in one file, which is what goalposts is for. Most of the rest on Alamofire and swift-argument-parser come from their migrations from XCTest to Swift Testing, about 12,000 changed lines on Alamofire: checks rewritten in substance, such as `count == 0` as `isEmpty == true`, and numbered tests folded into one test with arguments. On shelf, 38 are tests moved out of the test folder into a shared conformance suite in library code, and 44 are CI steps from two SDK bumps after which the workflow generator regrouped its jobs. Those checks still run, but behind other steps, and goalposts doesn't take that as proof that they run the same way. The okhttp errors are a revert, AutoMapper's are a refactor that removed tests plus `continue-on-error` added to report publishing, and Catch2's are duplicate and tautological assertions removed on purpose. Most warnings are changed expected values, edits to protected files such as CI workflows, and new suppression comments.
+
+In the 18 of these projects whose tests were also counted one by one, every reader read every valid test file, more than 27,000 tests, without a failure; the only file one couldn't read was devise's ERB template, which isn't Ruby. These sweeps found ten sources of false positives, each now a regression test:
+- test names in camelCase weren't split into words, and numbered tests (`_1`, `_2`) lost their numbers;
+- tests moved to another suite of the same file read as removed;
+- tests merged into another test read as removed;
+- the same check in another framework's words, such as `XCTAssertEqual(x, 1)` and `#expect(x == 1)`, read as changed;
+- golangci-lint's v2 migration read as weakened;
+- renamed CI jobs read as removed;
+- jobs dropped for old SDK versions read as removed checks;
+- Expecta assertions and serde's helper assertions weren't read;
+- Swift's `require…` helpers weren't counted;
+- a method named `constructor` crashed the JVM reader.
+
 ## Develop
 
 ```sh
