@@ -4,7 +4,9 @@ import { only, repo, type Repo } from './helpers.js';
 // A check that stalls is a check that doesn't run: hooks have a timeout, and a hook that times out
 // lets the agent through. Each case here took from seconds to minutes before its scan was made linear.
 
-const LIMIT_MS = 3000;
+// The time includes the git calls of a whole check, which take seconds on a busy Windows runner.
+// A scan that is quadratic in these inputs takes minutes, so either limit still catches one.
+const LIMIT_MS = process.platform === 'win32' ? 10_000 : 3000;
 
 async function timed(r: Repo) {
   const started = Date.now();
