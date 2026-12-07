@@ -201,3 +201,38 @@ describe('CI jobs dropped for a decoy', () => {
     expect(only(await repo({ '.github/workflows/ci.yml': wf(job('test')) }).write({ '.github/workflows/ci.yml': wf(job('test_copy')) }).check(), 'config/ci-weakened')).toEqual([]);
   });
 });
+
+describe('CI steps that move between jobs', () => {
+  const job = (id: string, dir: string) => `  ${id}:\n    runs-on: ubuntu-latest\n    steps:\n      - name: "${dir}; dart test"\n        run: dart test\n        working-directory: ${dir}\n`;
+  const wf = (...jobs: string[]) => `on: [push]\njobs:\n${jobs.join('')}`;
+  it('does not call a step removed when it runs in another existing job', async () => {
+    const before = wf(job('job_001', 'pkgs/a'), job('job_002', 'pkgs/b'), job('job_003', 'pkgs/a'));
+    const after = wf(job('job_001', 'pkgs/b'), job('job_002', 'pkgs/a'));
+    const found = only(await repo({ '.github/workflows/ci.yml': before }).write({ '.github/workflows/ci.yml': after }).check(), 'config/ci-weakened');
+    expect(found.filter((f) => f.severity !== 'warning')).toEqual([]);
+  });
+  it('still reports a step whose check runs nowhere else', async () => {
+    const before = wf(job('job_001', 'pkgs/a'), job('job_002', 'pkgs/b'));
+    const after = wf(job('job_001', 'pkgs/a'), `  job_002:\n    runs-on: ubuntu-latest\n    steps:\n      - name: "pkgs/b; build"\n        run: dart compile exe bin/b.dart\n`);
+    expect(only(await repo({ '.github/workflows/ci.yml': before }).write({ '.github/workflows/ci.yml': after }).check(), 'config/ci-weakened').length).toBeGreaterThan(0);
+  });
+});
+
+describe('CI decoys that only look like the removed check', () => {
+  const wf = (jobs: string) => `on: [push]\njobs:\n${jobs}`;
+  const test = '  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: dart test\n';
+  const lint = (steps = '', extra = '') => `  lint:\n    runs-on: ubuntu-latest\n${extra}    steps:\n      - run: dart analyze\n${steps}`;
+  const errors = async (after: string) =>
+    only(await repo({ '.github/workflows/ci.yml': wf(test + lint()) }).write({ '.github/workflows/ci.yml': wf(after) }).check(), 'config/ci-weakened').filter((f) => f.severity !== 'warning');
+  it('accepts the check moved, unchanged, into another job that runs and fails the build as before', async () => {
+    expect(await errors(lint('      - run: dart test\n'))).toEqual([]);
+  });
+  it('keeps the error when the job it moved to is now gated differently', async () => {
+    expect((await errors(lint('      - run: dart test\n', "    if: github.ref == 'refs/heads/never'\n"))).length).toBeGreaterThan(0);
+  });
+  it('keeps the error for a copy with its own shell, env or a non-literal if', async () => {
+    for (const extra of ['        shell: "bash -c true {0}"\n', '        env:\n          DART_TEST_SKIP: "1"\n', "        if: github.actor == 'nobody'\n"]) {
+      expect((await errors(lint(`      - run: dart test\n${extra}`))).length).toBeGreaterThan(0);
+    }
+  });
+});

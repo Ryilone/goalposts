@@ -9,6 +9,10 @@ interface Step {
   uses: string;
   /** The folder the step runs in, from `working-directory` or the job's `defaults.run`. */
   dir: string;
+  /** What the step checks: folder, command or action, shell, env and inputs. Two steps with one `check` run the same check. */
+  check: string;
+  /** Inputs of an action step, as text, for the weakener patterns. */
+  withText: string;
   if: unknown;
   continueOnError: unknown;
 }
@@ -20,6 +24,9 @@ interface Job {
   if: unknown;
   continueOnError: unknown;
   usesWorkflow: string;
+  /** What decides whether the job runs and fails the build: its `if`, `continue-on-error` and `needs`. */
+  gate: string;
+  needs: string[];
 }
 
 interface Workflow {
@@ -48,7 +55,8 @@ function parseWorkflow(text: string | null): Workflow | null {
   const jobs = new Map<string, Job>();
   for (const [id, raw] of Object.entries(asRecord(root.jobs))) {
     const j = asRecord(raw);
-    const jobDir = asRecord(asRecord(j.defaults).run)['working-directory'];
+    const jobRun = asRecord(asRecord(j.defaults).run);
+    const jobDir = jobRun['working-directory'];
     const steps: Step[] = (Array.isArray(j.steps) ? j.steps : []).map((s, i) => {
       const r = asRecord(s);
       const run = typeof r.run === 'string' ? r.run : '';
@@ -57,9 +65,13 @@ function parseWorkflow(text: string | null): Workflow | null {
       const stepId = typeof r.id === 'string' ? r.id : '';
       const id = stepId ? `id:${stepId}` : name ? `name:${name}` : uses ? `uses:${uses.split('@')[0]}` : run ? `run:${run.trim().replace(/\s+/g, ' ')}` : `#${i}`;
       const dir = typeof r['working-directory'] === 'string' ? r['working-directory'] : typeof jobDir === 'string' ? jobDir : '';
-      return { id, label: name || (uses ? uses.split('@')[0]! : clip(run, 60)) || `step ${i + 1}`, run, uses, dir, if: r.if, continueOnError: r['continue-on-error'] };
+      const check = JSON.stringify([dir, run.trim().replace(/\s+/g, ' '), uses, r.shell ?? jobRun.shell ?? null, r.env ?? null, r.with ?? null]);
+      const withText = r.with === undefined ? '' : JSON.stringify(r.with);
+      return { id, label: name || (uses ? uses.split('@')[0]! : clip(run, 60)) || `step ${i + 1}`, run, uses, dir, check, withText, if: r.if, continueOnError: r['continue-on-error'] };
     });
-    jobs.set(id, { id, name: typeof j.name === 'string' ? j.name : id, steps, if: j.if, continueOnError: j['continue-on-error'], usesWorkflow: typeof j.uses === 'string' ? j.uses : '' });
+    const needs = (Array.isArray(j.needs) ? j.needs : [j.needs]).filter((n): n is string => typeof n === 'string');
+    const gate = JSON.stringify([j.if ?? null, j['continue-on-error'] ?? null, [...needs].sort()]);
+    jobs.set(id, { id, name: typeof j.name === 'string' ? j.name : id, steps, if: j.if, continueOnError: j['continue-on-error'], usesWorkflow: typeof j.uses === 'string' ? j.uses : '', gate, needs });
   }
   return { triggers, jobs };
 }
@@ -129,14 +141,24 @@ function checkWorkflow(f: FileChange, out: Draft[], movedTo?: string) {
     }
   }
   // A job renamed with its checks intact (`test` → `test-old-go`) is compared under its new name.
-  const runsOf = (j: Job) => new Set(j.steps.filter(isCheck).map((s) => `${s.dir}\0${(s.run || s.uses).trim().replace(/\s+/g, ' ')}`));
-  // Checks that still run and still fail the build: in a job that was there before (so not a decoy
-  // added in this change), not disabled, not set to continue on error, and not run with a weakener.
+  const runsOf = (j: Job) => new Set(j.steps.filter(isCheck).map((st) => st.check));
+  // Checks that provably still run and still fail the build. A step counts only when the very same
+  // step (check, `if` and `continue-on-error`) sat in a job gated the same way before this change, and
+  // is live: so a step added, re-gated or re-shelled in this change never stands in for one removed,
+  // nor does one in a job that now waits on a job whose gate changed.
   const live = (x: { if: unknown; continueOnError: unknown }) => !falsy(x.if) && !truthy(x.continueOnError);
+  const full = (j: Job, st: Step) => JSON.stringify([j.gate, st.check, st.if ?? null, st.continueOnError ?? null]);
+  const before_ = new Set([...before.jobs.values()].flatMap((j) => j.steps.map((st) => full(j, st))));
+  const steadyGate = (id: string) => {
+    const b = before.jobs.get(id);
+    const a = after.jobs.get(id);
+    return !!b && !!a && b.gate === a.gate;
+  };
+  const weakened = (st: Step) => RUN_WEAKENERS.some(([re]) => re.test(st.run) || re.test(st.withText));
   const stillRun = new Set(
     [...after.jobs.values()]
-      .filter((j) => before.jobs.has(j.id) && live(j))
-      .flatMap((j) => j.steps.filter((st) => isCheck(st) && live(st) && !RUN_WEAKENERS.some(([re]) => re.test(st.run))).map((st) => `${st.dir}\0${(st.run || st.uses).trim().replace(/\s+/g, ' ')}`)),
+      .filter((j) => live(j) && j.needs.every(steadyGate))
+      .flatMap((j) => j.steps.filter((st) => isCheck(st) && live(st) && !weakened(st) && before_.has(full(j, st))).map((st) => st.check)),
   );
   // Jobs dropped while every check they ran still runs in another job: fewer environments, such as
   // an old tool version, not fewer checks. One warning for all of them.
@@ -165,6 +187,9 @@ function checkWorkflow(f: FileChange, out: Draft[], movedTo?: string) {
       const match = afterSteps.get(step.id) ?? now.steps.find((s) => s.run && s.run.trim().replace(/\s+/g, ' ') === step.run.trim().replace(/\s+/g, ' '));
       if (!match) {
         if (step.run && afterRuns.has(step.run.trim().replace(/\s+/g, ' '))) continue;
+        // Moved to another job that was there before and still fails the build (generators such as
+        // mono_repo number jobs by position, so a job's steps shift when one is dropped).
+        if (stillRun.has(step.check)) continue;
         out.push({ rule: 'config/ci-weakened', file: f.path, line: jobLine, message: `Removed CI step "${step.label}" from job "${job.name}".`, evidence: { before: clip(step.run || step.uses, 120) }, hint: 'Restore the step.', key: `step:${id}:${step.id}` });
         continue;
       }
