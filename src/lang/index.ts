@@ -3,9 +3,11 @@ import { analyzeTestFile, type TestFileModel } from '../testModel.js';
 import { analyzeCSharpTestFile, csharpSubjects } from './csharp.js';
 import { analyzeGoTestFile, goSubjects } from './go.js';
 import { analyzeCppTestFile, cppSubjects } from './cpp.js';
+import { analyzeElixirTestFile, ELIXIR_SUPPRESSIONS, elixirSubjects } from './elixir.js';
 import { analyzeJavaTestFile, jvmSubjects } from './java.js';
 import { analyzeKotlinTestFile } from './kotlin.js';
 import { analyzeObjCTestFile, objcSubjects } from './objc.js';
+import { analyzeRubyTestFile, RUBY_SUPPRESSIONS, rubySubjects } from './ruby.js';
 import { analyzeRustTestFile, rustSubjects } from './rust.js';
 import { analyzeScalaTestFile } from './scala.js';
 import { analyzeSwiftTestFile, swiftSubjects } from './swift.js';
@@ -26,6 +28,11 @@ export interface SuppressPattern {
   code?: boolean;
   /** Not flagged in test files, where it checks something on purpose (`@ts-expect-error`). */
   notInTests?: boolean;
+  /**
+   * A further test on a matching line, given all the file's lines, the line's index and the file
+   * before the change: a disable with no matching enable later, a sigil that used to be stricter.
+   */
+  when?(lines: string[], index: number, before: string | null): boolean;
 }
 
 export interface Language {
@@ -260,6 +267,29 @@ export const LANGUAGES: Language[] = [
         hint: 'Test the code instead of hiding it from coverage.',
       },
     ],
+  },
+  {
+    id: 'ruby',
+    name: 'Ruby',
+    extensions: /\.rb$/,
+    // RSpec, Minitest and Rails tests.
+    testGlobs: ['**/spec/**/*_spec.rb', '**/*_spec.rb', '**/test/**/*_test.rb', '**/test/**/test_*.rb', '**/*_test.rb'],
+    analyze: analyzeRubyTestFile,
+    subjectsOf: rubySubjects,
+    labels: { skipIf: 'made conditional (skip if/unless, or if:/unless: metadata)', fails: 'marked as pending' },
+    suppressions: RUBY_SUPPRESSIONS,
+    // Not the RBI files Tapioca generates (sorbet/rbi/gems, dsl, annotations): nobody wrote those.
+    suppressIn: /^(?!(?:.*\/)?sorbet\/rbi\/(?:gems|dsl|annotations)\/).*\.(rb|rake|ru|gemspec|rbi)$|(^|\/)(Rakefile|Gemfile)$/,
+  },
+  {
+    id: 'elixir',
+    name: 'Elixir',
+    extensions: /\.exs?$/,
+    // ExUnit.
+    testGlobs: ['**/test/**/*_test.exs', '**/*_test.exs'],
+    analyze: analyzeElixirTestFile,
+    subjectsOf: elixirSubjects,
+    suppressions: ELIXIR_SUPPRESSIONS,
   },
 ];
 

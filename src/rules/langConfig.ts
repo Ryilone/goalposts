@@ -1,8 +1,10 @@
 import { cppConfig } from './cppConfig.js';
 import { dotnetConfig } from './dotnetConfig.js';
+import { elixirConfig } from './elixirConfig.js';
 import { goConfig } from './goConfig.js';
 import { gradleConfig } from './gradleConfig.js';
 import { mavenConfig } from './mavenConfig.js';
+import { rubyConfig } from './rubyConfig.js';
 import { rustConfig } from './rustConfig.js';
 import { sbtConfig } from './sbtConfig.js';
 import { swiftConfig } from './swiftConfig.js';
@@ -19,7 +21,7 @@ export interface ConfigReader {
   findings(ctx: RuleContext): Draft[];
 }
 
-export const LANGUAGE_CONFIGS: ConfigReader[] = [goConfig, mavenConfig, gradleConfig, sbtConfig, dotnetConfig, swiftConfig, rustConfig, cppConfig];
+export const LANGUAGE_CONFIGS: ConfigReader[] = [goConfig, mavenConfig, gradleConfig, sbtConfig, dotnetConfig, swiftConfig, rustConfig, cppConfig, rubyConfig, elixirConfig];
 
 export function isLanguageConfig(path: string): boolean {
   return LANGUAGE_CONFIGS.some((c) => c.isConfig(path));
