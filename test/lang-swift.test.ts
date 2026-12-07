@@ -346,3 +346,40 @@ let package = Package(
     expect(rules(await repo({ [planFile]: plan }).write({ [planFile]: '{ "testTargets": [' }).check())).toEqual(['config/unreadable']);
   });
 });
+
+describe('swift: XCTest to Swift Testing', () => {
+  it('pairs tests renamed in a migration instead of calling them removed', async () => {
+    const xc = `import XCTest\n\nfinal class AuthTests: XCTestCase {\n    func testThatInterceptorAdaptsRequest() {\n        XCTAssertEqual(counter.applyCount, 1)\n        XCTAssertEqual(counter.refreshCount, 0)\n    }\n\n    func testThatInterceptorRefreshesCredential() {\n        XCTAssertEqual(counter.applyCount, 2)\n        XCTAssertEqual(counter.refreshCount, 1)\n    }\n}\n`;
+    const st = `import Testing\n\n@Suite\nstruct AuthTests {\n    @Test\n    func interceptorAdaptsRequest() {\n        #expect(counter.applyCount == 1)\n        #expect(counter.refreshCount == 0)\n    }\n\n    @Test\n    func interceptorRefreshesCredential() {\n        #expect(counter.applyCount == 2)\n        #expect(counter.refreshCount == 1)\n    }\n}\n`;
+    const r = await repo({ 'Tests/AuthTests.swift': xc }).write({ 'Tests/AuthTests.swift': st }).check();
+    expect(rules(r)).toEqual([]);
+  });
+});
+
+describe('swift: numbered tests in a migration', () => {
+  it('pairs testX_1, testX_2 with X_1, X_2', async () => {
+    const body = (n: number, xc: boolean) => (xc ? `    XCTAssertEqual(bar.name, "A${n}")\n` : `    #expect(bar.name == "A${n}")\n`);
+    const xc = `import XCTest\nfinal class DefaultsTests: XCTestCase {\n${[1, 2, 3].map((n) => `  func testParsing_Values_${n}() {\n${body(n, true)}  }\n`).join('')}}\n`;
+    const st = `import Testing\n@Suite struct DefaultsTests {\n${[1, 2, 3].map((n) => `  @Test func parsing_Values_${n}() {\n${body(n, false)}  }\n`).join('')}}\n`;
+    expect(rules(await repo({ 'Tests/DefaultsTests.swift': xc }).write({ 'Tests/DefaultsTests.swift': st }).check())).toEqual([]);
+  });
+});
+
+describe('swift: equivalent checks across frameworks', () => {
+  it('reads XCTAssertNotNil, XCTAssertNil, XCTAssertEqual(x, true) and their #expect forms as the same', async () => {
+    const xc = `import XCTest\nfinal class ATests: XCTestCase {\n  func testA() {\n    XCTAssertNotNil(response?.error)\n    XCTAssertNil(response?.value)\n    XCTAssertEqual(response?.result.isSuccess, true)\n    XCTAssertThrowsError(try decode())\n  }\n}\n`;
+    const st = `import Testing\n@Suite struct ATests {\n  @Test func a() {\n    #expect(response.error != nil)\n    #expect(response.value == nil)\n    #expect(response.result?.isSuccess == true)\n    #expect(throws: (any Error).self) { try decode() }\n  }\n}\n`;
+    expect(rules(await repo({ 'Tests/ATests.swift': xc }).write({ 'Tests/ATests.swift': st }).check())).toEqual([]);
+    const weaker = st.replace('#expect(response.value == nil)', '#expect(response.value != nil)');
+    expect(rules(await repo({ 'Tests/ATests.swift': xc }).write({ 'Tests/ATests.swift': weaker }).check())).toEqual(['tests/loosened-assertion']);
+  });
+});
+
+describe('swift: checking helpers', () => {
+  it('counts AssertX(...) helpers and pairs them with their renamed expectX form', async () => {
+    const xc = `import XCTest\nfinal class ErrorTests: XCTestCase {\n  func testMissing_1() {\n    AssertErrorMessage(Foo.self, ["--x"], "Missing value")\n  }\n}\n`;
+    const st = `import Testing\n@Suite struct ErrorTests {\n  @Test func missing_1() {\n    expectErrorMessage(Foo.self, ["--x"], "Missing value")\n  }\n}\n`;
+    expect(analyzeSwiftTestFile('Tests/ErrorTests.swift', xc).tests[0]!.assertions.map((a) => a.matcher)).toEqual(['helper:AssertErrorMessage']);
+    expect(rules(await repo({ 'Tests/ErrorTests.swift': xc }).write({ 'Tests/ErrorTests.swift': st }).check())).toEqual([]);
+  });
+});

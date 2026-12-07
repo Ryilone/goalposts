@@ -12,6 +12,38 @@ function sig(a: Assertion): string {
   return `${a.subject}|${a.negated ? 'not.' : ''}${a.matcher}|${a.args}`;
 }
 
+/**
+ * Matchers that spell the same check in other frameworks' words, so moving a test from one to
+ * another (XCTest to Swift Testing, JUnit to AssertJ, testify to plain `if`) isn't a change.
+ * JavaScript's own matchers stay out: `toBe` and `toEqual` really do differ.
+ */
+const EQ = /^(?:==|===|eq|equals?|isEqualTo|shouldBe|must_equal|assert_equal|assert_eq!?|assertEquals?|(?:XCTAssert|EXPECT_|ASSERT_|CHECK_|REQUIRE_)?(?:Equal|EQ|AreEqual)(?:Objects|Values)?|EqualValues)$/;
+const NE = /^(?:!=|!==|ne|isNotEqualTo|shouldNotBe|assert_ne!?|assertNotEquals?|(?:XCTAssert|EXPECT_|ASSERT_|CHECK_|REQUIRE_)?(?:NotEqual|NE|AreNotEqual)(?:Objects|Values)?)$/;
+const NIL = /^(?:XCTAssertNil|assertNull|assertNil|Nil|beNil|be_nil|isNull|IsNull|assertIsNone|BeNull)$/;
+const NOT_NIL = /^(?:XCTAssertNotNil|assertNotNull|NotNil|isNotNull|IsNotNull|assertIsNotNone|NotBeNull)$/;
+const TRUE = /^(?:truthy|XCTAssert|XCTAssertTrue|assertTrue|isTrue|IsTrue|True|BeTrue)$/;
+const FALSE = /^(?:XCTAssertFalse|assertFalse|isFalse|IsFalse|False|BeFalse)$/;
+const NONE = /^(?:nil|null|None|NULL|nullptr|undefined)$/;
+
+/** The check an assertion makes, in words that don't depend on the framework. */
+export function canon(a: Pick<Assertion, 'matcher' | 'args' | 'negated'>): string {
+  const args = NONE.test(a.args) ? 'nil' : a.args;
+  if (NIL.test(a.matcher)) return a.negated ? 'ne:nil' : 'eq:nil';
+  if (NOT_NIL.test(a.matcher)) return 'ne:nil';
+  if (TRUE.test(a.matcher) && !a.args) return a.negated ? 'eq:false' : 'eq:true';
+  if (FALSE.test(a.matcher) && !a.args) return a.negated ? 'eq:true' : 'eq:false';
+  if (EQ.test(a.matcher)) return `${a.negated ? 'ne' : 'eq'}:${args}`;
+  // Readers mark a not-equal matcher itself as negated, so the flag adds nothing here.
+  if (NE.test(a.matcher)) return `ne:${args}`;
+  // A project's checking helper renamed with the framework: AssertParse → expectParse.
+  if (a.matcher.startsWith('helper:')) return `helper:${a.matcher.slice(7).replace(/^(?:[Aa]ssert|[Ee]xpect|[Cc]heck|[Vv]erify|[Rr]equire)_?/, '').toLowerCase()}|${args}`;
+  // Throws any error: XCTAssertThrowsError(try f()), #expect(throws: (any Error).self) { try f() }.
+  if (a.matcher === 'XCTAssertThrowsError' || (a.matcher === '#expect(throws:)' && /^\(?any ?Error\)?\.self$|^Error\.self$/.test(a.args))) return 'throws:any';
+  return `${a.negated ? 'not.' : ''}${a.matcher}|${a.args}`;
+}
+
+const sameCheck = (a: Assertion, b: Assertion) => a.subject === b.subject && canon(a) === canon(b);
+
 function show(a: Assertion): string {
   return clip(a.text, 140);
 }
@@ -35,7 +67,7 @@ export function pairAssertions(before: Assertion[], after: Assertion[]): Pairing
   const restA = [...after];
   // 1. identical assertions
   for (let i = restB.length - 1; i >= 0; i--) {
-    const j = restA.findIndex((a) => sig(a) === sig(restB[i]!));
+    const j = restA.findIndex((a) => sig(a) === sig(restB[i]!) || sameCheck(a, restB[i]!));
     if (j >= 0) {
       restB.splice(i, 1);
       restA.splice(j, 1);
@@ -44,7 +76,8 @@ export function pairAssertions(before: Assertion[], after: Assertion[]): Pairing
   const loosened: Array<[Assertion, Assertion]> = [];
   const changed: Array<[Assertion, Assertion]> = [];
   const pair = (b: Assertion, a: Assertion) => {
-    if (a.strength < b.strength) loosened.push([b, a]);
+    // The same check in another framework's words isn't weaker, whatever strength each reader gives it.
+    if (a.strength < b.strength && canon(a) !== canon(b)) loosened.push([b, a]);
     else changed.push([b, a]);
   };
   // 2. same subject, different matcher or expected value
@@ -135,7 +168,19 @@ function movedElsewhere(t: TestCase, news: NewTests): boolean {
   return t.assertions.length > 0 && t.assertions.every((a) => news.sigs.has(sig(a)));
 }
 
-const nameWords = (name: string) => new Set(name.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 1 && w !== 'test' && w !== 'tests'));
+/** The words of a test name, camelCase split too: `testThatItAdaptsURLRequest` → that, it, adapts, url, request. */
+const nameWords = (name: string) =>
+  new Set(
+    name
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((w) => (w.length > 1 || /\d/.test(w)) && w !== 'test' && w !== 'tests'),
+  );
+
+/** A test name without a `test` prefix, case or separators: `testParsing_Values_1` and `parsingValues1` match. */
+const bareName = (name: string) => name.replace(/^test_?(?=[A-Z_\d]|$)/i, '').replace(/[^a-z0-9]/gi, '').toLowerCase();
 
 /**
  * How much two tests look like one test renamed: a subject checked in both, or names that mostly
@@ -148,8 +193,10 @@ function likeness(a: TestCase, b: TestCase): number {
   const wb = nameWords(b.name);
   const shared = [...wa].filter((w) => wb.has(w)).length;
   const similarName = shared > 0 && shared * 2 >= Math.max(wa.size, wb.size);
-  if (!sameSubject && !similarName) return 0;
-  return sameSubject + shared / (wa.size + wb.size - shared || 1);
+  // The same name but for a `test` prefix: XCTest to Swift Testing, JUnit 3 to 5, and the like.
+  const sameName = bareName(a.name) !== '' && bareName(a.name) === bareName(b.name) ? 2 : 0;
+  if (!sameSubject && !similarName && !sameName) return 0;
+  return sameName + sameSubject + shared / (wa.size + wb.size - shared || 1);
 }
 
 /** The one item that scores highest and above 0, or undefined on a tie or no match. */
@@ -393,7 +440,7 @@ function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[], models: Mo
         });
       }
       for (const [b, a] of p.changed) {
-        if (b.args === a.args && b.matcher === a.matcher && b.negated === a.negated) continue;
+        if ((b.args === a.args && b.matcher === a.matcher && b.negated === a.negated) || canon(b) === canon(a)) continue;
         // An updated inline snapshot is the same kind of change as a rewritten .snap file.
         if (SNAPSHOT_MATCHERS.has(b.matcher) && SNAPSHOT_MATCHERS.has(a.matcher)) {
           inlineSnapshots++;

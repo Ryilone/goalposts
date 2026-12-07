@@ -396,6 +396,9 @@ function bodyBlock(s: Stmt): Block | undefined {
 
 const CLEANUP = /\b(?:remove\w*|delete\w*|clean\w*|close|cancel\w*|stop\w*|tearDown|reset\w*|unlink|disconnect|shutdown|invalidate|destroy\w*|drop\w*)\s*\(/i;
 /** A local function, or a closure kept in a variable: failures caught in there are the helper's. */
+/** Functions named for the check they make (`AssertParse`, `assertSnapshot`, `expectParse`); not `expectation(...)`. */
+const CHECKING_HELPER = /^(?:[Aa]ssert|expect|check|verify|validate|ensure)[A-Z_][\p{L}\p{N}_]*$/u;
+
 const HELPER_HEAD = /^(?:(?:private|fileprivate|static)\s+)*func\b|^(?:let|var)\s+[\p{L}_][\p{L}\p{N}_]*\s*(?::[^=]*)?=\s*$/u;
 
 function makeReader(rows: Map<string, Assertion[]>, bodies: Map<string, Block>): Reader {
@@ -465,10 +468,15 @@ function makeReader(rows: Map<string, Assertion[]>, bodies: Map<string, Block>):
       if (macro) return [...out, ...macro];
       const nimble = nimbleChecks(e);
       if (nimble) return [...out, ...nimble];
-      const head = chain(e).links[0];
+      const links = chain(e).links;
+      const head = links[0];
       if (head) {
         const x = xctestCheck(head.name, head.args, swiftPredicate);
         if (x) return [...out, ...x];
+        // A project's own checking helper, called with the values it checks: AssertParse(...), expectParse(...).
+        if (links.length === 1 && CHECKING_HELPER.test(head.name) && head.args.length) {
+          return [...out, check(head.args[0]!.code, `helper:${head.name}`, head.args.slice(1).map((a) => a.code).join(','), 1)];
+        }
       }
       return out;
     },
