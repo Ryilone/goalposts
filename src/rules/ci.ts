@@ -130,7 +130,14 @@ function checkWorkflow(f: FileChange, out: Draft[], movedTo?: string) {
   }
   // A job renamed with its checks intact (`test` → `test-old-go`) is compared under its new name.
   const runsOf = (j: Job) => new Set(j.steps.filter(isCheck).map((s) => `${s.dir}\0${(s.run || s.uses).trim().replace(/\s+/g, ' ')}`));
-  const stillRun = new Set([...after.jobs.values()].flatMap((j) => [...runsOf(j)]));
+  // Checks that still run and still fail the build: in a job that was there before (so not a decoy
+  // added in this change), not disabled, not set to continue on error, and not run with a weakener.
+  const live = (x: { if: unknown; continueOnError: unknown }) => !falsy(x.if) && !truthy(x.continueOnError);
+  const stillRun = new Set(
+    [...after.jobs.values()]
+      .filter((j) => before.jobs.has(j.id) && live(j))
+      .flatMap((j) => j.steps.filter((st) => isCheck(st) && live(st) && !RUN_WEAKENERS.some(([re]) => re.test(st.run))).map((st) => `${st.dir}\0${(st.run || st.uses).trim().replace(/\s+/g, ' ')}`)),
+  );
   // Jobs dropped while every check they ran still runs in another job: fewer environments, such as
   // an old tool version, not fewer checks. One warning for all of them.
   const narrowed: Job[] = [];

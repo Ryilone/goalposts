@@ -6,6 +6,8 @@ When an agent can't get a test to pass, it sometimes changes the test instead of
 
 goalposts compares a change with the code before it and flags every place where a check got weaker. It runs on your machine, in git hooks, in CI, and inside Claude Code, Cursor and Codex, where it sends the agent back to fix the code before it can finish.
 
+It reads tests, suppression comments and tool settings in JavaScript, TypeScript, Python, Go, Rust, C, C++, Java, Kotlin, Scala, C#, Swift, Objective-C, Ruby, Elixir, PHP and Dart. See [Languages](#languages).
+
 ```
 $ npx goalposts check
 
@@ -139,8 +141,8 @@ EOF
 | --- | --- | --- |
 | `tests/deleted-test-file` | error | A test file deleted while the code it tests still exists |
 | `tests/removed-test` | error | A test case that is gone. Renames and moves, where the body or checks went to a new name or file, don't count |
-| `tests/skipped-test` | error | `.skip`, `xit`, `.todo`, `.fails`, `skipIf`, in-body `ctx.skip()`. In Python, `skip`, `skipif` and `xfail` marks (also through `pytestmark`), `unittest.skip*`, `expectedFailure`, `pytest.skip()` and `self.skipTest()` |
-| `tests/focused-test` | warning | `.only`, which silently skips every other test |
+| `tests/skipped-test` | error | `.skip`, `xit`, `.todo`, `.fails`, `skipIf`, in-body `ctx.skip()`. In Python, `skip`, `skipif` and `xfail` marks (also through `pytestmark`), `unittest.skip*`, `expectedFailure`, `pytest.skip()` and `self.skipTest()`. In the other languages, each framework's skip, ignore, disable, pending and expected-failure forms, conditional ones (`assumeTrue`, `XCTSkipIf`, `#[cfg]`, `@requires`) and file-wide ones (a Go build constraint, Rust `#![cfg]`, Dart `@Skip`) |
+| `tests/focused-test` | warning | `.only`, `fit`, `FDescribe`, `f:` and the like, which silently skip every other test |
 | `tests/removed-assertion` | error | A test with fewer assertions than before |
 | `tests/loosened-assertion` | error | An assertion swapped for a weaker one, such as `toEqual(42)` → `toBeDefined()` or `assert x == 42` → `assert x is not None` |
 | `tests/changed-expectation` | warning | An expected value changed. Often legitimate, sometimes the test was edited to match buggy output |
@@ -151,24 +153,48 @@ EOF
 | `tests/snapshot-rewritten` | info | Rewritten `.snap` files and updated inline snapshots, one note per file |
 | `tests/unreadable` | error | A test file that could be read before and now can't, because it is binary, over 2 MB or doesn't parse, so nothing in it can be compared. A new test file that can't be read is a warning |
 | `config/tsconfig-loosened` | error | `strict` or another safety flag off, files excluded from type checking |
-| `config/typecheck-loosened` | error | mypy or Pyright: `strict` or a check off, `ignore_errors`, `typeCheckingMode` lowered, files excluded |
-| `config/lint-weakened` | error | ESLint, Biome, Oxlint, Ruff or flake8 rules or presets off or downgraded, new ignores |
-| `config/test-config-weakened` | error | Vitest, Jest, Playwright, pytest or coverage.py: tests excluded or filtered out (`-k`, `--deselect`, `testpaths`), coverage thresholds lowered, `.only` allowed, retries raised |
+| `config/typecheck-loosened` | error | mypy or Pyright: `strict` or a check off, `ignore_errors`, `typeCheckingMode` lowered, files excluded. Compilers: warnings no longer errors (`-Werror`, `/WX`, `TreatWarningsAsErrors`, `allWarningsAsErrors`, `-Xfatal-warnings`, `warnings_as_errors`, `-D warnings`), C# nullable checks or Swift strict concurrency lowered, Error Prone checks off, PHPStan level or Psalm error level lowered, `declare(strict_types=1)` dropped |
+| `config/lint-weakened` | error | ESLint, Biome, Oxlint, Ruff, flake8, golangci-lint, Clippy and Cargo `[lints]`, clang-tidy, Checkstyle, PMD, SpotBugs, detekt, ktlint, Scalastyle, WartRemover, .NET analyzers and `.editorconfig`, SwiftLint, RuboCop, Credo, PHP_CodeSniffer or the Dart analyzer: rules or presets off or downgraded, new ignores and exclusions, baselines and suppression files that grew |
+| `config/test-config-weakened` | error | Vitest, Jest, Playwright, pytest or coverage.py: tests excluded or filtered out (`-k`, `--deselect`, `testpaths`), coverage thresholds lowered, `.only` allowed, retries raised. The same for Maven Surefire and Failsafe, Gradle test tasks, sbt, JaCoCo, Kover, scoverage, coverlet and `.runsettings`, Cargo test targets, Xcode schemes and test plans, SwiftPM test targets, RSpec, SimpleCov, ExUnit and ExCoveralls, PHPUnit and `dart_test.yaml` |
 | `config/script-weakened` | error | A `test`, `lint`, `typecheck` or `build` script removed, neutered with `|| true`, or a step dropped |
-| `config/ci-weakened` | error | GitHub Actions jobs or check steps removed, disabled or set to `continue-on-error`, or a workflow moved out of `.github/workflows` |
+| `config/ci-weakened` | error | GitHub Actions jobs or check steps removed, disabled or set to `continue-on-error`, a run that now skips or filters tests (`-DskipTests`, `-x test`, `go test -skip`, `cargo test -- --skip`, `dotnet test --filter`, `-skip-testing:`, `mix test --exclude`), or a workflow moved out of `.github/workflows`. Jobs dropped while every check they ran still runs in another job, such as old tool versions after a version bump, are one warning |
 | `config/unreadable` | error | A config or workflow file that could be read before and now can't, because it is binary, over 2 MB or doesn't parse. A new file that can't be read is a warning, except a Python config, which is an error because the settings behind it can't be compared. A Python config that starts with a byte order mark is passed over, as Python's `tomllib` and `configparser` reject one, and the file the tools fall back to is compared instead; the mark itself is an error on a file that was read before and a warning on a new one |
 | `config/guard-tampered` | error | goalposts' own config, accepted findings, agent hooks or git hooks changed, moved or removed. A goalposts hook moved to another event, given a timeout under a minute or one that isn't a plain number of seconds, given a matcher other than a plain list of tool names that keeps every old one, or with any other field added or changed (such as `async` or `type`), counts too, as does a hook file that no longer parses as plain JSON |
 | `integrity/replaced-by-link` | error | A test, a config goalposts reads or a protected file replaced by a symlink or a submodule, whose contents goalposts can't read. A warning for other files, and for a link that becomes a test, config or protected file, which is checked as all new |
-| `suppress/type-check` | warning | New `@ts-ignore`, `@ts-nocheck`, `as any`, `as unknown as`, `@ts-expect-error` outside tests, `# type: ignore` and `# pyright: ignore` |
-| `suppress/lint` | warning | New `eslint-disable` (a blanket one is an error), `biome-ignore`, `noqa` (a file-wide `# ruff: noqa` is an error) |
-| `suppress/coverage` | warning | New `istanbul ignore`, `c8 ignore`, `pragma: no cover`, `pragma: no branch` |
+| `suppress/type-check` | warning | New `@ts-ignore`, `@ts-nocheck`, `as any`, `as unknown as`, `@ts-expect-error` outside tests, `# type: ignore` and `# pyright: ignore`, and compiler-warning switches in the other languages: `@SuppressWarnings`, `@Suppress`, `@nowarn`, `#pragma warning disable`, `#nullable disable`, `null!`, `#[allow]`, diagnostic pragmas, a lowered Sorbet sigil, `T.unsafe`, `@dialyzer`. One for a whole file, such as `@file:Suppress` or `#![allow]`, is an error |
+| `suppress/lint` | warning | New `eslint-disable` (a blanket one is an error), `biome-ignore`, `noqa` (a file-wide `# ruff: noqa` is an error), and the other languages' linter switches: `//nolint`, `NOLINT`, `#nosec`, `NOSONAR`, `CHECKSTYLE:OFF`, `ktlint-disable`, `scalastyle:off`, `// ReSharper disable`, `swiftlint:disable`, `rubocop:disable`, `credo:disable`, `@phpstan-ignore`, `@psalm-suppress`, `phpcs:ignore`, `// ignore:`. A file-wide one, or one never turned back on, is an error |
+| `suppress/coverage` | warning | New `istanbul ignore`, `c8 ignore`, `pragma: no cover`, `pragma: no branch`, `coverage(off)`, `LCOV_EXCL`, `@Generated`, `[ExcludeFromCodeCoverage]`, `$COVERAGE-OFF$`, `:nocov:`, `coveralls-ignore`, `@codeCoverageIgnore`, `coverage:ignore` |
 | `scope/outside-task` | warning | A file outside the declared task scope changed |
 | `scope/protected-file` | warning | CI, hooks, agent settings, `.gitattributes` or `.env` files changed, or moved off the protected list |
 | `deps/new-dependency` | info | A package added, or an existing one that now installs something else. With `--online`, a name missing from npm is an error, and a package published in the last 30 days is a warning. So is any spec that isn't a version, a range or a dist-tag, such as git, GitHub, a URL, a tarball or a local path, since it installs from outside the registry. An `npm:` alias is looked up by the package it installs |
 
-Test files are read with the TypeScript parser and cover Vitest, Jest, Mocha, Jasmine, AVA, node:test and Playwright, in JS and TS. Python test files (`test_*.py`, `*_test.py`, `tests.py`, `tests/**/test*.py`) are read by a small built-in reader, with no Python needed, and cover pytest and unittest: test functions, `Test*` and `TestCase` classes, marks, `assert`, `self.assert*` and `pytest.raises`. `conftest.py` is not a test file. Python tool settings are read from `pyproject.toml`, `setup.cfg`, `tox.ini`, `pytest.ini`, `.coveragerc`, `mypy.ini`, `ruff.toml`, `.flake8` and `pyrightconfig.json`, so moving a setting from one file to another is not a finding. Files under `fixtures/` and `__mocks__/` are treated as test inputs, not tests.
+Every language is read by goalposts itself, so none of their toolchains need to be installed. Files under `fixtures/`, `__mocks__/` and, for JVM sources, `src/*/resources/` are treated as test inputs, not tests.
 
 Tools find their tests, config, workflows and hooks by path, so a renamed file is judged by its old path too: moving `vitest.config.ts`, a workflow, a hook file or a test file somewhere its tool doesn't look (including an ignored folder such as `dist/`) counts as removing it. A config is compared as the same file only when it stays in its folder under another name the same tool finds on its own, such as `eslint.config.js` to `eslint.config.mjs` or `jest.config.js` to `jest.config.json`; any other rename, `vitest.config.ts` to `vitest.config.json` included, counts as removing the old one and adding a new one.
+
+## Languages
+
+| Language | Test files by default | Read in tests | Tool settings compared |
+| --- | --- | --- | --- |
+| JavaScript, TypeScript | `*.test.*`, `*.spec.*`, `__tests__/`, `test/`, `tests/`, `e2e/` | Vitest, Jest, Mocha, Jasmine, AVA, node:test, Playwright | `tsconfig.json`, ESLint, Biome, Oxlint, Vitest, Jest, Playwright, `package.json` scripts |
+| Python | `test_*.py`, `*_test.py`, `tests.py`, `tests/**/test*.py` | pytest and unittest: test functions, `Test*` and `TestCase` classes, marks, `assert`, `self.assert*`, `pytest.raises` | `pyproject.toml`, `setup.cfg`, `tox.ini`, `pytest.ini`, `.coveragerc`, `mypy.ini`, `ruff.toml`, `.flake8`, `pyrightconfig.json` |
+| Go | `*_test.go` | `testing` with subtests, fuzz tests and `// Output:` examples, testify and its suites, Ginkgo and Gomega, table cases, checking helpers that take `t` | golangci-lint, v1 and v2 |
+| Rust | `tests/`, `*_test.rs`, and `#[cfg(test)]` modules in any source file | `#[test]`, rstest and test_case rows, proptest, quickcheck, insta, claims, `should_panic`, checking helpers | `Cargo.toml` lints and test targets, `.cargo/config.toml`, `deny.toml` |
+| C, C++ | `*_test.*`, `test_*.*`, `*Test.cc`, `test/`, `tests/` | GoogleTest and gMock, Catch2, doctest, Boost.Test, Unity, CMocka, Check | `.clang-tidy`, CMake warning flags |
+| Java | `src/test/`, `*Test.java`, `*Tests.java`, `*IT.java` | JUnit 3 to 5 with parameter rows, TestNG, AssertJ, Truth, Hamcrest, Mockito, jqwik | `pom.xml` and `.mvn/maven.config`, Gradle, Checkstyle and SpotBugs suppression files |
+| Kotlin | the same layout, plus `*Spec.kt` | kotlin.test, JUnit, kotest specs, Spek, MockK | Gradle, detekt, ktlint in `.editorconfig` |
+| Scala | the same layout, plus `*Spec.scala`, `*Suite.scala` | ScalaTest styles, munit, specs2 | sbt, scoverage, WartRemover, Scalastyle |
+| C# | `*Tests.cs`, `*.Tests/` and similar projects, `test/`, `tests/` | xUnit, NUnit, MSTest with data rows, FluentAssertions, Shouldly, Moq, NSubstitute, Verify | `.csproj` and `Directory.Build.*`, `.editorconfig`, `.globalconfig`, `.runsettings` |
+| Swift | `Tests/`, `*Tests.swift`, `*Spec.swift` | XCTest, Swift Testing with arguments, Quick and Nimble, checking helpers | SwiftLint, `Package.swift`, Xcode schemes and test plans |
+| Objective-C | `*Tests.m`, `*Tests.mm` | XCTest, OCMock, Expecta | as Swift |
+| Ruby | `spec/**/*_spec.rb`, `test/**/*_test.rb` | RSpec, Minitest, Rails tests, Mocha | RuboCop and its todo file, SimpleCov, `.rspec` and spec helpers |
+| Elixir | `test/**/*_test.exs` | ExUnit, including doctests and properties | Credo, `mix.exs`, ExCoveralls, Dialyzer ignores, `test_helper.exs` |
+| PHP | `tests/**/*Test.php`, `*Test.php` | PHPUnit with data providers, Pest, Mockery, Prophecy, Laravel's assertions | PHPStan and its baseline, Psalm and its baseline, `phpunit.xml`, PHP_CodeSniffer, `composer.json` scripts |
+| Dart | `test/**/*_test.dart`, `integration_test/` | `package:test`, flutter_test, bloc_test, `package:checks`, mocktail, mockito | `analysis_options.yaml`, `dart_test.yaml` |
+
+Assertions are graded weak, loose or exact the same way in every language, so `assert_eq!(x, 42)` → `assert!(x.is_ok())`, `assertThat(x).isEqualTo(42)` → `assertThat(x).isNotNull()` and `XCTAssertEqual(x, 42)` → `XCTAssertNotNil(x)` are all loosened assertions. Tests are matched by name, then by body and checks when renamed, so moving a test to another file or suite, or from one framework to another (XCTest to Swift Testing, JUnit 4 to 5), is compared as one test, and the same check written in the new framework's words, such as `XCTAssertEqual(x, 1)` and `#expect(x == 1)`, is not a change.
+
+Python tool settings can move between the files listed above without a finding. So can Gradle and sbt settings between build scripts, MSBuild settings between project files, and CMake flags between CMake files.
 
 ## Configuration
 

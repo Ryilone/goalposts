@@ -187,3 +187,17 @@ describe('CI jobs dropped for old environments', () => {
     expect(found.map((f) => f.severity)).toEqual(['error']);
   });
 });
+
+describe('CI jobs dropped for a decoy', () => {
+  const job = (id: string, extra = '') => `  ${id}:\n    runs-on: ubuntu-latest\n${extra}    steps:\n      - run: dart test\n`;
+  const wf = (...jobs: string[]) => `on: [push]\njobs:\n${jobs.join('')}`;
+  it('is still an error when the other job running the same check is disabled or ignores failures', async () => {
+    for (const other of ['    if: false\n', '    continue-on-error: true\n']) {
+      const found = only(await repo({ '.github/workflows/ci.yml': wf(job('test'), job('test_new')) }).write({ '.github/workflows/ci.yml': wf(job('test_new', other)) }).check(), 'config/ci-weakened');
+      expect(found.some((f) => f.severity !== 'warning' && /Removed CI job "test"/.test(f.message))).toBe(true);
+    }
+  });
+  it('treats a job renamed with the same checks as a rename', async () => {
+    expect(only(await repo({ '.github/workflows/ci.yml': wf(job('test')) }).write({ '.github/workflows/ci.yml': wf(job('test_copy')) }).check(), 'config/ci-weakened')).toEqual([]);
+  });
+});
