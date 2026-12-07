@@ -1,4 +1,5 @@
 import { lintLevel, shapeOf, type Leaf, type Shape } from './configShape.js';
+import { languageConfigFindings } from './langConfig.js';
 import { pythonConfigFindings } from './pyConfig.js';
 import { CHECK_WORDS, clip, nowLink, renameViews, unreadableDraft, type Draft, type RuleContext, type RuleGroup } from './types.js';
 import type { FileChange } from '../types.js';
@@ -311,7 +312,8 @@ function maxWarnings(cmd: string): number | null {
   return m ? Number(m[1]) : null;
 }
 
-function checkScripts(f: FileChange, before: Shape, after: Shape, out: Draft[]) {
+/** Check scripts removed or weakened, from `scripts.<name>` values. Also used for composer.json. */
+export function checkScripts(f: FileChange, before: Shape, after: Shape, out: Draft[]) {
   for (const [k, v] of before.values) {
     const m = /^scripts\.(.+)$/.exec(k);
     if (!m || typeof v !== 'string') continue;
@@ -393,8 +395,8 @@ function configKind(p: string): ConfigKind | null {
 export const configRules: RuleGroup = {
   rules: [
     { id: 'config/tsconfig-loosened', title: 'TypeScript checks loosened', severity: 'error', description: 'strict or another safety flag was turned off, or files were excluded from type checking.' },
-    { id: 'config/typecheck-loosened', title: 'Python type checks loosened', severity: 'error', description: 'mypy or Pyright strictness was turned off or lowered, errors ignored, or files excluded from type checking.' },
-    { id: 'config/lint-weakened', title: 'Lint weakened', severity: 'error', description: 'A lint rule or preset was turned off or downgraded, or files were added to lint ignores.' },
+    { id: 'config/typecheck-loosened', title: 'Type checks loosened', severity: 'error', description: 'A type checker or compiler was made less strict: mypy or Pyright strictness lowered, warnings no longer errors, nullable checks off, or files excluded from checking.' },
+    { id: 'config/lint-weakened', title: 'Lint weakened', severity: 'error', description: 'A lint rule, linter or preset was turned off or downgraded, or files or findings were added to lint exclusions.' },
     { id: 'config/test-config-weakened', title: 'Test config weakened', severity: 'error', description: 'Tests were excluded or filtered out, coverage thresholds lowered, .only allowed, or retries raised.' },
     { id: 'config/script-weakened', title: 'Check script weakened', severity: 'error', description: 'A test, lint, typecheck or build script was removed, neutered (|| true) or lost a step.' },
     { id: 'config/unreadable', title: 'Unreadable config', severity: 'error', description: "A config or CI file can no longer be read (binary, over 2 MB, or doesn't parse), so its checks can't be compared. A new one is a warning." },
@@ -426,6 +428,7 @@ export const configRules: RuleGroup = {
       }
     }
     out.push(...pythonConfigFindings(ctx));
+    out.push(...languageConfigFindings(ctx));
     return out;
   },
 };

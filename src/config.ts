@@ -1,5 +1,7 @@
 import { parse as parseJsonc } from 'jsonc-parser';
 import picomatch from 'picomatch';
+import { LANGUAGE_TEST_GLOBS } from './lang/index.js';
+import { isLanguageConfig } from './rules/langConfig.js';
 import { isPythonConfig } from './rules/pyConfig.js';
 import { stripBom } from './rules/types.js';
 import type { FileKind, Severity } from './types.js';
@@ -26,21 +28,15 @@ export interface Config {
   online: boolean;
 }
 
-export const DEFAULT_TEST_GLOBS = [
-  '**/*.{test,spec}.{ts,tsx,mts,cts,js,jsx,mjs,cjs}',
-  '**/__tests__/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}',
-  '**/test/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}',
-  '**/tests/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}',
-  '**/e2e/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}',
-  // pytest and unittest. conftest.py holds fixtures, not tests.
-  '**/test_*.py',
-  '**/*_test.py',
-  '**/tests.py',
-  '**/tests/**/test*.py',
-];
+/** Test files of every language goalposts reads (see src/lang/index.ts). */
+export const DEFAULT_TEST_GLOBS = [...LANGUAGE_TEST_GLOBS];
 
-/** Files under these folders match the test globs but are inputs for tests, not tests. */
-export const TEST_FIXTURE_GLOBS = ['**/fixtures/**', '**/__fixtures__/**', '**/fixture/**', '**/__mocks__/**'];
+/**
+ * Files under these folders match the test globs but are inputs for tests, not tests. Maven and
+ * Gradle keep test inputs in src/test/resources (and src/<set>/resources), which can hold sources
+ * that are deliberately broken or are fixtures for a code generator.
+ */
+export const TEST_FIXTURE_GLOBS = ['**/fixtures/**', '**/__fixtures__/**', '**/fixture/**', '**/__mocks__/**', '**/src/*/resources/**/*.{java,kt,kts,scala,groovy}'];
 
 export const DEFAULT_PROTECTED = [
   '.github/workflows/**',
@@ -159,7 +155,7 @@ export class Matchers {
     if (isConfigFile(p)) return 'config';
     if (this.isTest(p)) return 'test';
     if (/\.(md|mdx|txt|rst)$/i.test(p)) return 'docs';
-    if (/\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|py|go|rs|java|kt|rb|php|cs|swift|c|cc|cpp|h|hpp|vue|svelte|sql)$/i.test(p)) return 'source';
+    if (/\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|py|pyi|go|rs|java|kt|kts|scala|sc|groovy|rb|ex|exs|erl|php|cs|fs|vb|swift|m|mm|c|cc|cpp|cxx|h|hh|hpp|hxx|dart|lua|r|jl|hs|ml|clj|zig|vue|svelte|sql)$/i.test(p)) return 'source';
     return 'other';
   }
 }
@@ -177,6 +173,7 @@ export function isConfigFile(p: string): boolean {
     /^\.?oxlintrc(\.jsonc?)?$/.test(base) ||
     /^(vitest|vite|jest|playwright)\.config\.(js|mjs|cjs|ts|mts|cts|json)$/.test(base) ||
     /^vitest\.workspace\.(js|mjs|cjs|ts|mts|cts|json)$/.test(base) ||
-    isPythonConfig(p)
+    isPythonConfig(p) ||
+    isLanguageConfig(p)
   );
 }

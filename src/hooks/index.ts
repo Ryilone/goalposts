@@ -24,6 +24,8 @@ export const HOOKS: Record<string, Hook> = {
   'codex-stop': { run: codex.stop, failed: codex.stopFailed },
   'codex-post-edit': { run: codex.postEdit },
 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(HOOKS, null);
 
 export interface HookResult {
   code: number;

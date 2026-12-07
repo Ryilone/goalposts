@@ -74,4 +74,5 @@ export function clip(text: string, max = 160): string {
   return t.length > max ? `${t.slice(0, max - 1)}…` : t;
 }
 
-export const CHECK_WORDS = /\b(test|tests|vitest|jest|mocha|ava|tap|pytest|go test|cargo test|lint|eslint|biome|oxlint|ruff|flake8|mypy|pyright|tsc|typecheck|type-check|types|check|checks|verify|validate|playwright|cypress|coverage|codeql|semgrep|audit|goalposts)\b/i;
+export const CHECK_WORDS =
+  /\b(test|tests|vitest|jest|mocha|ava|tap|pytest|go test|go vet|golangci-lint|staticcheck|cargo test|cargo clippy|clippy|cargo nextest|lint|eslint|biome|oxlint|ruff|flake8|mypy|pyright|tsc|typecheck|type-check|types|check|checks|verify|validate|playwright|cypress|coverage|codeql|semgrep|audit|goalposts|mvn|mvnw|gradle|gradlew|sbt|detekt|ktlint|checkstyle|spotbugs|pmd|dotnet test|dotnet build|xcodebuild|swift test|swiftlint|rspec|rake|rubocop|minitest|mix test|credo|dialyzer|phpunit|pest|phpstan|psalm|phpcs|dart test|dart analyze|flutter test|flutter analyze|ctest|clang-tidy|cppcheck)\b/i;

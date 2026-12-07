@@ -1,6 +1,6 @@
 {
   "name": "goalposts",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Catches coding agents that make checks pass by weakening the checks: deleted or loosened tests, skipped cases, turned-off strictness, removed CI steps, edits outside the task.",
   "type": "module",
   "bin": {
@@ -22,17 +22,7 @@
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
-  "keywords": [
-    "ai",
-    "coding-agent",
-    "claude-code",
-    "codex",
-    "cursor",
-    "tests",
-    "code-review",
-    "lint",
-    "ci"
-  ],
+  "keywords": ["ai", "coding-agent", "claude-code", "codex", "cursor", "tests", "code-review", "lint", "ci", "go", "rust", "java", "kotlin", "swift", "csharp", "python", "typescript", "ruby", "php", "dart"],
   "license": "MIT",
   "dependencies": {
     "jsonc-parser": "^3.3.1",

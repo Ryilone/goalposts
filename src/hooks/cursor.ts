@@ -124,6 +124,8 @@ export async function postEdit(raw: string): Promise<string> {
 }
 
 const CURSOR_EVENT: Record<string, string> = { 'cursor-session-start': 'sessionStart', 'cursor-post-edit': 'postToolUse', 'cursor-stop': 'stop' };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(CURSOR_EVENT, null);
 
 /**
  * A goalposts hook command in a form `goalposts init` writes that runs code out of the agent's reach:

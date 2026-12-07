@@ -142,7 +142,11 @@ interface Check {
 
 const COMPARE_OPS = ['==', '!=', '<=', '>=', '<', '>'];
 const NEGATE: Record<string, string> = { '==': '!=', '!=': '==', is: 'is not', 'is not': 'is', in: 'not in', 'not in': 'in', '<': '>=', '>=': '<', '>': '<=', '<=': '>' };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(NEGATE, null);
 const FLIP: Record<string, string> = { '<': '>', '>': '<', '<=': '>=', '>=': '<=' };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(FLIP, null);
 
 /** Top-level comparison operators of an expression, in order. */
 function comparisons(e: Ex): Array<{ at: number; len: number; op: string }> {
@@ -181,6 +185,8 @@ function negate(c: Check): Check {
 }
 
 const PREDICATES: Record<string, string> = { isinstance: 'isinstance', issubclass: 'issubclass', hasattr: 'hasattr', callable: 'callable', all: 'all', any: 'any' };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(PREDICATES, null);
 
 /** Turns a condition, as in `assert <cond>` or `assertTrue(<cond>)`, into one check per `and`-ed part. */
 function conditionChecks(input: Ex): Check[] {
@@ -253,6 +259,8 @@ const MOCK_STRENGTH: Record<string, Strength> = {
   assert_not_called: 2, assert_not_awaited: 2, assert_called_once: 2, assert_awaited_once: 2,
   assert_any_call: 1, assert_any_await: 1, assert_called: 0, assert_awaited: 0,
 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(MOCK_STRENGTH, null);
 
 function checkStrength(c: Check): Strength {
   if (c.strength !== undefined) return c.strength;
@@ -282,6 +290,8 @@ const UNITTEST_BINARY: Record<string, string> = {
   assertNotEqual: '!=', assertNotEquals: '!=', failIfEqual: '!=', assertIs: 'is', assertIsNot: 'is not',
   assertGreater: '>', assertGreaterEqual: '>=', assertLess: '<', assertLessEqual: '<=',
 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(UNITTEST_BINARY, null);
 
 function unittestCheck(name: string, call: Call): Check[] | null {
   const [a, b] = call.positional;

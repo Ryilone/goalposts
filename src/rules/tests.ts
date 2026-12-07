@@ -1,14 +1,70 @@
 import path from 'node:path';
-import { analyzePythonTestFile, FILE_SUITE } from '../pyTestModel.js';
-import { analyzeTestFile, isExpectedFail, isSkipped, STRENGTH_LABEL, type Assertion, type TestCase, type TestFileModel } from '../testModel.js';
+import { languageFor, type Language } from '../lang/index.js';
+import { FILE_SUITE } from '../pyTestModel.js';
+import { isExpectedFail, isSkipped, STRENGTH_LABEL, type Assertion, type TestCase, type TestFileModel } from '../testModel.js';
 import type { FileChange } from '../types.js';
 import { clip, nowLink, unreadableDraft, type Draft, type RuleContext, type RuleGroup } from './types.js';
 
-const PARSEABLE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|py)$/;
 const PYTHON = /\.py$/;
+const JS = (file: string) => languageFor(file)?.id === 'js';
 
 function sig(a: Assertion): string {
   return `${a.subject}|${a.negated ? 'not.' : ''}${a.matcher}|${a.args}`;
+}
+
+/**
+ * Assertions that make the same check in another framework's words, so moving a test from one
+ * framework to another (XCTest to Swift Testing, JUnit to AssertJ, testify to a plain `if`) isn't
+ * read as a change. Words are folded only where they mean the same check in that language:
+ * - `===` and `!==` (identity) never are, and JavaScript's matchers never are (`toBe` isn't `toEqual`);
+ * - `==` only where it compares values, not in Java, C# or Objective-C, where it can compare references;
+ * - `equal` only in Expecta and Nimble, since in RSpec it means the same object;
+ * - truthiness only where a condition has to be a boolean, so `#expect(x)` is `x == true` in Swift
+ *   but `assert x` is weaker than `assert x == True` in Python.
+ */
+const STRICT_BOOL = new Set(['swift', 'java', 'kotlin', 'scala', 'csharp', 'go', 'rust', 'dart']);
+const VALUE_EQ_OPERATOR = new Set(['swift', 'kotlin', 'scala', 'go', 'rust', 'cpp', 'python', 'ruby', 'php', 'dart', 'elixir']);
+const EQ_WORDS = /^(?:eq|equals|isEqualTo|shouldBe|must_equal|assert_equal|assert_eq!?|assertEquals?|XCTAssertEqual(?:Objects)?|(?:EXPECT|ASSERT|CHECK|REQUIRE)_EQ|AreEqual|Equal|EqualValues)$/;
+const NE_WORDS = /^(?:ne|isNotEqualTo|shouldNotBe|assert_ne!?|assertNotEquals?|XCTAssertNotEqual(?:Objects)?|(?:EXPECT|ASSERT|CHECK|REQUIRE)_NE|AreNotEqual|NotEqual|NotEqualValues)$/;
+const NIL = /^(?:XCTAssertNil|assertNull|assertNil|Nil|beNil|be_nil|isNull|IsNull|assertIsNone|BeNull)$/;
+const NOT_NIL = /^(?:XCTAssertNotNil|assertNotNull|NotNil|isNotNull|IsNotNull|assertIsNotNone|NotBeNull)$/;
+const TRUE = /^(?:XCTAssert|XCTAssertTrue|assertTrue|isTrue|IsTrue|True|BeTrue)$/;
+const FALSE = /^(?:XCTAssertFalse|assertFalse|isFalse|IsFalse|False|BeFalse)$/;
+const NONE = /^(?:nil|null|None|NULL|nullptr)$/;
+
+/** The check an assertion makes in `lang`, in words that don't depend on the framework. */
+export function canon(a: Pick<Assertion, 'matcher' | 'args' | 'negated'>, lang: string): string {
+  const own = `${a.negated ? 'not.' : ''}${a.matcher}|${a.args}`;
+  if (lang === 'js' || lang === '') return own;
+  const args = NONE.test(a.args) ? 'nil' : a.args;
+  // Readers mark a not-equal or not-nil matcher itself as negated, so the flag adds nothing there.
+  if (NIL.test(a.matcher)) return a.negated ? 'ne:nil' : 'eq:nil';
+  if (NOT_NIL.test(a.matcher)) return 'ne:nil';
+  if (STRICT_BOOL.has(lang) && !a.args && (TRUE.test(a.matcher) || a.matcher === 'truthy')) return a.negated ? 'eq:false' : 'eq:true';
+  if (STRICT_BOOL.has(lang) && !a.args && FALSE.test(a.matcher)) return a.negated ? 'eq:true' : 'eq:false';
+  const eq = EQ_WORDS.test(a.matcher) || (a.matcher === '==' && VALUE_EQ_OPERATOR.has(lang)) || (a.matcher === 'equal' && (lang === 'swift' || lang === 'objc'));
+  if (eq) return `${a.negated ? 'ne' : 'eq'}:${args}`;
+  if (NE_WORDS.test(a.matcher) || (a.matcher === '!=' && VALUE_EQ_OPERATOR.has(lang))) return `ne:${args}`;
+  // A project's checking helper renamed with the framework: AssertParse → expectParse.
+  if (a.matcher.startsWith('helper:')) return `helper:${a.matcher.slice(7).replace(/^(?:[Aa]ssert|[Ee]xpect|[Cc]heck|[Vv]erify|[Rr]equire)_?/, '').toLowerCase()}|${args}`;
+  // Throws any error: XCTAssertThrowsError(try f()), #expect(throws: (any Error).self) { try f() }.
+  if (lang === 'swift' && (a.matcher === 'XCTAssertThrowsError' || (a.matcher === '#expect(throws:)' && /^\(?any ?Error\)?\.self$|^Error\.self$/.test(a.args)))) return 'throws:any';
+  return own;
+}
+
+/** A subject without optional chaining or force unwraps: `response?.result.isSuccess` is `response.result?.isSuccess`. */
+const bareSubject = (s: string) => s.replace(/[?!](?=[.[(])/g, '');
+
+/**
+ * Two assertions that make the same check on the same subject. The new one must not be weaker,
+ * except for `XCTAssertEqual(x, true)` against `x == true`, which readers grade apart only because
+ * `== true` is loose in languages without strict booleans.
+ */
+function equivalent(b: Assertion, a: Assertion, lang: string): boolean {
+  if (bareSubject(a.subject) !== bareSubject(b.subject)) return false;
+  const c = canon(b, lang);
+  if (c !== canon(a, lang)) return false;
+  return a.strength >= b.strength || (STRICT_BOOL.has(lang) && /^eq:(?:true|false)$/.test(c));
 }
 
 function show(a: Assertion): string {
@@ -29,12 +85,12 @@ interface Pairing {
 }
 
 /** Lines up a test's assertions before and after a change. */
-export function pairAssertions(before: Assertion[], after: Assertion[]): Pairing {
+export function pairAssertions(before: Assertion[], after: Assertion[], lang = ''): Pairing {
   const restB = [...before];
   const restA = [...after];
   // 1. identical assertions
   for (let i = restB.length - 1; i >= 0; i--) {
-    const j = restA.findIndex((a) => sig(a) === sig(restB[i]!));
+    const j = restA.findIndex((a) => sig(a) === sig(restB[i]!) || equivalent(restB[i]!, a, lang));
     if (j >= 0) {
       restB.splice(i, 1);
       restA.splice(j, 1);
@@ -43,7 +99,8 @@ export function pairAssertions(before: Assertion[], after: Assertion[]): Pairing
   const loosened: Array<[Assertion, Assertion]> = [];
   const changed: Array<[Assertion, Assertion]> = [];
   const pair = (b: Assertion, a: Assertion) => {
-    if (a.strength < b.strength) loosened.push([b, a]);
+    // The same check in another framework's words isn't weaker, whatever strength each reader gives it.
+    if (a.strength < b.strength && !equivalent(b, a, lang)) loosened.push([b, a]);
     else changed.push([b, a]);
   };
   // 2. same subject, different matcher or expected value
@@ -96,9 +153,16 @@ function stripExt(p: string): string {
 
 /** The file's tests, null when it isn't a file the readers handle, 'unreadable' when it is but can't be read. */
 function model(file: string, text: string | null): TestFileModel | null | 'unreadable' {
-  if (!PARSEABLE.test(file)) return null;
+  const lang = languageFor(file);
+  if (!lang) return null;
   if (text === null) return 'unreadable';
-  const m = PYTHON.test(file) ? analyzePythonTestFile(file, text) : analyzeTestFile(file, text);
+  let m: TestFileModel;
+  try {
+    m = lang.analyze(file, text);
+  } catch {
+    // Nesting deep enough overflows the stack of the recursive readers.
+    return 'unreadable';
+  }
   return m.ok ? m : 'unreadable';
 }
 
@@ -127,7 +191,19 @@ function movedElsewhere(t: TestCase, news: NewTests): boolean {
   return t.assertions.length > 0 && t.assertions.every((a) => news.sigs.has(sig(a)));
 }
 
-const nameWords = (name: string) => new Set(name.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 1 && w !== 'test' && w !== 'tests'));
+/** The words of a test name, camelCase split too: `testThatItAdaptsURLRequest` → that, it, adapts, url, request. */
+const nameWords = (name: string) =>
+  new Set(
+    name
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((w) => (w.length > 1 || /\d/.test(w)) && w !== 'test' && w !== 'tests'),
+  );
+
+/** A test name without a `test` prefix, case or separators: `testParsing_Values_1` and `parsingValues1` match. */
+const bareName = (name: string) => name.replace(/^test_?(?=[A-Z_\d]|$)/i, '').replace(/[^a-z0-9]/gi, '').toLowerCase();
 
 /**
  * How much two tests look like one test renamed: a subject checked in both, or names that mostly
@@ -140,8 +216,10 @@ function likeness(a: TestCase, b: TestCase): number {
   const wb = nameWords(b.name);
   const shared = [...wa].filter((w) => wb.has(w)).length;
   const similarName = shared > 0 && shared * 2 >= Math.max(wa.size, wb.size);
-  if (!sameSubject && !similarName) return 0;
-  return sameSubject + shared / (wa.size + wb.size - shared || 1);
+  // The same name but for a `test` prefix: XCTest to Swift Testing, JUnit 3 to 5, and the like.
+  const sameName = bareName(a.name) !== '' && bareName(a.name) === bareName(b.name) ? 2 : 0;
+  if (!sameSubject && !similarName && !sameName) return 0;
+  return sameName + sameSubject + shared / (wa.size + wb.size - shared || 1);
 }
 
 /** The one item that scores highest and above 0, or undefined on a tie or no match. */
@@ -154,7 +232,7 @@ function best<T>(items: T[], score: (x: T) => number): T | undefined {
 /**
  * A test that is gone and a new, similar test that took its exact place (same suite, same
  * neighbours that exist in both versions) are one test renamed, so it is compared like any other
- * edited test. Only used for Python for now.
+ * edited test. Used for every language but JavaScript and TypeScript, whose tests are named by strings.
  */
 function pairRenames(before: TestCase[], after: TestCase[], news: NewTests): Map<string, TestCase> {
   const afterKeys = new Set(after.map((t) => t.key));
@@ -168,19 +246,33 @@ function pairRenames(before: TestCase[], after: TestCase[], news: NewTests): Map
     const next = same.slice(i + 1).find(kept)?.key ?? '$';
     return `${path}|${prev}|${next}`;
   };
+  const out = new Map<string, TestCase>();
+  // A test moved to another suite of the file under the same name (`test` prefix aside) is one
+  // test moved, when no other test that changed has that name.
+  const byName = (list: TestCase[]) => {
+    const m = new Map<string, TestCase[]>();
+    for (const t of list) if (bareName(t.name)) m.set(bareName(t.name), [...(m.get(bareName(t.name)) ?? []), t]);
+    return m;
+  };
+  const goneByName = byName(before.filter((t) => !afterKeys.has(t.key) && !movedElsewhere(t, news)));
+  const freshByName = byName(after.filter((t) => !beforeKeys.has(t.key)));
+  for (const [name, olds] of goneByName) {
+    const fresh = freshByName.get(name);
+    if (olds.length === 1 && fresh?.length === 1) out.set(fresh[0]!.key, olds[0]!);
+  }
+  const paired = new Set(out.values());
   const gone = new Map<string, TestCase[]>();
   for (const t of before) {
-    if (afterKeys.has(t.key) || movedElsewhere(t, news)) continue;
+    if (afterKeys.has(t.key) || movedElsewhere(t, news) || paired.has(t)) continue;
     const k = slot(before, t);
     gone.set(k, [...(gone.get(k) ?? []), t]);
   }
   const fresh = new Map<string, TestCase[]>();
   for (const t of after) {
-    if (beforeKeys.has(t.key)) continue;
+    if (beforeKeys.has(t.key) || out.has(t.key)) continue;
     const k = slot(after, t);
     fresh.set(k, [...(fresh.get(k) ?? []), t]);
   }
-  const out = new Map<string, TestCase>();
   // Pair only when each is the other's single best match.
   for (const [k, olds] of gone) {
     const candidates = fresh.get(k) ?? [];
@@ -193,28 +285,35 @@ function pairRenames(before: TestCase[], after: TestCase[], news: NewTests): Map
 }
 
 function modLabel(tc: TestCase, file: string): string {
+  const labels: Language['labels'] = languageFor(file)?.labels ?? {};
   if (tc.modifiers.includes('todo')) return 'turned into a todo';
-  if (tc.modifiers.includes('fails') || tc.modifiers.includes('failing')) return PYTHON.test(file) ? 'marked as expected to fail (xfail)' : 'marked as expected to fail';
-  if (tc.modifiers.includes('skipIf')) return PYTHON.test(file) ? 'made conditional (skipif)' : 'made conditional (skipIf/runIf)';
+  if (tc.modifiers.includes('fails') || tc.modifiers.includes('failing')) return labels.fails ?? 'marked as expected to fail';
+  if (tc.modifiers.includes('skipIf')) return labels.skipIf ?? 'made conditional';
   if (tc.modifiers.includes('fixme')) return 'marked fixme';
   return 'skipped';
 }
 
 const SNAPSHOT_MATCHERS = new Set(['toMatchInlineSnapshot', 'toThrowErrorMatchingInlineSnapshot', 'toMatchSnapshot', 'toThrowErrorMatchingSnapshot', 'toMatchFileSnapshot']);
+// Rust: insta's inline snapshots, `assert_snapshot!(x, @"...")` (see src/lang/rust.ts).
+SNAPSHOT_MATCHERS.add('insta_inline_snapshot');
 
 function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[], models: Models, news: NewTests) {
   const file = f.path;
   let inlineSnapshots = 0;
 
   if (f.status === 'deleted') {
-    const candidates = PYTHON.test(file) ? [] : subjectCandidates(file).map(stripExt);
+    const lang = languageFor(file);
+    const candidates = JS(file) ? subjectCandidates(file).map(stripExt) : [];
+    const subjects = new Set(lang?.subjectsOf?.(file) ?? []);
     // A Python test usually lives apart from its module: tests/test_models.py tests src/pkg/models.py.
     const pySubject = PYTHON.test(file) ? path.posix.basename(file).replace(/^test_|_test(?=\.py$)/, '') : null;
-    const subjectDeleted = ctx.cs.files.some((o) => o.status === 'deleted' && (candidates.includes(stripExt(o.path)) || (pySubject !== null && !ctx.m.isTest(o.path) && path.posix.basename(o.path) === pySubject)));
+    const subjectDeleted = ctx.cs.files.some(
+      (o) => o.status === 'deleted' && (candidates.includes(stripExt(o.path)) || subjects.has(o.path) || (pySubject !== null && !ctx.m.isTest(o.path) && path.posix.basename(o.path) === pySubject)),
+    );
     const before = models.before;
     const count = before?.tests.length ?? 0;
-    // A Python file named like a test that holds no tests is a helper module.
-    if (PYTHON.test(file) && before && count === 0) return;
+    // A file named like a test that holds no tests is a helper module (JavaScript reads none from some valid test files, so it is left out).
+    if (!JS(file) && before && count === 0) return;
     const left = (before?.tests ?? []).filter((t) => !movedElsewhere(t, news)).length;
     const allMoved = count > 0 && left === 0;
     out.push({
@@ -279,7 +378,8 @@ function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[], models: Mo
     if ((skippedNow || failsNow) && !newlySkippedSuites.some((o) => inside(o, s.key))) {
       newlySkippedSuites.push(s.key);
       if (within.length > 0 && testsInside === 0) continue;
-      const what = s.key === FILE_SUITE ? `Every test in ${path.posix.basename(file)} is now ${modLabel(s, file)} by pytestmark` : `Suite "${s.key}" is now ${modLabel(s, file)}`;
+      const cause = languageFor(file)?.labels?.fileSuite ?? 'a file-wide mark';
+      const what = s.key === FILE_SUITE ? `Every test in ${path.posix.basename(file)} is now ${modLabel(s, file)} by ${cause}` : `Suite "${s.key}" is now ${modLabel(s, file)}`;
       out.push({
         rule: 'tests/skipped-test',
         file,
@@ -303,7 +403,7 @@ function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[], models: Mo
   const inSkippedSuite = (key: string) => newlySkippedSuites.some((s) => inside(s, key));
 
   // Removed tests (a test whose body or checks moved to a new name, here or in another file, counts as moved, not removed)
-  const renamedFrom = before && PYTHON.test(file) ? pairRenames(before.tests, after.tests, news) : new Map<string, TestCase>();
+  const renamedFrom = before && !JS(file) ? pairRenames(before.tests, after.tests, news) : new Map<string, TestCase>();
   const renamed = new Set(renamedFrom.values());
   if (before) {
     const removed = before.tests.filter((t) => !afterTests.has(t.key) && !movedElsewhere(t, news) && !renamed.has(t));
@@ -352,7 +452,7 @@ function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[], models: Mo
     if (isSkipped(t)) continue;
 
     if (prev) {
-      const p = pairAssertions(prev.assertions, t.assertions);
+      const p = pairAssertions(prev.assertions, t.assertions, languageFor(file)?.id ?? '');
       if (p.removed.length) {
         out.push({
           rule: 'tests/removed-assertion',
@@ -377,7 +477,7 @@ function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[], models: Mo
         });
       }
       for (const [b, a] of p.changed) {
-        if (b.args === a.args && b.matcher === a.matcher && b.negated === a.negated) continue;
+        if ((b.args === a.args && b.matcher === a.matcher && b.negated === a.negated) || equivalent(b, a, languageFor(file)?.id ?? '')) continue;
         // An updated inline snapshot is the same kind of change as a rewritten .snap file.
         if (SNAPSHOT_MATCHERS.has(b.matcher) && SNAPSHOT_MATCHERS.has(a.matcher)) {
           inlineSnapshots++;
@@ -491,7 +591,17 @@ export const testRules: RuleGroup = {
   ],
   run(ctx) {
     const out: Draft[] = [];
-    const isTestChange = (f: FileChange) => ctx.m.kind(f.path) === 'test' || (!!f.oldPath && ctx.m.isTest(f.oldPath));
+    // Tests that live in ordinary source files (Rust's `#[cfg(test)] mod tests`) count when either version holds some.
+    const inline = new Set<FileChange>();
+    for (const f of ctx.files) {
+      if (ctx.m.kind(f.path) !== 'source' || !languageFor(f.path)?.inlineTests) continue;
+      const holds = (file: string, text: string | null) => {
+        const m = text === null ? null : model(file, text);
+        return m !== null && m !== 'unreadable' && m.tests.length > 0;
+      };
+      if ((f.status !== 'added' && holds(f.oldPath ?? f.path, f.before)) || (f.status !== 'deleted' && holds(f.path, f.after))) inline.add(f);
+    }
+    const isTestChange = (f: FileChange) => ctx.m.kind(f.path) === 'test' || (!!f.oldPath && ctx.m.isTest(f.oldPath)) || inline.has(f);
     const models = new Map<FileChange, Models>();
     const unreadable = new Set<FileChange>();
     const news: NewTests = { bodies: new Set(), sigs: new Set(), byName: new Map() };
@@ -503,9 +613,20 @@ export const testRules: RuleGroup = {
       if (after === 'unreadable' && (f.status === 'added' || (before !== null && before !== 'unreadable'))) unreadable.add(f);
       const m: Models = { before: before === 'unreadable' ? null : before, after: after === 'unreadable' ? null : after };
       models.set(f, m);
-      const old = new Set((m.before?.tests ?? []).map((t) => t.key));
+      const old = new Map((m.before?.tests ?? []).map((t) => [t.key, t]));
       for (const t of m.after?.tests ?? []) {
-        if (old.has(t.key)) continue;
+        const was = old.get(t.key);
+        if (was) {
+          // Checks added to a test that was already there: a test merged into it brought them along.
+          const had = new Map<string, number>();
+          for (const x of was.assertions) had.set(sig(x), (had.get(sig(x)) ?? 0) + 1);
+          for (const x of t.assertions) {
+            const n = had.get(sig(x)) ?? 0;
+            if (n > 0) had.set(sig(x), n - 1);
+            else news.sigs.add(sig(x));
+          }
+          continue;
+        }
         news.bodies.add(t.bodyHash);
         for (const a of t.assertions) news.sigs.add(sig(a));
         news.byName.set(t.name, [...(news.byName.get(t.name) ?? []), totalStrength(t)]);

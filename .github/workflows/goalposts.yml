@@ -32,7 +32,7 @@ jobs:
           node-version: 22
       - name: Install goalposts
         working-directory: ${{ runner.temp }}
-        run: npm install --global --ignore-scripts --userconfig /dev/null --registry https://registry.npmjs.org/ goalposts@0.1.2
+        run: npm install --global --ignore-scripts --userconfig /dev/null --registry https://registry.npmjs.org/ goalposts@0.2.0
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}

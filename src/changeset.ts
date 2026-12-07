@@ -51,6 +51,8 @@ function readSide(root: string, mode: string | undefined, id: string | undefined
 
 const NEEDS_QUOTES = /["\\\x00-\x1f\x7f]/;
 const ESCAPED: Record<string, string> = { '\x07': 'a', '\b': 'b', '\t': 't', '\n': 'n', '\v': 'v', '\f': 'f', '\r': 'r', '"': '"', '\\': '\\' };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(ESCAPED, null);
 
 /** A path as git writes it in a patch header: C-quoted when it holds a quote, a backslash or a control character. */
 function quoted(p: string): string {
