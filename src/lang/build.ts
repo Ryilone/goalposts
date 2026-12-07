@@ -41,8 +41,12 @@ export interface Reader {
   declares(s: Stmt, at: Where): Found[];
   /** The checks one statement makes in a test body. Its blocks are visited separately. */
   checks(s: Stmt, at: Where): Check[];
-  /** A statement that skips the test or marks it as expected to fail when it runs (`t.Skip()`, `throw XCTSkip()`). */
-  skip?(s: Stmt): 'skip' | 'fails' | null;
+  /**
+   * A statement that skips the test or marks it as expected to fail when it runs (`t.Skip()`,
+   * `throw XCTSkip()`). 'skipIf' is a skip that depends on a condition even at the top of the
+   * test (`try XCTSkipIf(cond)`, `Assume.That(...)`).
+   */
+  skip?(s: Stmt): 'skip' | 'skipIf' | 'fails' | null;
   /** True when block `index` of `s` catches errors and neither fails nor rethrows. */
   swallows?(s: Stmt, b: Block, index: number): boolean;
   /** True for a statement that returns from the test early (`return`, `if x { return }`). */
@@ -95,6 +99,7 @@ export function buildModel(src: Source, reader: Reader): TestFileModel {
       for (const c of reader.checks(s, where)) tc.assertions.push(toAssertion(s, c));
       const skip = reader.skip?.(s);
       if (skip === 'skip') tc.modifiers.push(top && !inHelper ? 'skip' : 'skipIf');
+      else if (skip === 'skipIf') tc.modifiers.push('skipIf');
       else if (skip === 'fails') tc.modifiers.push('fails');
       const helper = inHelper || !!reader.isHelper?.(s);
       s.blocks.forEach((b, i) => {

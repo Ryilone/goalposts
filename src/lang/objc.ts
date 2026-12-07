@@ -1,0 +1,221 @@
+import type { TestFileModel } from '../testModel.js';
+import { buildModel, check, type Check, type Reader } from './build.js';
+import { blankDirectives } from './directives.js';
+import { afterWord, chain, matching, quoted, raw, readSource, walk, type Block, type Ex, type Lit, type Source, type Stmt, type Syntax } from './source.js';
+import { truth, xctestCheck } from './xctest.js';
+
+/**
+ * Objective-C XCTest files (`.m`, and Objective-C++ `.mm`): `- (void)testX` methods between
+ * `@implementation XTests` and `@end`, with the XCTAssert macros as checks.
+ */
+
+function objcLiteral(src: string, i: number): Lit | null {
+  const c = src[i];
+  if (c === '"') return quoted(src, i, '"');
+  if (c === "'") {
+    // A quote right after a name or number is a C++14 digit separator (1'000), unless it is a char prefix (u8'a', L'a').
+    if (afterWord(src, i) && !/(?:^|[^\w])(?:u8|u|U|L)$/.test(src.slice(Math.max(0, i - 3), i))) return null;
+    return quoted(src, i, "'");
+  }
+  // Objective-C++ raw strings: R"delim( ... )delim".
+  const r = /^(?:u8|u|U|L)?R"([^()\\\s]{0,16})\(/.exec(src.slice(i, i + 24));
+  if (r && !afterWord(src, i)) return raw(src, i + r[0].length, `)${r[1]}"`);
+  return null;
+}
+
+export const OBJC_SYNTAX: Syntax = {
+  lineComments: ['//'],
+  blockComments: true,
+  newlineEnds: false,
+  literal: objcLiteral,
+};
+
+/**
+ * Reads Objective-C: preprocessor lines are blanked, `@interface` and `@protocol` blocks are left
+ * out, and each `@implementation Name ... @end` is read as a block `@i Name { ... }`, so the
+ * methods in it are members of a suite. Offsets and lines stay the same.
+ */
+export function readObjC(text: string): Source {
+  const first = readSource(text, OBJC_SYNTAX);
+  const blanked = blankDirectives(text, first.mask, true).split('');
+  const mask = first.mask;
+  const tokens: Array<{ at: number; word: string }> = [];
+  const re = /@(implementation|interface|protocol|end)\b/g;
+  for (let m = re.exec(mask); m; m = re.exec(mask)) {
+    if (/[\w$]/.test(mask[m.index - 1] ?? '') || blanked[m.index] !== '@') continue;
+    tokens.push({ at: m.index, word: m[1]! });
+  }
+  const fill = (from: number, to: number, text = '') => {
+    for (let k = from; k < to; k++) if (blanked[k] !== '\n') blanked[k] = k - from < text.length ? text[k - from]! : ' ';
+  };
+  for (let t = 0; t < tokens.length; t++) {
+    const tok = tokens[t]!;
+    if (tok.word === 'end') continue;
+    const endTok = tokens.slice(t + 1).find((x) => x.word === 'end');
+    if (tok.word === 'protocol') {
+      // `@protocol Foo;` declares a name ahead; it has no @end.
+      const line = mask.slice(tok.at, mask.indexOf('\n', tok.at) < 0 ? mask.length : mask.indexOf('\n', tok.at));
+      if (/^@protocol\s+[\w\s,]+;/.test(line) || /^@protocol\s*\(/.test(line)) continue;
+    }
+    if (!endTok) break;
+    if (tok.word === 'implementation') {
+      const h = /^@implementation\s+(\w+)(?:\s*\(\s*\w*\s*\))?/.exec(mask.slice(tok.at, tok.at + 300));
+      if (!h || h[0].includes('\n')) continue;
+      fill(tok.at, tok.at + h[0].length, `@i ${h[1]} {`);
+      fill(endTok.at, endTok.at + 4, '}');
+    } else fill(tok.at, endTok.at + 4);
+    t = tokens.indexOf(endTok);
+  }
+  return readSource(blanked.join(''), OBJC_SYNTAX);
+}
+
+// ------------------------------------------------------------------ the reader
+
+const part = (e: Ex, from: number, to = e.mask.length): Ex => ({ code: e.code.slice(from, to), mask: e.mask.slice(from, to) });
+
+function trimmed(e: Ex): Ex {
+  const lead = e.mask.length - e.mask.trimStart().length;
+  const len = e.mask.trim().length;
+  return { code: e.code.slice(lead, lead + len), mask: e.mask.slice(lead, lead + len) };
+}
+
+/** Strips `if (...)`, `for (...)`, `else` and an assignment off the front of a statement. */
+function peel(e: Ex): { e: Ex; conditional: boolean } {
+  let cur = trimmed(e);
+  let conditional = false;
+  for (let guard = 0; guard < 20; guard++) {
+    const c = /^(?:else\s+)?(?:if|for|while|@autoreleasepool|@synchronized)\s*\(/.exec(cur.mask);
+    if (c) {
+      const close = matching(cur.mask, c[0].length - 1);
+      if (close < 0) break;
+      const rest = trimmed(part(cur, close + 1));
+      if (!rest.mask || rest.mask.startsWith('{')) break;
+      conditional = true;
+      cur = rest;
+      continue;
+    }
+    const w = /^else\s+(?!\{)/.exec(cur.mask) ?? /^(?:[A-Za-z_]\w*(?:\s*<[^<>;=]*>)?(?:\s*\*+\s*|\s+\**))?[A-Za-z_][\w.]*\s*=(?!=)\s*/.exec(cur.mask);
+    if (w && w[0].length) {
+      if (/^else/.test(w[0])) conditional = true;
+      cur = trimmed(part(cur, w[0].length));
+      continue;
+    }
+    break;
+  }
+  return { e: cur, conditional };
+}
+
+const FAIL = /^(?:XCTFail|NSAssert|NSCAssert|abort)\s*\(|^@throw\b|^\[\s*NSException\s+raise/;
+const failsIn = (b: Block) => b.body.some((s) => FAIL.test(peel(s).e.mask));
+
+/** `[a isEqual:b]` and `[a isEqualToString:b]` compare values; `[a containsObject:b]` constrains one. */
+function objcPredicate(code: string, mask: string): Check | null {
+  if (!mask.startsWith('[') || matching(mask, 0) !== mask.length - 1) return null;
+  const m = /^\[\s*([^]+?)\s+(isEqual\w*|containsObject|containsString|hasPrefix|hasSuffix)\s*:\s*([^]+)\]$/.exec(code);
+  if (!m) return null;
+  return check(m[1]!, m[2]!, m[3]!, /^isEqual/.test(m[2]!) ? 2 : 1);
+}
+
+function ifCondition(head: string, headCode: string): Ex | null {
+  const m = /^(?:else\s+)?if\s*\(/.exec(head);
+  if (!m) return null;
+  const close = matching(head, m[0].length - 1);
+  if (close < 0 || head.slice(close + 1).trim()) return null;
+  return trimmed({ code: headCode.slice(m[0].length, close), mask: head.slice(m[0].length, close) });
+}
+
+const TEST_METHOD = /^-\s*\(\s*void\s*\)\s*(test\w*)\s*$/;
+const CATCH_ALL = /^@catch\s*\(\s*(?:NSException\s*\*\s*\w*|id\s+\w*|\.\.\.)\s*\)$|^catch\s*\(\s*(?:\.\.\.|(?:const\s+)?std::exception\s*&?\s*\w*)\s*\)$/;
+
+function statementChecks(s: Ex): Check[] {
+  const { e } = peel(s);
+  const head = chain(e).links[0];
+  if (!head) return [];
+  const x = xctestCheck(head.name, head.args, objcPredicate);
+  if (x) return x;
+  // OCMock: OCMVerify([mock call]) pins the call and its arguments.
+  if (/^OCMVerify$/.test(head.name) && head.args[0]) return [check(head.args[0].code, 'OCMVerify', '', /\[OCMArg\s+any\]|OCMOCK_ANY/.test(head.args[0].code) ? 1 : 2)];
+  if (/^OCMVerifyAll(WithDelay)?$/.test(head.name)) return [check(head.args[0]?.code ?? '', head.name, '', 1)];
+  return [];
+}
+
+function makeReader(prev: Map<Stmt, Stmt>): Reader {
+  return {
+    declares(s, at) {
+      if (at.test) return [];
+      const b = s.blocks[0];
+      if (!b) return [];
+      const suite = /^@i\s+(\w+)$/.exec(b.head);
+      if (suite) return [{ kind: 'suite', name: suite[1]!, mods: [], body: b }];
+      const t = TEST_METHOD.exec(b.head);
+      return t && at.suitePath.length ? [{ kind: 'test', name: t[1]!, mods: [], body: b }] : [];
+    },
+
+    checks(s) {
+      const out: Check[] = [];
+      s.blocks.forEach((b) => {
+        const cond = ifCondition(b.head, b.headCode);
+        if (cond && cond.mask && failsIn(b)) out.push(...truth(cond, true, objcPredicate));
+      });
+      const m = /^(?:else\s+)?if\s*\(/.exec(s.mask);
+      if (m && !s.blocks.length) {
+        const close = matching(s.mask, m[0].length - 1);
+        if (close > 0 && FAIL.test(s.mask.slice(close + 1).trim())) return [...out, ...truth(trimmed(part(s, m[0].length, close)), true, objcPredicate)];
+      }
+      return [...out, ...statementChecks(s)];
+    },
+
+    skip(s) {
+      const { e, conditional } = peel(s);
+      if (/^XCTSkip\s*\(/.test(e.mask)) return conditional ? 'skipIf' : 'skip';
+      if (/^XCTSkip(If|Unless)\s*\(/.test(e.mask)) return 'skipIf';
+      if (/^XCTExpectFailure\w*\s*\(/.test(e.mask)) return 'fails';
+      return null;
+    },
+
+    swallows(s, b, i) {
+      if (!CATCH_ALL.test(b.head)) return false;
+      // `@try { ... }` and `@catch` on separate lines are separate statements.
+      const before = s.blocks.slice(0, i).find((x) => /^@?try$/.test(x.head)) ?? prev.get(s)?.blocks.find((x) => /^@?try$/.test(x.head));
+      if (before && [...walk(before.body)].some((x) => FAIL.test(peel(x).e.mask))) return false;
+      return ![...walk(b.body)].some((x) => FAIL.test(peel(x).e.mask) || /\bXCT\w+\s*\(|@throw\b|\bthrow\b/.test(x.mask));
+    },
+
+    returns(s) {
+      if (/^return\s*;/.test(s.mask)) return true;
+      const m = /^(?:else\s+)?if\s*\(/.exec(s.mask);
+      if (!m) return false;
+      if (!s.blocks.length) {
+        const close = matching(s.mask, m[0].length - 1);
+        return close > 0 && /^return\s*;/.test(s.mask.slice(close + 1).trim());
+      }
+      const b = s.blocks[0]!;
+      return !failsIn(b) && b.body.some((x) => /^return\s*;/.test(x.mask));
+    },
+
+    isHelper(s) {
+      // A block kept in a variable: `void (^check)(id) = ^(id x) { ... };`.
+      const b = s.blocks[0];
+      return !!b && /=\s*\^\s*(?:\w+\s*)?(?:\([^)]*\))?\s*$/.test(b.head);
+    },
+  };
+}
+
+export function analyzeObjCTestFile(_file: string, text: string): TestFileModel {
+  const src = readObjC(text);
+  const prev = new Map<Stmt, Stmt>();
+  const link = (stmts: Stmt[]) => {
+    stmts.forEach((s, i) => {
+      if (i > 0) prev.set(s, stmts[i - 1]!);
+      for (const b of s.blocks) link(b.body);
+    });
+  };
+  link(src.body);
+  return buildModel(src, makeReader(prev));
+}
+
+/** `FooTests.m` tests `Foo.m` beside it. */
+export function objcSubjects(testPath: string): string[] {
+  const m = /^(.*?)([^/]+?)Tests?\.(mm?)$/.exec(testPath);
+  return m ? [`${m[1]}${m[2]}.m`, `${m[1]}${m[2]}.mm`] : [];
+}
