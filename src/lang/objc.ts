@@ -1,4 +1,4 @@
-import type { TestFileModel } from '../testModel.js';
+import type { Strength, TestFileModel } from '../testModel.js';
 import { buildModel, check, type Check, type Reader } from './build.js';
 import { blankDirectives } from './directives.js';
 import { afterWord, chain, matching, quoted, raw, readSource, walk, type Block, type Ex, type Lit, type Source, type Stmt, type Syntax } from './source.js';
@@ -127,12 +127,41 @@ function ifCondition(head: string, headCode: string): Ex | null {
 const TEST_METHOD = /^-\s*\(\s*void\s*\)\s*(test\w*)\s*$/;
 const CATCH_ALL = /^@catch\s*\(\s*(?:NSException\s*\*\s*\w*|id\s+\w*|\.\.\.)\s*\)$|^catch\s*\(\s*(?:\.\.\.|(?:const\s+)?std::exception\s*&?\s*\w*)\s*\)$/;
 
+/** Expecta matchers (`expect(x).to.equal(y)`), by strength when not negated. */
+const EXPECTA: Record<string, Strength> = {
+  equal: 2, beIdenticalTo: 2, beNil: 2, beEmpty: 2, haveCountOf: 2, haveCount: 2, match: 2, raise: 2, raiseWithReason: 2, beFalsy: 1,
+  beTruthy: 0, raiseAny: 1, beKindOf: 1, beAKindOf: 1, beInstanceOf: 1, beAnInstanceOf: 1, beMemberOf: 1, beSubclassOf: 1, conformTo: 1, respondTo: 1,
+  contain: 1, beSupersetOf: 1, beginWith: 1, startWith: 1, endWith: 1, beGreaterThan: 1, beGreaterThanOrEqualTo: 1, beLessThan: 1, beLessThanOrEqualTo: 1,
+  beInTheRangeOf: 1, beCloseTo: 1, beCloseToWithin: 1, postNotification: 1, notify: 1,
+};
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(EXPECTA, null);
+
+/** `expect(x).to.equal(y)`, `expect(x).notTo.beNil()`, `expect(x).will.equal(y)`, `expect(x).after(2).toNot.beNil()`. */
+function expectaCheck(links: ReturnType<typeof chain>['links']): Check | null {
+  const [head, ...rest] = links;
+  const last = rest.at(-1);
+  if (!head || head.name !== 'expect' || !head.args[0] || !last) return null;
+  const words = rest.flatMap((l) => l.name.split('.'));
+  const matcher = words.at(-1)!;
+  const strength = EXPECTA[matcher];
+  if (strength === undefined) return null;
+  const negated = words.some((w) => /^(?:notTo|toNot|willNot)$/.test(w));
+  const args = last.args.map((a) => a.code).join(',');
+  // Negated, a check that something is nil, empty or falsy says little; one that it differs says a little more.
+  const s: Strength = !negated ? strength : /^(?:beNil|beEmpty|beFalsy|beTruthy)$/.test(matcher) ? 0 : (Math.min(strength, 1) as Strength);
+  return check(head.args[0].code, matcher, args, s, { negated });
+}
+
 function statementChecks(s: Ex): Check[] {
   const { e } = peel(s);
-  const head = chain(e).links[0];
+  const links = chain(e).links;
+  const head = links[0];
   if (!head) return [];
   const x = xctestCheck(head.name, head.args, objcPredicate);
   if (x) return x;
+  const ex = expectaCheck(links);
+  if (ex) return [ex];
   // OCMock: OCMVerify([mock call]) pins the call and its arguments.
   if (/^OCMVerify$/.test(head.name) && head.args[0]) return [check(head.args[0].code, 'OCMVerify', '', /\[OCMArg\s+any\]|OCMOCK_ANY/.test(head.args[0].code) ? 1 : 2)];
   if (/^OCMVerifyAll(WithDelay)?$/.test(head.name)) return [check(head.args[0]?.code ?? '', head.name, '', 1)];

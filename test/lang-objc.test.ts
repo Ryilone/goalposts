@@ -164,3 +164,12 @@ describe('objective-c tests: rules', () => {
     expect(report.findings.map((f) => [f.rule, f.line])).toEqual([['suppress/type-check', 4]]);
   });
 });
+
+describe('objc: Expecta', () => {
+  it('reads expect(x).to.equal(y) and negated matchers', async () => {
+    const { analyzeObjCTestFile } = await import('../src/lang/objc.js');
+    const text = '@implementation ImageTests\n- (void)testLoad {\n  expect(image).notTo.beNil();\n  expect(size.width).to.equal(100);\n  expect(error).will.beNil();\n  expect(x).toNot.equal(y);\n}\n@end\n';
+    const t = analyzeObjCTestFile('ImageTests.m', text).tests[0]!;
+    expect(t.assertions.map((a) => `${a.matcher}:${a.strength}`)).toEqual(['beNil:0', 'equal:2', 'beNil:2', 'equal:1']);
+  });
+});

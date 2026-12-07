@@ -389,3 +389,12 @@ unwrap_used = "deny"
     expect(rules(await cfg('[package\nname = "calc"\n'))).toEqual(['config/unreadable']);
   });
 });
+
+describe('rust: checking helpers', () => {
+  it('counts a call to an assert_* or check_* function as a check', async () => {
+    const { analyzeRustTestFile } = await import('../src/lang/rust.js');
+    const text = '#[test]\nfn tokens() {\n    assert_tokens(&Unit, &[Token::UnitStruct { name: "Unit" }]);\n    serde_test::assert_de_tokens(&x, &[Token::U8(1)]);\n    check_roundtrip(1u8).unwrap();\n    let v = assert_valid(&x);\n}\n';
+    const t = analyzeRustTestFile('tests/t.rs', text).tests[0]!;
+    expect(t.assertions.map((a) => a.matcher)).toEqual(['helper:assert_tokens', 'helper:assert_de_tokens']);
+  });
+});

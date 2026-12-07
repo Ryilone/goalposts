@@ -1,7 +1,7 @@
 import type { Strength, TestFileModel } from '../testModel.js';
 import { buildModel, check, conditionChecks, FILE_SUITE, isLiteral, type Check, type Found, type Reader } from './build.js';
 import { assertion, callsIn, methodCall, ordered, splitText, type Call } from './macros.js';
-import { afterWord, argsOf, chain, matching, norm, quoted, raw, readSource, sliceEx, splitTop, type Block, type Ex, type Lit, type Source, type Stmt, type Syntax } from './source.js';
+import { afterWord, argsOf, chain, matching, norm, quoted, raw, readSource, sliceEx, splitTop, trimEx, type Block, type Ex, type Lit, type Source, type Stmt, type Syntax } from './source.js';
 
 /**
  * Rust tests: functions marked `#[test]`, `#[tokio::test]` and the like, `#[rstest]` with its
@@ -395,6 +395,8 @@ function makeReader(extras: Map<string, Extra>): Reader {
         }
       });
       for (const call of callsIn(s, MACRO, isAssertMacro)) out.push(...(macroChecks(call) ?? []));
+      const helper = helperCheck(s);
+      if (helper) out.push(helper);
       return out;
     },
 
@@ -414,6 +416,20 @@ function makeReader(extras: Map<string, Extra>): Reader {
       return innerCfg(attrsAt(src, 0, src.mask.length).attrs);
     },
   };
+}
+
+/** Functions named for the check they make, such as serde_test's `assert_tokens` or a project's own `check_roundtrip`. */
+const CHECKING_HELPER = /^(?:assert|check|verify|expect|ensure|validate)_\w+$/;
+
+/** A statement that only calls a checking helper (`assert_tokens(&v, &[...]);`): it counts as the check the helper makes. */
+function helperCheck(s: Stmt): Check | null {
+  const e = trimEx(s);
+  const c = chain(e);
+  const head = c.links[0];
+  if (c.links.length !== 1 || !head || !/^\s*;?\s*$/.test(e.mask.slice(c.end))) return null;
+  const name = head.name.split('.').at(-1)!;
+  if (!CHECKING_HELPER.test(name) || !e.mask.slice(0, c.end).trimEnd().endsWith(')')) return null;
+  return check(head.args[0]?.code ?? '', `helper:${name}`, head.args.slice(1).map((a) => a.code).join(','), 1);
 }
 
 /** `let _ = std::panic::catch_unwind(...)`, or the result dropped: a panic in the test then passes. */
