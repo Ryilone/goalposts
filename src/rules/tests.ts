@@ -13,36 +13,59 @@ function sig(a: Assertion): string {
 }
 
 /**
- * Matchers that spell the same check in other frameworks' words, so moving a test from one to
- * another (XCTest to Swift Testing, JUnit to AssertJ, testify to plain `if`) isn't a change.
- * JavaScript's own matchers stay out: `toBe` and `toEqual` really do differ.
+ * Assertions that make the same check in another framework's words, so moving a test from one
+ * framework to another (XCTest to Swift Testing, JUnit to AssertJ, testify to a plain `if`) isn't
+ * read as a change. Words are folded only where they mean the same check in that language:
+ * - `===` and `!==` (identity) never are, and JavaScript's matchers never are (`toBe` isn't `toEqual`);
+ * - `==` only where it compares values, not in Java, C# or Objective-C, where it can compare references;
+ * - `equal` only in Expecta and Nimble, since in RSpec it means the same object;
+ * - truthiness only where a condition has to be a boolean, so `#expect(x)` is `x == true` in Swift
+ *   but `assert x` is weaker than `assert x == True` in Python.
  */
-const EQ = /^(?:==|===|eq|equals?|isEqualTo|shouldBe|must_equal|assert_equal|assert_eq!?|assertEquals?|(?:XCTAssert|EXPECT_|ASSERT_|CHECK_|REQUIRE_)?(?:Equal|EQ|AreEqual)(?:Objects|Values)?|EqualValues)$/;
-const NE = /^(?:!=|!==|ne|isNotEqualTo|shouldNotBe|assert_ne!?|assertNotEquals?|(?:XCTAssert|EXPECT_|ASSERT_|CHECK_|REQUIRE_)?(?:NotEqual|NE|AreNotEqual)(?:Objects|Values)?)$/;
+const STRICT_BOOL = new Set(['swift', 'java', 'kotlin', 'scala', 'csharp', 'go', 'rust', 'dart']);
+const VALUE_EQ_OPERATOR = new Set(['swift', 'kotlin', 'scala', 'go', 'rust', 'cpp', 'python', 'ruby', 'php', 'dart', 'elixir']);
+const EQ_WORDS = /^(?:eq|equals|isEqualTo|shouldBe|must_equal|assert_equal|assert_eq!?|assertEquals?|XCTAssertEqual(?:Objects)?|(?:EXPECT|ASSERT|CHECK|REQUIRE)_EQ|AreEqual|Equal|EqualValues)$/;
+const NE_WORDS = /^(?:ne|isNotEqualTo|shouldNotBe|assert_ne!?|assertNotEquals?|XCTAssertNotEqual(?:Objects)?|(?:EXPECT|ASSERT|CHECK|REQUIRE)_NE|AreNotEqual|NotEqual|NotEqualValues)$/;
 const NIL = /^(?:XCTAssertNil|assertNull|assertNil|Nil|beNil|be_nil|isNull|IsNull|assertIsNone|BeNull)$/;
 const NOT_NIL = /^(?:XCTAssertNotNil|assertNotNull|NotNil|isNotNull|IsNotNull|assertIsNotNone|NotBeNull)$/;
-const TRUE = /^(?:truthy|XCTAssert|XCTAssertTrue|assertTrue|isTrue|IsTrue|True|BeTrue)$/;
+const TRUE = /^(?:XCTAssert|XCTAssertTrue|assertTrue|isTrue|IsTrue|True|BeTrue)$/;
 const FALSE = /^(?:XCTAssertFalse|assertFalse|isFalse|IsFalse|False|BeFalse)$/;
-const NONE = /^(?:nil|null|None|NULL|nullptr|undefined)$/;
+const NONE = /^(?:nil|null|None|NULL|nullptr)$/;
 
-/** The check an assertion makes, in words that don't depend on the framework. */
-export function canon(a: Pick<Assertion, 'matcher' | 'args' | 'negated'>): string {
+/** The check an assertion makes in `lang`, in words that don't depend on the framework. */
+export function canon(a: Pick<Assertion, 'matcher' | 'args' | 'negated'>, lang: string): string {
+  const own = `${a.negated ? 'not.' : ''}${a.matcher}|${a.args}`;
+  if (lang === 'js' || lang === '') return own;
   const args = NONE.test(a.args) ? 'nil' : a.args;
+  // Readers mark a not-equal or not-nil matcher itself as negated, so the flag adds nothing there.
   if (NIL.test(a.matcher)) return a.negated ? 'ne:nil' : 'eq:nil';
   if (NOT_NIL.test(a.matcher)) return 'ne:nil';
-  if (TRUE.test(a.matcher) && !a.args) return a.negated ? 'eq:false' : 'eq:true';
-  if (FALSE.test(a.matcher) && !a.args) return a.negated ? 'eq:true' : 'eq:false';
-  if (EQ.test(a.matcher)) return `${a.negated ? 'ne' : 'eq'}:${args}`;
-  // Readers mark a not-equal matcher itself as negated, so the flag adds nothing here.
-  if (NE.test(a.matcher)) return `ne:${args}`;
+  if (STRICT_BOOL.has(lang) && !a.args && (TRUE.test(a.matcher) || a.matcher === 'truthy')) return a.negated ? 'eq:false' : 'eq:true';
+  if (STRICT_BOOL.has(lang) && !a.args && FALSE.test(a.matcher)) return a.negated ? 'eq:true' : 'eq:false';
+  const eq = EQ_WORDS.test(a.matcher) || (a.matcher === '==' && VALUE_EQ_OPERATOR.has(lang)) || (a.matcher === 'equal' && (lang === 'swift' || lang === 'objc'));
+  if (eq) return `${a.negated ? 'ne' : 'eq'}:${args}`;
+  if (NE_WORDS.test(a.matcher) || (a.matcher === '!=' && VALUE_EQ_OPERATOR.has(lang))) return `ne:${args}`;
   // A project's checking helper renamed with the framework: AssertParse → expectParse.
   if (a.matcher.startsWith('helper:')) return `helper:${a.matcher.slice(7).replace(/^(?:[Aa]ssert|[Ee]xpect|[Cc]heck|[Vv]erify|[Rr]equire)_?/, '').toLowerCase()}|${args}`;
   // Throws any error: XCTAssertThrowsError(try f()), #expect(throws: (any Error).self) { try f() }.
-  if (a.matcher === 'XCTAssertThrowsError' || (a.matcher === '#expect(throws:)' && /^\(?any ?Error\)?\.self$|^Error\.self$/.test(a.args))) return 'throws:any';
-  return `${a.negated ? 'not.' : ''}${a.matcher}|${a.args}`;
+  if (lang === 'swift' && (a.matcher === 'XCTAssertThrowsError' || (a.matcher === '#expect(throws:)' && /^\(?any ?Error\)?\.self$|^Error\.self$/.test(a.args)))) return 'throws:any';
+  return own;
 }
 
-const sameCheck = (a: Assertion, b: Assertion) => a.subject === b.subject && canon(a) === canon(b);
+/** A subject without optional chaining or force unwraps: `response?.result.isSuccess` is `response.result?.isSuccess`. */
+const bareSubject = (s: string) => s.replace(/[?!](?=[.[(])/g, '');
+
+/**
+ * Two assertions that make the same check on the same subject. The new one must not be weaker,
+ * except for `XCTAssertEqual(x, true)` against `x == true`, which readers grade apart only because
+ * `== true` is loose in languages without strict booleans.
+ */
+function equivalent(b: Assertion, a: Assertion, lang: string): boolean {
+  if (bareSubject(a.subject) !== bareSubject(b.subject)) return false;
+  const c = canon(b, lang);
+  if (c !== canon(a, lang)) return false;
+  return a.strength >= b.strength || (STRICT_BOOL.has(lang) && /^eq:(?:true|false)$/.test(c));
+}
 
 function show(a: Assertion): string {
   return clip(a.text, 140);
@@ -62,12 +85,12 @@ interface Pairing {
 }
 
 /** Lines up a test's assertions before and after a change. */
-export function pairAssertions(before: Assertion[], after: Assertion[]): Pairing {
+export function pairAssertions(before: Assertion[], after: Assertion[], lang = ''): Pairing {
   const restB = [...before];
   const restA = [...after];
   // 1. identical assertions
   for (let i = restB.length - 1; i >= 0; i--) {
-    const j = restA.findIndex((a) => sig(a) === sig(restB[i]!) || sameCheck(a, restB[i]!));
+    const j = restA.findIndex((a) => sig(a) === sig(restB[i]!) || equivalent(restB[i]!, a, lang));
     if (j >= 0) {
       restB.splice(i, 1);
       restA.splice(j, 1);
@@ -77,7 +100,7 @@ export function pairAssertions(before: Assertion[], after: Assertion[]): Pairing
   const changed: Array<[Assertion, Assertion]> = [];
   const pair = (b: Assertion, a: Assertion) => {
     // The same check in another framework's words isn't weaker, whatever strength each reader gives it.
-    if (a.strength < b.strength && canon(a) !== canon(b)) loosened.push([b, a]);
+    if (a.strength < b.strength && !equivalent(b, a, lang)) loosened.push([b, a]);
     else changed.push([b, a]);
   };
   // 2. same subject, different matcher or expected value
@@ -415,7 +438,7 @@ function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[], models: Mo
     if (isSkipped(t)) continue;
 
     if (prev) {
-      const p = pairAssertions(prev.assertions, t.assertions);
+      const p = pairAssertions(prev.assertions, t.assertions, languageFor(file)?.id ?? '');
       if (p.removed.length) {
         out.push({
           rule: 'tests/removed-assertion',
@@ -440,7 +463,7 @@ function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[], models: Mo
         });
       }
       for (const [b, a] of p.changed) {
-        if ((b.args === a.args && b.matcher === a.matcher && b.negated === a.negated) || canon(b) === canon(a)) continue;
+        if ((b.args === a.args && b.matcher === a.matcher && b.negated === a.negated) || equivalent(b, a, languageFor(file)?.id ?? '')) continue;
         // An updated inline snapshot is the same kind of change as a rewritten .snap file.
         if (SNAPSHOT_MATCHERS.has(b.matcher) && SNAPSHOT_MATCHERS.has(a.matcher)) {
           inlineSnapshots++;
