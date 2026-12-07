@@ -37,6 +37,8 @@ function parse(path: string, text: string | null): Obj | null | 'broken' {
 }
 
 const DEFAULT_RANK: Record<string, number> = { none: 0, fast: 1, standard: 2, all: 3 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(DEFAULT_RANK, null);
 
 interface Linters {
   /** The default set: none, fast, standard or all. */
@@ -48,6 +50,8 @@ interface Linters {
 
 /** Old names of linters that were renamed, so a rename isn't a linter turned off. */
 const RENAMED: Record<string, string> = { gomnd: 'mnd', goerr113: 'err113', vet: 'govet', vetshadow: 'govet', gas: 'gosec', megacheck: 'staticcheck', tenv: 'usetesting' };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(RENAMED, null);
 /** Linters golangci-lint dropped; removing them from a config turns nothing off. */
 const DEPRECATED = new Set(['deadcode', 'varcheck', 'structcheck', 'scopelint', 'golint', 'interfacer', 'maligned', 'ifshort', 'nosnakecase', 'exhaustivestruct', 'typecheck', 'exportloopref', 'execinquery', 'gomodguard_v1']);
 /** v2 merged these into staticcheck. */

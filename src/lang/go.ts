@@ -58,6 +58,8 @@ const TESTIFY: Record<string, [0 | 1 | 2, number, number, boolean?]> = {
   FileExists: [1, 0, -1], NoFileExists: [1, 0, -1, true], DirExists: [1, 0, -1], NoDirExists: [1, 0, -1, true],
   HTTPStatusCode: [2, 1, 4], HTTPBodyContains: [1, 1, 4], HTTPBodyNotContains: [1, 1, 4, true], HTTPSuccess: [1, 1, -1], HTTPError: [1, 1, -1], HTTPRedirect: [1, 1, -1],
 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(TESTIFY, null);
 
 const isTestingArg = (code: string) => /^(t|tb|b|f|s\.T\(\)|suite\.T\(\)|ts\.T\(\)|c|ct)$/.test(norm(code));
 
@@ -96,6 +98,8 @@ const GOMEGA_STRENGTH: Record<string, 0 | 1 | 2> = {
   BeTrue: 1, BeFalse: 1, HaveOccurred: 1, BeElementOf: 1, BeKeyOf: 1, BeTemporally: 1, BeADirectory: 1, BeARegularFile: 1, BeAnExistingFile: 1,
   Succeed: 2, Panic: 1, PanicWith: 2, Receive: 1, BeClosed: 1, HaveField: 1, SatisfyAll: 1, SatisfyAny: 0, And: 1, Or: 0, WithTransform: 1,
 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(GOMEGA_STRENGTH, null);
 
 function gomegaCheck(c: ReturnType<typeof chain>): Check[] | null {
   const [head, verb] = c.links;

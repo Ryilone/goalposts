@@ -54,9 +54,13 @@ const SKIP_PROPERTIES: Record<string, [Rule, string]> = {
   'scoverage.skip': ['config/test-config-weakened', 'scoverage is skipped'],
   'kover.skip': ['config/test-config-weakened', 'Kover coverage is skipped'],
 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(SKIP_PROPERTIES, null);
 
 /** Settings that make a check fail the build, with their default. */
 const FAIL_SETTINGS: Record<string, boolean> = { failOnViolation: true, failsOnError: false, failOnError: true, haltOnFailure: true, failOnWarning: false };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(FAIL_SETTINGS, null);
 
 interface Facts {
   /** Switches set to true that turn a check off. */
@@ -123,10 +127,12 @@ function pomFacts(doc: XmlNode): Facts {
       }
       continue;
     }
-    // Switches that turn a check off. One set from a property (`<skip>${skipITs}</skip>`) is reported where the property is set.
+    // Switches that turn a check off. One set from a known switch property (`<skip>${skipITs}</skip>`) is
+    // reported where that property is set; one set from any other property is judged by the value it resolves to.
     const skip = SKIP_PROPERTIES[name];
-    const fromProperty = /^\$\{[^}]+\}$/.test(node.text.trim()) && v !== node.text.trim();
-    if (fromProperty) {
+    const ref = /^\$\{([^}]+)\}$/.exec(node.text.trim());
+    const reportedAtProperty = !!ref && v !== node.text.trim() && !!SKIP_PROPERTIES[ref[1]!];
+    if (reportedAtProperty) {
       // nothing: the property is the change
     } else if (skip && truthy(v) && (inProps || plugin)) {
       facts.skips.set(`${where}|${name}`, { rule: skip[0], what: skip[1], line: node.line, where, severity });

@@ -104,7 +104,7 @@ export const LANGUAGES: Language[] = [
     analyze: analyzeJavaTestFile,
     subjectsOf: jvmSubjects,
     // Generated sources are written by tools, which mark them @Generated on purpose.
-    suppressIn: /^(?!(?:.*\/)?generated(?:-sources|-test-sources)?\/).*\.java$/,
+    suppressIn: /^(?!(?:.*\/)?(?:(?:target|build)\/generated|generated-(?:test-)?sources)\/).*\.java$/,
     suppressions: [
       { rule: 'suppress/type-check', re: /@(?:java\.lang\.)?SuppressWarnings\b(?!\s*\(\s*(?:value\s*=\s*)?\{?\s*"(?:PMD|checkstyle|CheckStyle|squid:|java:S|[Ss]onar))/, label: '@SuppressWarnings', hint: 'Remove the annotation and fix the compiler warning.' },
       { rule: 'suppress/lint', re: /@(?:java\.lang\.)?SuppressWarnings\s*\(\s*(?:value\s*=\s*)?\{?\s*"(?:PMD|checkstyle|CheckStyle|squid:|java:S|[Ss]onar)/, label: '@SuppressWarnings for PMD, Checkstyle or Sonar', hint: 'Remove the annotation and fix the lint finding.' },
@@ -125,7 +125,7 @@ export const LANGUAGES: Language[] = [
     analyze: analyzeKotlinTestFile,
     subjectsOf: jvmSubjects,
     // Not Gradle build scripts: they are config, read by the Gradle reader.
-    suppressIn: /^(?!(?:.*\/)?generated\/)(?!.*\.gradle\.kts$).*\.kts?$/,
+    suppressIn: /^(?!(?:.*\/)?(?:(?:target|build)\/generated|generated-(?:test-)?sources)\/)(?!.*\.gradle\.kts$).*\.kts?$/,
     suppressions: [
       { rule: 'suppress/type-check', re: /@file\s*:\s*Suppress\b/, label: '@file:Suppress (whole file)', severity: 'error', hint: 'Remove the annotation and fix the warnings in the file.' },
       { rule: 'suppress/type-check', re: /@Suppress\b(?!\s*\(\s*(?:names\s*=\s*)?\[?\s*"(?:ktlint|detekt))/, label: '@Suppress', hint: 'Remove the annotation and fix the compiler warning.' },

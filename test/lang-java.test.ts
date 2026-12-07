@@ -363,3 +363,22 @@ describe('maven config', () => {
     expect(rules(await repo({ '.mvn/maven.config': '-T 1C\n' }).write({ '.mvn/maven.config': '-T 1C\n-DskipTests\n' }).check())).toEqual(['config/test-config-weakened']);
   });
 });
+
+describe('review fixes', () => {
+  it('reads a plugin switch set from a custom property', async () => {
+    const pom = (v: string) => `<project><properties><ci.quick>${v}</ci.quick></properties><build><plugins><plugin><artifactId>maven-surefire-plugin</artifactId><configuration><skipTests>\${ci.quick}</skipTests></configuration></plugin></plugins></build></project>\n`;
+    const found = only(await repo({ 'pom.xml': pom('false') }).write({ 'pom.xml': pom('true') }).check(), 'config/test-config-weakened');
+    expect(found.length).toBe(1);
+  });
+
+  it('still reads tests in a resources folder that are not JVM files', async () => {
+    const t = "import { it, expect } from 'vitest';\nit('adds', () => { expect(1 + 1).toBe(2); });\n";
+    const r = await repo({ 'src/web/resources/add.test.ts': t, 'src/web/resources/add.ts': 'export {};\n' }).write({ 'src/web/resources/add.test.ts': null }).check();
+    expect(rules(r)).toContain('tests/deleted-test-file');
+  });
+
+  it('flags suppressions in a package that is only named generated', async () => {
+    const r = await repo({ 'src/main/java/a/generated/Foo.java': 'package a.generated;\nclass Foo {}\n' }).write({ 'src/main/java/a/generated/Foo.java': 'package a.generated;\n@SuppressWarnings("unchecked")\nclass Foo {}\n' }).check();
+    expect(rules(r)).toContain('suppress/type-check');
+  });
+});

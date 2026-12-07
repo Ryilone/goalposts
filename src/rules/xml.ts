@@ -15,6 +15,8 @@ export interface XmlNode {
 }
 
 const ENTITY: Record<string, string> = { lt: '<', gt: '>', amp: '&', quot: '"', apos: "'" };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(ENTITY, null);
 
 function decode(s: string): string {
   return s.replace(/&(#x[\da-fA-F]+|#\d+|\w+);/g, (m, e: string) => {

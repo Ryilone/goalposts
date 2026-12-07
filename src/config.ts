@@ -36,7 +36,7 @@ export const DEFAULT_TEST_GLOBS = [...LANGUAGE_TEST_GLOBS];
  * Gradle keep test inputs in src/test/resources (and src/<set>/resources), which can hold sources
  * that are deliberately broken or are fixtures for a code generator.
  */
-export const TEST_FIXTURE_GLOBS = ['**/fixtures/**', '**/__fixtures__/**', '**/fixture/**', '**/__mocks__/**', '**/src/*/resources/**'];
+export const TEST_FIXTURE_GLOBS = ['**/fixtures/**', '**/__fixtures__/**', '**/fixture/**', '**/__mocks__/**', '**/src/*/resources/**/*.{java,kt,kts,scala,groovy}'];
 
 export const DEFAULT_PROTECTED = [
   '.github/workflows/**',

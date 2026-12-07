@@ -55,6 +55,8 @@ const PREFIXED: Record<string, { base: string; mod: string }> = {
   ftest: { base: 'test', mod: 'only' },
   fdescribe: { base: 'describe', mod: 'only' },
 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(PREFIXED, null);
 const MODIFIERS = new Set(['skip', 'only', 'todo', 'fails', 'concurrent', 'sequential', 'each', 'for', 'skipIf', 'runIf', 'failing', 'fixme', 'slow', 'serial', 'parallel']);
 
 const STRONG = new Set([

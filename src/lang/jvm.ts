@@ -421,6 +421,8 @@ const JUNIT: Record<string, [Strength, Kind, boolean?]> = {
   assertThrows: [1, 'throws'], assertThrowsExactly: [1, 'throws'], expectThrows: [1, 'throws'], assertFailsWith: [1, 'throws'], assertFails: [0, 'unary'],
   assertInstanceOf: [1, 'type'], assertContains: [1, 'contains'], assertIs: [1, 'unary'], assertIsNot: [1, 'unary', true],
 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(JUNIT, null);
 
 /** Calls in a condition that compare values: `a.equals(b)`, `Objects.equals(a, b)`, `s.contains(x)`. */
 export function jvmPredicate(code: string, mask: string): Check | null {
@@ -584,6 +586,8 @@ const FLUENT: Record<string, Strength | null> = {
   isWithin: null, isThrownBy: null, havingCause: null, havingRootCause: null, value: null, key: null, get: null, message: null, succeedsWithin: null, failsWithin: null,
   comparingElementsUsing: null, displayingDiffsPairedBy: null, that: null, isA: 1, isTypeOf: 1,
 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(FLUENT, null);
 
 /** Links that only describe or configure the assertion: ignored. */
 const DESCRIBE = /^(as|describedAs|withFailMessage|overridingErrorMessage|withRepresentation|using\w*|withThreadDumpOnError|inHexadecimal|inBinary|inUnicode|ignoring\w*|withStrictTypeChecking|withEqualsFor\w*|withComparatorFor\w*|comparingOnlyFields\w*|inOrder|named|withClue|onFailure)$/;
@@ -651,6 +655,8 @@ const HAMCREST: Record<string, Strength> = {
   allOf: 1, both: 1, stringContainsInOrder: 1, emptyOrNullString: 1, hasXPath: 1, samePropertyValuesAs: 2, comparesEqualTo: 2,
   notNullValue: 0, anyOf: 0, either: 0, anything: 0, blankOrNullString: 1, blankString: 2, not: 1,
 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(HAMCREST, null);
 
 /** Reads a Hamcrest matcher: `is(5)`, `not(nullValue())`, `hasItem("a")`. */
 function hamcrestMatcher(m: Ex): { name: string; args: string; strength: Strength; negated: boolean } {
@@ -751,6 +757,8 @@ const KOTEST: Record<string, Strength> = {
   shouldNotBeBlank: 0, shouldNotThrowAny: 0, shouldBeAfter: 1, shouldBeBefore: 1, shouldHaveCause: 1, shouldMatchEach: 1, shouldForAll: 1, shouldForAny: 0, shouldForNone: 1,
   shouldBeNaN: 2, shouldBeZeroInteractions: 2,
 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(KOTEST, null);
 
 /** Words after ScalaTest's and specs2's `should`/`must`, and kotest's `should(matcher)`. */
 const WORDS: Record<string, Strength> = {
@@ -760,6 +768,8 @@ const WORDS: Record<string, Strength> = {
   beGreaterThanOrEqualTo: 1, beLessThanOrEqualTo: 1, beBetween: 1, throwA: 1, throwAn: 1, beSuccessfulTry: 1, beFailedTry: 1, haveKey: 1, haveValue: 1, havePair: 1,
   beSorted: 1, beAsNullAs: 1, containMatch: 1, beBlank: 2, beUpperCase: 1, beLowerCase: 1, matchEach: 1,
 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(WORDS, null);
 
 const NULLISH = /^(null|None|empty|Nil|beNull|beNone|beEmpty|beEmpty\(\)|beNull\(\)|beBlank\(\))$/;
 

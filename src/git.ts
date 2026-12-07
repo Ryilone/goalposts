@@ -205,6 +205,8 @@ const FAITHFUL: Record<string, RegExp> = {
   'core.filemode': BOOLEAN,
   ...(process.platform === 'win32' ? { 'core.symlinks': BOOLEAN } : {}),
 };
+// Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
+Object.setPrototypeOf(FAITHFUL, null);
 
 const flipCase = (s: string) => s.replace(/[a-z]/gi, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase()));
 
