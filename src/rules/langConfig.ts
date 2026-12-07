@@ -1,0 +1,23 @@
+import { goConfig } from './goConfig.js';
+import type { Draft, RuleContext } from './types.js';
+
+/**
+ * Tool configs of the languages beyond JavaScript and Python: each reader says which files it
+ * reads and compares their before and after, reporting with the config/* rules
+ * (config/lint-weakened, config/typecheck-loosened, config/test-config-weakened, config/unreadable).
+ */
+export interface ConfigReader {
+  name: string;
+  isConfig(path: string): boolean;
+  findings(ctx: RuleContext): Draft[];
+}
+
+export const LANGUAGE_CONFIGS: ConfigReader[] = [goConfig];
+
+export function isLanguageConfig(path: string): boolean {
+  return LANGUAGE_CONFIGS.some((c) => c.isConfig(path));
+}
+
+export function languageConfigFindings(ctx: RuleContext): Draft[] {
+  return LANGUAGE_CONFIGS.flatMap((c) => c.findings(ctx));
+}

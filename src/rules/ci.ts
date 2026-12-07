@@ -86,6 +86,13 @@ const RUN_WEAKENERS: Array<[RegExp, string]> = [
   [/\bset \+e\b/, 'set +e'],
   [/--passWithNoTests\b|--pass-with-no-tests\b/, '--passWithNoTests'],
   [/--no-verify\b/, '--no-verify'],
+  [/\|\|\s*:(\s|$)/, '|| :'],
+  // Tests turned off or filtered in other ecosystems' runners.
+  [/-DskipTests\b|-Dmaven\.test\.skip=true\b|-DskipITs\b/, '-DskipTests'],
+  [/-Dmaven\.test\.failure\.ignore=true\b|-Dtest\.failure\.ignore\b/, 'ignore test failures'],
+  [/(^|\s)(-x|--exclude-task)\s+[\w:]*(test|Test|check|lint|detekt|ktlint)\b/, '-x test'],
+  [/\bgo\s+test\b[^\n]*\s-skip\b|\bcargo\s+(test|nextest)\b[^\n]*\s--skip\b/, 'skipped tests'],
+  [/\bdotnet\s+test\b[^\n]*--filter\b|\brspec\b[^\n]*--tag\s+~|\bphpunit\b[^\n]*--exclude-group\b|\bpytest\b[^\n]*\s(-k\s+["']?not\b|--deselect\b)/, 'filtered tests'],
 ];
 
 function lineOf(text: string | null, needle: string): number | undefined {

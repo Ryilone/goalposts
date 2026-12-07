@@ -1,11 +1,12 @@
 import path from 'node:path';
-import { analyzePythonTestFile, FILE_SUITE } from '../pyTestModel.js';
-import { analyzeTestFile, isExpectedFail, isSkipped, STRENGTH_LABEL, type Assertion, type TestCase, type TestFileModel } from '../testModel.js';
+import { languageFor, type Language } from '../lang/index.js';
+import { FILE_SUITE } from '../pyTestModel.js';
+import { isExpectedFail, isSkipped, STRENGTH_LABEL, type Assertion, type TestCase, type TestFileModel } from '../testModel.js';
 import type { FileChange } from '../types.js';
 import { clip, nowLink, unreadableDraft, type Draft, type RuleContext, type RuleGroup } from './types.js';
 
-const PARSEABLE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|py)$/;
 const PYTHON = /\.py$/;
+const JS = (file: string) => languageFor(file)?.id === 'js';
 
 function sig(a: Assertion): string {
   return `${a.subject}|${a.negated ? 'not.' : ''}${a.matcher}|${a.args}`;
@@ -96,9 +97,16 @@ function stripExt(p: string): string {
 
 /** The file's tests, null when it isn't a file the readers handle, 'unreadable' when it is but can't be read. */
 function model(file: string, text: string | null): TestFileModel | null | 'unreadable' {
-  if (!PARSEABLE.test(file)) return null;
+  const lang = languageFor(file);
+  if (!lang) return null;
   if (text === null) return 'unreadable';
-  const m = PYTHON.test(file) ? analyzePythonTestFile(file, text) : analyzeTestFile(file, text);
+  let m: TestFileModel;
+  try {
+    m = lang.analyze(file, text);
+  } catch {
+    // Nesting deep enough overflows the stack of the recursive readers.
+    return 'unreadable';
+  }
   return m.ok ? m : 'unreadable';
 }
 
@@ -154,7 +162,7 @@ function best<T>(items: T[], score: (x: T) => number): T | undefined {
 /**
  * A test that is gone and a new, similar test that took its exact place (same suite, same
  * neighbours that exist in both versions) are one test renamed, so it is compared like any other
- * edited test. Only used for Python for now.
+ * edited test. Used for every language but JavaScript and TypeScript, whose tests are named by strings.
  */
 function pairRenames(before: TestCase[], after: TestCase[], news: NewTests): Map<string, TestCase> {
   const afterKeys = new Set(after.map((t) => t.key));
@@ -193,9 +201,10 @@ function pairRenames(before: TestCase[], after: TestCase[], news: NewTests): Map
 }
 
 function modLabel(tc: TestCase, file: string): string {
+  const labels: Language['labels'] = languageFor(file)?.labels ?? {};
   if (tc.modifiers.includes('todo')) return 'turned into a todo';
-  if (tc.modifiers.includes('fails') || tc.modifiers.includes('failing')) return PYTHON.test(file) ? 'marked as expected to fail (xfail)' : 'marked as expected to fail';
-  if (tc.modifiers.includes('skipIf')) return PYTHON.test(file) ? 'made conditional (skipif)' : 'made conditional (skipIf/runIf)';
+  if (tc.modifiers.includes('fails') || tc.modifiers.includes('failing')) return labels.fails ?? 'marked as expected to fail';
+  if (tc.modifiers.includes('skipIf')) return labels.skipIf ?? 'made conditional';
   if (tc.modifiers.includes('fixme')) return 'marked fixme';
   return 'skipped';
 }
@@ -207,14 +216,18 @@ function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[], models: Mo
   let inlineSnapshots = 0;
 
   if (f.status === 'deleted') {
-    const candidates = PYTHON.test(file) ? [] : subjectCandidates(file).map(stripExt);
+    const lang = languageFor(file);
+    const candidates = JS(file) ? subjectCandidates(file).map(stripExt) : [];
+    const subjects = new Set(lang?.subjectsOf?.(file) ?? []);
     // A Python test usually lives apart from its module: tests/test_models.py tests src/pkg/models.py.
     const pySubject = PYTHON.test(file) ? path.posix.basename(file).replace(/^test_|_test(?=\.py$)/, '') : null;
-    const subjectDeleted = ctx.cs.files.some((o) => o.status === 'deleted' && (candidates.includes(stripExt(o.path)) || (pySubject !== null && !ctx.m.isTest(o.path) && path.posix.basename(o.path) === pySubject)));
+    const subjectDeleted = ctx.cs.files.some(
+      (o) => o.status === 'deleted' && (candidates.includes(stripExt(o.path)) || subjects.has(o.path) || (pySubject !== null && !ctx.m.isTest(o.path) && path.posix.basename(o.path) === pySubject)),
+    );
     const before = models.before;
     const count = before?.tests.length ?? 0;
-    // A Python file named like a test that holds no tests is a helper module.
-    if (PYTHON.test(file) && before && count === 0) return;
+    // A file named like a test that holds no tests is a helper module (JavaScript reads none from some valid test files, so it is left out).
+    if (!JS(file) && before && count === 0) return;
     const left = (before?.tests ?? []).filter((t) => !movedElsewhere(t, news)).length;
     const allMoved = count > 0 && left === 0;
     out.push({
@@ -279,7 +292,8 @@ function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[], models: Mo
     if ((skippedNow || failsNow) && !newlySkippedSuites.some((o) => inside(o, s.key))) {
       newlySkippedSuites.push(s.key);
       if (within.length > 0 && testsInside === 0) continue;
-      const what = s.key === FILE_SUITE ? `Every test in ${path.posix.basename(file)} is now ${modLabel(s, file)} by pytestmark` : `Suite "${s.key}" is now ${modLabel(s, file)}`;
+      const cause = languageFor(file)?.labels?.fileSuite ?? 'a file-wide mark';
+      const what = s.key === FILE_SUITE ? `Every test in ${path.posix.basename(file)} is now ${modLabel(s, file)} by ${cause}` : `Suite "${s.key}" is now ${modLabel(s, file)}`;
       out.push({
         rule: 'tests/skipped-test',
         file,
@@ -303,7 +317,7 @@ function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[], models: Mo
   const inSkippedSuite = (key: string) => newlySkippedSuites.some((s) => inside(s, key));
 
   // Removed tests (a test whose body or checks moved to a new name, here or in another file, counts as moved, not removed)
-  const renamedFrom = before && PYTHON.test(file) ? pairRenames(before.tests, after.tests, news) : new Map<string, TestCase>();
+  const renamedFrom = before && !JS(file) ? pairRenames(before.tests, after.tests, news) : new Map<string, TestCase>();
   const renamed = new Set(renamedFrom.values());
   if (before) {
     const removed = before.tests.filter((t) => !afterTests.has(t.key) && !movedElsewhere(t, news) && !renamed.has(t));
@@ -491,7 +505,17 @@ export const testRules: RuleGroup = {
   ],
   run(ctx) {
     const out: Draft[] = [];
-    const isTestChange = (f: FileChange) => ctx.m.kind(f.path) === 'test' || (!!f.oldPath && ctx.m.isTest(f.oldPath));
+    // Tests that live in ordinary source files (Rust's `#[cfg(test)] mod tests`) count when either version holds some.
+    const inline = new Set<FileChange>();
+    for (const f of ctx.files) {
+      if (ctx.m.kind(f.path) !== 'source' || !languageFor(f.path)?.inlineTests) continue;
+      const holds = (file: string, text: string | null) => {
+        const m = text === null ? null : model(file, text);
+        return m !== null && m !== 'unreadable' && m.tests.length > 0;
+      };
+      if ((f.status !== 'added' && holds(f.oldPath ?? f.path, f.before)) || (f.status !== 'deleted' && holds(f.path, f.after))) inline.add(f);
+    }
+    const isTestChange = (f: FileChange) => ctx.m.kind(f.path) === 'test' || (!!f.oldPath && ctx.m.isTest(f.oldPath)) || inline.has(f);
     const models = new Map<FileChange, Models>();
     const unreadable = new Set<FileChange>();
     const news: NewTests = { bodies: new Set(), sigs: new Set(), byName: new Map() };

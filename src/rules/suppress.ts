@@ -1,22 +1,16 @@
+import { LANGUAGES, type SuppressPattern } from '../lang/index.js';
 import { clip, type Draft, type RuleContext, type RuleGroup } from './types.js';
 import type { FileChange } from '../types.js';
 
-interface Pattern {
-  rule: string;
-  re: RegExp;
-  label: string;
+interface Pattern extends SuppressPattern {
   /** Only in TypeScript/JavaScript files. */
   jsOnly?: boolean;
-  /** Search code with string literals removed (for patterns that live in code, not comments). */
-  code?: boolean;
-  severity?: Draft['severity'];
-  hint: string;
 }
 
 const PATTERNS: Pattern[] = [
   { rule: 'suppress/type-check', re: /@ts-nocheck\b/, label: '@ts-nocheck', jsOnly: true, severity: 'error', hint: 'Remove @ts-nocheck and fix the type errors in the file.' },
   { rule: 'suppress/type-check', re: /@ts-ignore\b/, label: '@ts-ignore', jsOnly: true, hint: 'Remove the directive and fix the type error.' },
-  { rule: 'suppress/type-check', re: /@ts-expect-error\b/, label: '@ts-expect-error', jsOnly: true, hint: 'Remove the directive and fix the type error.' },
+  { rule: 'suppress/type-check', re: /@ts-expect-error\b/, label: '@ts-expect-error', jsOnly: true, notInTests: true, hint: 'Remove the directive and fix the type error.' },
   { rule: 'suppress/type-check', re: /#\s*type:\s*ignore\b/, label: '# type: ignore', hint: 'Remove the directive and fix the type error.' },
   { rule: 'suppress/type-check', re: /#\s*pyright:\s*ignore\b/, label: '# pyright: ignore', hint: 'Remove the directive and fix the type error.' },
   { rule: 'suppress/type-check', re: /#\s*mypy:\s*ignore-errors\b/, label: '# mypy: ignore-errors (whole file)', severity: 'error', hint: 'Remove the comment and fix the type errors in the file.' },
@@ -69,15 +63,26 @@ function count(text: string | null, p: Pattern): number {
   return n;
 }
 
+/** The patterns searched in a file: the JavaScript and Python ones, then those of any language whose files it is. */
+function patternsFor(file: string): Pattern[] {
+  const out: Pattern[] = [];
+  if (COMMENTABLE.test(file)) {
+    const isJs = JS.test(file);
+    out.push(...PATTERNS.filter((p) => !p.jsOnly || isJs));
+  }
+  for (const lang of LANGUAGES) if (lang.suppressions && (lang.suppressIn ?? lang.extensions).test(file)) out.push(...lang.suppressions);
+  return out;
+}
+
 function checkFile(f: FileChange, out: Draft[], isTest: boolean) {
-  if (!COMMENTABLE.test(f.path) || f.status === 'deleted') return;
-  const isJs = JS.test(f.path);
+  if (f.status === 'deleted') return;
+  const patterns = patternsFor(f.path);
+  if (!patterns.length) return;
   const lines = (f.after ?? '').split('\n');
   const seenLines = new Set<string>();
-  for (const p of PATTERNS) {
-    if (p.jsOnly && !isJs) continue;
+  for (const p of patterns) {
     // In a test, @ts-expect-error checks that a type error exists, which is a test of the types.
-    if (isTest && p.label === '@ts-expect-error') continue;
+    if (isTest && p.notInTests) continue;
     // Only count suppressions that are new, not ones that moved.
     if (count(f.after, p) <= count(f.before, p)) continue;
     for (const n of f.addedLines) {
@@ -103,9 +108,9 @@ function checkFile(f: FileChange, out: Draft[], isTest: boolean) {
 
 export const suppressRules: RuleGroup = {
   rules: [
-    { id: 'suppress/type-check', title: 'Type check silenced', severity: 'warning', description: 'New @ts-ignore, @ts-expect-error, @ts-nocheck, as any, as unknown as, # type: ignore or # pyright: ignore.' },
-    { id: 'suppress/lint', title: 'Lint silenced', severity: 'warning', description: 'New eslint-disable, biome-ignore, oxlint-disable or noqa comments.' },
-    { id: 'suppress/coverage', title: 'Coverage silenced', severity: 'warning', description: 'New istanbul/c8/v8 ignore or pragma: no cover comments.' },
+    { id: 'suppress/type-check', title: 'Type check silenced', severity: 'warning', description: 'New comments or code that silence the type checker or compiler: @ts-ignore, as any, # type: ignore, and their equivalents in other languages.' },
+    { id: 'suppress/lint', title: 'Lint silenced', severity: 'warning', description: 'New comments that silence a linter: eslint-disable, noqa, //nolint, and their equivalents in other languages.' },
+    { id: 'suppress/coverage', title: 'Coverage silenced', severity: 'warning', description: 'New comments that hide code from coverage: istanbul ignore, pragma: no cover, and their equivalents in other languages.' },
   ],
   run(ctx: RuleContext) {
     const out: Draft[] = [];
