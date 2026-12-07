@@ -268,11 +268,14 @@ describe('ruby tests: rules', () => {
     expect(rules(await mini('assert_nil @calc.last', 'refute_nil @calc.last'))).toEqual(['tests/loosened-assertion']);
   });
 
-  it('flags skips, focus, pending and conditional examples', async () => {
+  it('flags skipped and focused examples', async () => {
     expect(rules(await spec('it "adds numbers" do', 'xit "adds numbers" do'))).toEqual(['tests/skipped-test']);
     expect(rules(await spec('describe "#add" do', 'xdescribe "#add" do'))).toEqual(['tests/skipped-test']);
     expect(rules(await spec('it "adds numbers" do', 'fit "adds numbers" do'))).toEqual(['tests/focused-test']);
     expect(rules(await spec('it "adds numbers" do', 'it "adds numbers", :focus do'))).toEqual(['tests/focused-test']);
+  });
+
+  it('flags pending and conditional examples', async () => {
     const pending = await spec('      expect(calc.add(1, 2)).to eq(3)\n', '      pending "rounding bug"\n      expect(calc.add(1, 2)).to eq(3)\n');
     expect(pending.findings.map((f) => f.message)).toEqual(['Test "Calculator › #add › adds numbers" is now marked as pending.']);
     expect(rules(await spec('it "rejects nil" do', 'it "rejects nil", skip: "flaky" do'))).toEqual(['tests/skipped-test']);
