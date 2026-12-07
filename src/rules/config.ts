@@ -312,7 +312,8 @@ function maxWarnings(cmd: string): number | null {
   return m ? Number(m[1]) : null;
 }
 
-function checkScripts(f: FileChange, before: Shape, after: Shape, out: Draft[]) {
+/** Check scripts removed or weakened, from `scripts.<name>` values. Also used for composer.json. */
+export function checkScripts(f: FileChange, before: Shape, after: Shape, out: Draft[]) {
   for (const [k, v] of before.values) {
     const m = /^scripts\.(.+)$/.exec(k);
     if (!m || typeof v !== 'string') continue;
