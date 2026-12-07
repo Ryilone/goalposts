@@ -16,13 +16,18 @@ export interface Span extends Ex {
  * The mask with the commas inside type arguments (`Foo<A, B>(`, `<String, int>{}`) blanked, so
  * splitting at commas keeps them whole. `a < b, c > d` has spaces before its `<` and is left alone.
  */
+const GENERICS_WINDOW = 400;
+
 export function hideGenerics(mask: string): string {
   if (!mask.includes('<')) return mask;
   const out = mask.split('');
   for (let k = 0; k < mask.length; k++) {
     if (mask[k] !== '<') continue;
-    const close = matching(mask, k);
-    if (close < 0) continue;
+    // Type arguments are short: look a bounded way ahead, so many lone `<` stay linear.
+    const window = mask.slice(k, k + GENERICS_WINDOW);
+    const found = matching(window, 0);
+    if (found < 0) continue;
+    const close = k + found;
     const inner = mask.slice(k + 1, close);
     if (!inner.includes(',') || !/^[\w$\s,.?<>]*$/.test(inner) || !/[A-Za-z_]/.test(inner)) continue;
     const named = /[\w$]/.test(mask[k - 1] ?? '');
@@ -121,7 +126,16 @@ export function emptyBlock(src: Source, s: Stmt, at: number): Block {
 }
 
 /** The statement with the insides of its brace blocks blanked, so a scan sees only its own text. */
+const owned = new WeakMap<Stmt, Ex>();
+
+/** The statement's text with its blocks' bodies blanked. Cached: walks over nested blocks ask for it again and again. */
 export function own(s: Stmt): Ex {
+  let hit = owned.get(s);
+  if (!hit) owned.set(s, (hit = ownText(s)));
+  return hit;
+}
+
+function ownText(s: Stmt): Ex {
   let code = s.code;
   let mask = s.mask;
   for (const b of s.blocks) {

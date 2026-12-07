@@ -222,7 +222,13 @@ function methodOf(s: Stmt): Method | null {
 }
 
 /** The last doc block in a statement's lead. */
-const docOf = (lead: string) => /\/\*\*(?:[^*]|\*(?!\/))*\*\/(?![\s\S]*\/\*\*)/.exec(lead)?.[0] ?? '';
+/** The last doc comment before a declaration, found by plain search so a long lead can't make a regex backtrack. */
+const docOf = (lead: string) => {
+  const open = lead.lastIndexOf('/**');
+  if (open < 0) return '';
+  const close = lead.indexOf('*/', open + 3);
+  return close < 0 ? '' : lead.slice(open, close + 2);
+};
 
 /** `@requires` in the doc block, or a `#[Requires...]` attribute: the test runs only where the requirement holds. */
 const requires = (doc: string, attrs: Attr[]) => /@requires\s/.test(doc) || attrs.some((a) => /^Requires/.test(a.name));

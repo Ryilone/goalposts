@@ -213,7 +213,7 @@ export function parseNeon(text: string): NeonNode {
   const root: NeonNode = { key: null, value: '', children: [] };
   const stack: Array<{ indent: number; node: NeonNode }> = [{ indent: -1, node: root }];
   for (const raw of stripBom(text).split(/\r?\n/)) {
-    const line = stripComment(raw).replace(/\s+$/, '');
+    const line = stripComment(raw).trimEnd();
     if (!line.trim()) continue;
     const indent = /^[\t ]*/.exec(line)![0].length;
     let content = line.slice(indent);
