@@ -1,6 +1,8 @@
 import { analyzePythonTestFile } from '../pyTestModel.js';
 import { analyzeTestFile, type TestFileModel } from '../testModel.js';
+import { analyzeDartTestFile, dartSubjects } from './dart.js';
 import { analyzeGoTestFile, goSubjects } from './go.js';
+import { analyzePhpTestFile, phpSubjects } from './php.js';
 
 /**
  * The languages goalposts reads tests in. Each one says which files it reads, how to read a test
@@ -81,6 +83,38 @@ export const LANGUAGES: Language[] = [
       { rule: 'suppress/lint', re: /\/\/\s*lint:file-ignore\b/, label: '//lint:file-ignore (whole file)', severity: 'error', hint: 'Remove the directive and fix the lint errors in the file.' },
       { rule: 'suppress/lint', re: /\/\/\s*lint:ignore\b/, label: '//lint:ignore', hint: 'Remove the directive and fix the lint error.' },
       { rule: 'suppress/lint', re: /\/\/\s*#nosec\b|\/\*\s*#nosec\b/, label: '#nosec', hint: 'Fix the security finding instead of silencing gosec.' },
+    ],
+  },
+  {
+    id: 'php',
+    name: 'PHP',
+    extensions: /\.php$/,
+    // PHPUnit and Pest. A file under tests/ that holds no tests (a base TestCase, bootstrap.php) reads as 0 tests.
+    testGlobs: ['**/tests/**/*Test.php', '**/*Test.php', '**/tests/**/*.php'],
+    analyze: analyzePhpTestFile,
+    subjectsOf: phpSubjects,
+    suppressions: [
+      { rule: 'suppress/type-check', re: /@phpstan-ignore(?:-line|-next-line)?\b/, label: '@phpstan-ignore', hint: 'Remove the comment and fix the error PHPStan reports.' },
+      { rule: 'suppress/type-check', re: /@psalm-suppress\b/, label: '@psalm-suppress', hint: 'Remove the annotation and fix the issue Psalm reports.' },
+      { rule: 'suppress/type-check', re: /@phan-suppress(?:-current-line|-next-line|-file)?\b/, label: '@phan-suppress', hint: 'Remove the annotation and fix the issue Phan reports.' },
+      { rule: 'suppress/lint', re: /phpcs:ignoreFile\b|@codingStandardsIgnoreFile\b/, label: 'phpcs:ignoreFile (whole file)', severity: 'error', hint: 'Remove the comment and fix the coding standard errors in the file.' },
+      { rule: 'suppress/lint', re: /phpcs:(?:ignore|disable)\b|@codingStandardsIgnore(?:Line|Start)\b/, label: 'phpcs:ignore', hint: 'Remove the comment and fix the coding standard error.' },
+      { rule: 'suppress/lint', re: /@SuppressWarnings\s*\(\s*["']?PHPMD/, label: '@SuppressWarnings(PHPMD)', hint: 'Remove the annotation and fix what PHPMD reports.' },
+      { rule: 'suppress/coverage', re: /@codeCoverageIgnore\w*|#\[\s*\\?(?:[\w\\]*\\)?CodeCoverageIgnore\b/, label: '@codeCoverageIgnore', hint: 'Test the code instead of hiding it from coverage.' },
+    ],
+  },
+  {
+    id: 'dart',
+    name: 'Dart and Flutter',
+    extensions: /\.dart$/,
+    testGlobs: ['**/test/**/*_test.dart', '**/*_test.dart', '**/integration_test/**/*_test.dart'],
+    analyze: analyzeDartTestFile,
+    subjectsOf: dartSubjects,
+    labels: { fileSuite: 'a library-level @Skip' },
+    suppressions: [
+      { rule: 'suppress/lint', re: /\/\/\s*ignore_for_file\s*:/, label: '// ignore_for_file: (whole file)', severity: 'error', hint: 'Remove the comment and fix what the analyzer reports in the file.' },
+      { rule: 'suppress/lint', re: /\/\/\s*ignore\s*:/, label: '// ignore:', hint: 'Remove the comment and fix what the analyzer reports.' },
+      { rule: 'suppress/coverage', re: /\/\/\s*coverage:ignore-(?:line|start|file)\b/, label: 'coverage:ignore', hint: 'Test the code instead of hiding it from coverage.' },
     ],
   },
 ];
