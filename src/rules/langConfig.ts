@@ -1,4 +1,7 @@
 import { goConfig } from './goConfig.js';
+import { gradleConfig } from './gradleConfig.js';
+import { mavenConfig } from './mavenConfig.js';
+import { sbtConfig } from './sbtConfig.js';
 import type { Draft, RuleContext } from './types.js';
 
 /**
@@ -12,7 +15,7 @@ export interface ConfigReader {
   findings(ctx: RuleContext): Draft[];
 }
 
-export const LANGUAGE_CONFIGS: ConfigReader[] = [goConfig];
+export const LANGUAGE_CONFIGS: ConfigReader[] = [goConfig, mavenConfig, gradleConfig, sbtConfig];
 
 export function isLanguageConfig(path: string): boolean {
   return LANGUAGE_CONFIGS.some((c) => c.isConfig(path));
