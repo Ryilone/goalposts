@@ -175,6 +175,8 @@ export function comparison(left: string, op: string, right: string): Check {
     subject = right;
     args = left;
     o = FLIP[op] ?? op;
+  } else if (/^[!=]==?$/.test(op) && !isLiteral(left) && !isLiteral(right)) {
+    [subject, args] = symmetric(left, right);
   }
   const exact = o === '==' || o === '===';
   const nilCheck = /^(nil|null|None)$/.test(norm(args));
@@ -182,6 +184,16 @@ export function comparison(left: string, op: string, right: string): Check {
   const strength: Strength = exact ? (/^(true|false)$/.test(norm(args)) ? 1 : 2) : o === '!=' || o === '!==' ? (nilCheck ? 0 : 1) : 1;
   const tautology = (exact || o === '<=' || o === '>=') ? alwaysEqual(subject, args) : isLiteral(subject) && isLiteral(args) && (o === '!=' ? norm(subject) !== norm(args) : false);
   return { subject: norm(subject), matcher: o, negated: o === '!=' || o === '!==', args: norm(args), strength, tautology };
+}
+
+/**
+ * The two sides of an equality in a fixed order, so `a == b` and `b == a`, or `Equal(t, a, b)`
+ * and `Equal(t, b, a)`, read as the same check. A side that is a literal is the expected value.
+ */
+export function symmetric(a: string, b: string): [subject: string, expected: string] {
+  if (isLiteral(a) && !isLiteral(b)) return [b, a];
+  if (isLiteral(b) && !isLiteral(a)) return [a, b];
+  return norm(a) <= norm(b) ? [a, b] : [b, a];
 }
 
 const OPS = ['===', '!==', '==', '!=', '<=', '>=', '<', '>'];

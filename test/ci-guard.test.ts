@@ -160,3 +160,13 @@ describe('working tree snapshot', () => {
     expect(rules(await r.check())).toContain('tests/changed-expectation');
   });
 });
+
+describe('CI job renames', () => {
+  it('compares a job renamed with the same checks under its new name', async () => {
+    const before = 'on: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: go test -race ./...\n';
+    const renamed = before.replace('  test:\n', '  test-old-go:\n');
+    const ci = async (text: string) => only(await repo({ '.github/workflows/ci.yml': before }).write({ '.github/workflows/ci.yml': text }).check(), 'config/ci-weakened').length;
+    expect(await ci(renamed)).toBe(0);
+    expect(await ci(renamed.replace('go test -race ./...', 'go test -race ./... || true'))).toBe(1);
+  });
+});

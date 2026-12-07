@@ -243,3 +243,19 @@ describe('CI runs in other ecosystems', () => {
     }
   });
 });
+
+describe('golangci-lint v2 migration', () => {
+  it('does not call moved formatters, merged linters or renames turned off', async () => {
+    const v1 = 'linters:\n  disable-all: true\n  enable:\n    - gofmt\n    - goimports\n    - gosimple\n    - stylecheck\n    - staticcheck\n    - gomnd\n    - deadcode\n';
+    const v2 = 'version: "2"\nformatters:\n  enable:\n    - gofmt\n    - goimports\nlinters:\n  default: none\n  enable:\n    - staticcheck\n    - mnd\n';
+    expect(rules(await repo({ '.golangci.yml': v1 }).write({ '.golangci.yml': v2 }).check())).toEqual([]);
+    expect(rules(await repo({ '.golangci.yml': v1 }).write({ '.golangci.yml': v2.replace('    - staticcheck\n', '') }).check())).toEqual(['config/lint-weakened']);
+  });
+});
+
+describe('go tests: equality sides', () => {
+  it('does not flag swapped sides of an equality', async () => {
+    expect(rules(await check(edit('assert.Equal(t, 42, v)', 'assert.Equal(t, v, 42)')))).toEqual([]);
+    expect(rules(await check(edit('\tif got != 3 {', '\tif 3 != got {')))).toEqual([]);
+  });
+});

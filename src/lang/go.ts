@@ -1,5 +1,5 @@
 import type { TestFileModel } from '../testModel.js';
-import { buildModel, check, conditionChecks, FILE_SUITE, type Check, type Reader } from './build.js';
+import { buildModel, check, conditionChecks, FILE_SUITE, symmetric, type Check, type Reader } from './build.js';
 import { chain, lastName, matching, norm, quoted, raw, readSource, splitTop, walk, type Block, type Ex, type Source, type Stmt, type Syntax } from './source.js';
 
 /**
@@ -13,6 +13,7 @@ export const GO_SYNTAX: Syntax = {
   lineComments: ['//'],
   blockComments: true,
   newlineEnds: true,
+  headerSemicolons: true,
   literal(src, i) {
     const c = src[i];
     if (c === '"' || c === "'") return quoted(src, i, c);
@@ -35,6 +36,9 @@ const FAILS = /^(?:(?:[\w.]+(?:\(\))?)\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNo
 const SKIP = /^(?:[\w.]+(?:\(\))?\.(?:Skip|Skipf|SkipNow)|Skip|ginkgo\.Skip)\s*\(/;
 
 const failsIn = (b: Block) => b.body.some((s) => FAILS.test(s.mask));
+
+/** Names of helpers that check something, as opposed to ones that set something up. */
+const CHECKING_HELPER = /assert|check|expect|verify|require|ensure|validat|compare|equal|match|^test|^must/i;
 
 // ------------------------------------------------------------------ testify
 
@@ -74,8 +78,10 @@ function testifyCheck(name: string, args: Ex[], receiver: string): Check[] | nul
     return /^[A-Z]/.test(method) ? [check(rest[0]?.code ?? '', method, rest.slice(1).map((a) => a.code).join(','), 1)] : null;
   }
   const [strength, si, ei, negated] = spec;
-  const subject = rest[si]?.code ?? '';
-  const expected = ei >= 0 ? (rest[ei]?.code ?? '') : '';
+  let subject = rest[si]?.code ?? '';
+  let expected = ei >= 0 ? (rest[ei]?.code ?? '') : '';
+  // Equality doesn't care which side is which; agents and people swap them both ways.
+  if (/^(Equal|EqualValues|Exactly|Same|NotEqual|NotEqualValues|NotSame|ElementsMatch|JSONEq|YAMLEq)$/.test(method) && expected) [subject, expected] = symmetric(subject, expected);
   const c = check(subject, method, expected, strength, { negated: !!negated });
   if (ei >= 0 && strength === 2 && /^(Equal|EqualValues|Exactly|Same|ElementsMatch|JSONEq|YAMLEq)$/.test(method) && norm(subject) === norm(expected) && norm(subject)) c.tautology = true;
   return [c];
@@ -227,7 +233,9 @@ const reader: Reader = {
       const name = stringValue(c.args[0]!.code) ?? norm(c.args[0]!.code);
       const body = s.blocks.find((x) => /func\s*\([^)]*\)\s*$/.test(x.head));
       if (!body) return [];
-      const mods = g[1] === 'F' ? ['only'] : g[1] ? ['skip'] : [];
+      // Decorators such as Pending and Focus can sit between the name and the body.
+      const decorators = c.args.slice(1).map((a) => norm(a.code));
+      const mods = g[1] === 'F' || decorators.includes('Focus') ? ['only'] : g[1] || decorators.includes('Pending') ? ['skip'] : [];
       const isSuite = /^(Describe|Context|When)$/.test(g[2]!);
       return [{ kind: isSuite ? 'suite' : 'test', name, mods, body }];
     }
@@ -268,6 +276,15 @@ const reader: Reader = {
       if (/^(assert|require|s|suite|r|a|is|req|must|ts)$/.test(receiver)) {
         const t = testifyCheck(parts.at(-1)!, head.args, receiver);
         if (t) return [...out, ...t];
+      }
+    }
+    // A checking helper handed the test's t (`expectSuccess(out, err, t)`, `checkOmit(t, out, x)`) does the test's checking.
+    if (c.links.length === 1 && parts.length <= 2 && CHECKING_HELPER.test(lastName(head.name))) {
+      const args = head.args;
+      const ti = args.findIndex((a) => isTestingArg(a.code));
+      if (ti === 0 || (ti >= 0 && ti === args.length - 1)) {
+        const rest = args.filter((_, i) => i !== ti);
+        out.push(check(rest[0]?.code ?? '', `helper:${lastName(head.name)}`, rest.slice(1).map((a) => a.code).join(','), 1));
       }
     }
     return out;

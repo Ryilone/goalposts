@@ -43,7 +43,17 @@ interface Linters {
   base: string;
   enable: Set<string>;
   disable: Set<string>;
+  v2: boolean;
 }
+
+/** Old names of linters that were renamed, so a rename isn't a linter turned off. */
+const RENAMED: Record<string, string> = { gomnd: 'mnd', goerr113: 'err113', vet: 'govet', vetshadow: 'govet', gas: 'gosec', megacheck: 'staticcheck', tenv: 'usetesting' };
+/** Linters golangci-lint dropped; removing them from a config turns nothing off. */
+const DEPRECATED = new Set(['deadcode', 'varcheck', 'structcheck', 'scopelint', 'golint', 'interfacer', 'maligned', 'ifshort', 'nosnakecase', 'exhaustivestruct', 'typecheck', 'exportloopref', 'execinquery', 'gomodguard_v1']);
+/** v2 merged these into staticcheck. */
+const MERGED_INTO_STATICCHECK = new Set(['gosimple', 'stylecheck']);
+
+const canonical = (name: string) => RENAMED[name] ?? name;
 
 function linters(c: Obj): Linters {
   const l = get(c, 'linters');
@@ -52,10 +62,16 @@ function linters(c: Obj): Linters {
   else if (get(l, 'enable-all') === true) base = 'all';
   else if (get(l, 'disable-all') === true) base = 'none';
   else if (get(l, 'fast') === true) base = 'fast';
-  return { base, enable: new Set(strings(get(l, 'enable'))), disable: new Set(strings(get(l, 'disable'))) };
+  // v2 moved gofmt, goimports and the other formatters to their own section.
+  const enable = [...strings(get(l, 'enable')), ...strings(get(c, 'formatters.enable'))].map(canonical);
+  return { base, enable: new Set(enable), disable: new Set(strings(get(l, 'disable')).map(canonical)), v2: String(get(c, 'version')) === '2' };
 }
 
-const on = (l: Linters, name: string) => !l.disable.has(name) && (l.enable.has(name) || l.base === 'all');
+function on(l: Linters, name: string): boolean {
+  if (l.disable.has(name)) return false;
+  if (l.enable.has(name) || l.base === 'all') return true;
+  return l.v2 && MERGED_INTO_STATICCHECK.has(name) && on(l, 'staticcheck');
+}
 
 /** Every exclusion, as text, so a new one shows up as text not seen before. */
 function exclusions(c: Obj): string[] {
@@ -81,7 +97,7 @@ function compare(f: FileChange, before: Obj, after: Obj, out: Draft[]) {
   const b = linters(before);
   const a = linters(after);
   if ((DEFAULT_RANK[a.base] ?? 2) < (DEFAULT_RANK[b.base] ?? 2)) push(`golangci-lint now starts from the "${a.base}" linter set instead of "${b.base}".`, a.base === 'none' ? 'disable-all' : 'default', 'base');
-  const lost = [...new Set([...b.enable, ...a.disable])].filter((n) => on(b, n) && !on(a, n));
+  const lost = [...new Set([...b.enable, ...a.disable])].filter((n) => !DEPRECATED.has(n) && on(b, n) && !on(a, n));
   if (lost.length) push(`Turned off golangci-lint linter${lost.length === 1 ? '' : 's'} ${lost.join(', ')}.`, lost[0]!, `linters:${lost.join(',')}`);
   const had = new Set(exclusions(before));
   const added = exclusions(after).filter((x) => !had.has(x));

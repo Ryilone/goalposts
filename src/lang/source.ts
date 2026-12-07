@@ -18,6 +18,8 @@ export interface Syntax {
   hashBracketIsCode?: boolean;
   /** A newline ends a statement as well as `;` (Go, Kotlin, Swift, Scala). */
   newlineEnds: boolean;
+  /** `;` inside an unbracketed `if`, `for` or `switch` header doesn't end it (Go's `if err := f(); err != nil {`). */
+  headerSemicolons?: boolean;
   /** Reads a string or character literal that starts at `i`, or returns null when none does. */
   literal(src: string, i: number): Lit | null;
 }
@@ -127,7 +129,8 @@ export function readSource(text: string, syn: Syntax): Source {
     for (let k = from; k < to && k < n; k++) if (arr[k] !== '\n') arr[k] = ' ';
   };
 
-  // Pass 1: comments and literals.
+  // Pass 1: comments and literals. Newlines inside a literal don't end a statement.
+  const inLiteral = new Uint8Array(n);
   let i = 0;
   while (i < n) {
     const c = src[i]!;
@@ -161,6 +164,7 @@ export function readSource(text: string, syn: Syntax): Source {
     const lit = syn.literal(src, i);
     if (lit) {
       blank(mask, lit.from, lit.to);
+      inLiteral.fill(1, i, Math.min(lit.end, n));
       if (lit.end >= n && lit.to >= n) ok = false;
       i = Math.max(lit.end, i + 1);
       continue;
@@ -275,7 +279,7 @@ export function readSource(text: string, syn: Syntax): Source {
     while (k < to) {
       const ch = maskText[k]!;
       if (/\s/.test(ch)) {
-        if (ch === '\n' && start >= 0 && paren === 0) {
+        if (ch === '\n' && start >= 0 && paren === 0 && !inLiteral[k]) {
           const nx = nextSignificant(k, to);
           const next = maskText[nx] ?? '';
           const rest = maskText.slice(nx, nx + 8);
@@ -313,7 +317,7 @@ export function readSource(text: string, syn: Syntax): Source {
       } else if (ch === '}') {
         // A closer with no opener in this block.
         ok = false;
-      } else if (ch === ';' && paren === 0) {
+      } else if (ch === ';' && paren === 0 && !(syn.headerSemicolons && /^(?:else\s+)?(?:if|for|switch|select)\b/.test(maskText.slice(headFrom, k).trimStart()))) {
         finish(k + 1);
         k++;
         continue;
@@ -429,7 +433,7 @@ export function chain(e: Ex): { links: Link[]; end: number } {
     while (k < m.length && /\s/.test(m[k]!)) k++;
     return k;
   };
-  const IDENT = /^[A-Za-z_$#@][\w$]*!?/;
+  const IDENT = /^[\p{L}_$#@][\p{L}\p{N}_$]*!?/u;
   const ACCESS = /^(\?\.|!!\.|\.|::|->)/;
   let k = ws(0);
   let name = '';

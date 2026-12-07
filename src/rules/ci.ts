@@ -124,8 +124,16 @@ function checkWorkflow(f: FileChange, out: Draft[], movedTo?: string) {
       out.push({ rule: 'config/ci-weakened', severity: 'warning', file: f.path, line: lineOf(f.after, 'on:') ?? 1, message: `${f.path} no longer runs on ${t}.`, key: `trigger:${t}` });
     }
   }
+  // A job renamed with its checks intact (`test` → `test-old-go`) is compared under its new name.
+  const runsOf = (j: Job) => new Set(j.steps.filter(isCheck).map((s) => (s.run || s.uses).trim().replace(/\s+/g, ' ')));
+  const fresh = [...after.jobs.values()].filter((j) => !before.jobs.has(j.id));
   for (const [id, job] of before.jobs) {
-    const now = after.jobs.get(id);
+    let now = after.jobs.get(id);
+    if (!now) {
+      const mine = runsOf(job);
+      now = mine.size ? fresh.find((n) => [...mine].every((r) => runsOf(n).has(r))) : undefined;
+      if (now) fresh.splice(fresh.indexOf(now), 1);
+    }
     if (!now) {
       if (jobIsCheck(job)) out.push({ rule: 'config/ci-weakened', file: f.path, line: 1, message: `Removed CI job "${job.name}" from ${f.path}.`, hint: 'Restore the job.', key: `job:${id}` });
       continue;
