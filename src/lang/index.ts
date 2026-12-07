@@ -1,6 +1,8 @@
 import { analyzePythonTestFile } from '../pyTestModel.js';
 import { analyzeTestFile, type TestFileModel } from '../testModel.js';
 import { analyzeGoTestFile, goSubjects } from './go.js';
+import { analyzeRustTestFile, rustSubjects } from './rust.js';
+import { analyzeCppTestFile, cppSubjects } from './cpp.js';
 
 /**
  * The languages goalposts reads tests in. Each one says which files it reads, how to read a test
@@ -81,6 +83,61 @@ export const LANGUAGES: Language[] = [
       { rule: 'suppress/lint', re: /\/\/\s*lint:file-ignore\b/, label: '//lint:file-ignore (whole file)', severity: 'error', hint: 'Remove the directive and fix the lint errors in the file.' },
       { rule: 'suppress/lint', re: /\/\/\s*lint:ignore\b/, label: '//lint:ignore', hint: 'Remove the directive and fix the lint error.' },
       { rule: 'suppress/lint', re: /\/\/\s*#nosec\b|\/\*\s*#nosec\b/, label: '#nosec', hint: 'Fix the security finding instead of silencing gosec.' },
+    ],
+  },
+  {
+    id: 'rust',
+    name: 'Rust',
+    extensions: /\.rs$/,
+    testGlobs: ['**/tests/**/*.rs', '**/*_test.rs', '**/*_tests.rs', '**/tests.rs'],
+    analyze: analyzeRustTestFile,
+    // `#[cfg(test)] mod tests { ... }` inside src files.
+    inlineTests: true,
+    subjectsOf: rustSubjects,
+    labels: { fileSuite: 'a file-wide #![cfg(...)] attribute' },
+    suppressions: [
+      { rule: 'suppress/lint', re: /#!\s*\[\s*(?:allow|expect)\s*\(|#!\s*\[\s*cfg_attr\s*\(.*\b(?:allow|expect)\s*\(/, label: '#![allow(...)] (whole crate or module)', severity: 'error', code: true, hint: 'Remove the attribute and fix the lint warnings it hides.' },
+      { rule: 'suppress/lint', re: /#\s*\[\s*allow\s*\(|#\s*\[\s*cfg_attr\s*\(.*\ballow\s*\(/, label: '#[allow(...)]', code: true, hint: 'Remove the attribute and fix the lint warning.' },
+      { rule: 'suppress/lint', re: /#\s*\[\s*expect\s*\(|#\s*\[\s*cfg_attr\s*\(.*\bexpect\s*\(/, label: '#[expect(...)]', code: true, hint: 'Remove the attribute and fix the lint warning.' },
+      {
+        rule: 'suppress/coverage',
+        re: /#!?\s*\[\s*(?:coverage\s*\(\s*off\s*\)|no_coverage\b|cfg_attr\s*\(.*\bcoverage\s*\(\s*off\s*\)|cfg\s*\(\s*not\s*\(\s*tarpaulin_include\s*\)\s*\)|tarpaulin\s*::\s*skip\b)/,
+        label: 'coverage(off)',
+        code: true,
+        hint: 'Test the code instead of hiding it from coverage.',
+      },
+      { rule: 'suppress/coverage', re: /\bgrcov[-_]excl[-_](?:start|line|br[-_]start|br[-_]line)\b/i, label: 'grcov-excl', hint: 'Test the code instead of hiding it from coverage.' },
+    ],
+  },
+  {
+    id: 'cpp',
+    name: 'C and C++',
+    extensions: /\.(c|cc|cpp|cxx|h|hh|hpp|hxx)$/,
+    testGlobs: [
+      '**/*_test.{c,cc,cpp,cxx}',
+      '**/*_unittest.{cc,cpp}',
+      '**/*Test.{cc,cpp}',
+      '**/*Tests.{cc,cpp}',
+      '**/test_*.{c,cc,cpp}',
+      '**/test/**/*.{c,cc,cpp,cxx,h,hh,hpp}',
+      '**/tests/**/*.{c,cc,cpp,cxx,h,hh,hpp}',
+    ],
+    analyze: analyzeCppTestFile,
+    subjectsOf: cppSubjects,
+    suppressions: [
+      { rule: 'suppress/lint', re: /\bNOLINTBEGIN\b/, label: '// NOLINTBEGIN (a whole region)', hint: 'Remove the directive and fix what clang-tidy reports.' },
+      { rule: 'suppress/lint', re: /\bNOLINTNEXTLINE\b/, label: '// NOLINTNEXTLINE', hint: 'Remove the directive and fix what clang-tidy reports.' },
+      { rule: 'suppress/lint', re: /\bNOLINT\b/, label: '// NOLINT', hint: 'Remove the directive and fix what clang-tidy reports.' },
+      { rule: 'suppress/lint', re: /\bcppcheck-suppress\b/, label: '// cppcheck-suppress', hint: 'Remove the suppression and fix what cppcheck reports.' },
+      { rule: 'suppress/type-check', re: /^\s*#\s*pragma\s+(?:GCC|clang)\s+diagnostic\s+ignored\b|_Pragma\s*\(\s*"\s*(?:GCC|clang)\s+diagnostic\s+ignored/, label: '#pragma diagnostic ignored', hint: 'Remove the pragma and fix the compiler warning.' },
+      { rule: 'suppress/type-check', re: /^\s*#\s*pragma\s+warning\s*\(\s*(?:disable\b|push\s*,\s*0\s*\))|__pragma\s*\(\s*warning\s*\(\s*disable\b/, label: '#pragma warning(disable)', hint: 'Remove the pragma and fix the compiler warning.' },
+      { rule: 'suppress/type-check', re: /^\s*#\s*pragma\s+(?:GCC|clang)\s+system_header\b/, label: '#pragma system_header (every warning in the file)', hint: 'Remove the pragma and fix the compiler warnings in the file.' },
+      {
+        rule: 'suppress/coverage',
+        re: /\b(?:LCOV_EXCL_(?:LINE|START|BR_LINE|BR_START|EXCEPTION_BR_LINE)|GCOVR_EXCL_(?:LINE|START|BR_LINE|BR_START|FUNCTION|BR_SOURCE))\b/,
+        label: 'LCOV_EXCL / GCOVR_EXCL',
+        hint: 'Test the code instead of hiding it from coverage.',
+      },
     ],
   },
 ];
