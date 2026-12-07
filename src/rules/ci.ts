@@ -26,6 +26,8 @@ interface Job {
   usesWorkflow: string;
   /** What decides whether the job runs and fails the build: its `if`, `continue-on-error` and `needs`. */
   gate: string;
+  /** Where and how its steps run: runner, container, services, env, strategy, defaults, timeout, and the workflow's env and defaults. */
+  context: string;
   needs: string[];
 }
 
@@ -53,6 +55,7 @@ function parseWorkflow(text: string | null): Workflow | null {
   else if (Array.isArray(on)) on.forEach((t) => typeof t === 'string' && triggers.add(t));
   else Object.keys(asRecord(on)).forEach((t) => triggers.add(t));
   const jobs = new Map<string, Job>();
+  const wfContext = [root.env ?? null, root.defaults ?? null];
   for (const [id, raw] of Object.entries(asRecord(root.jobs))) {
     const j = asRecord(raw);
     const jobRun = asRecord(asRecord(j.defaults).run);
@@ -71,7 +74,8 @@ function parseWorkflow(text: string | null): Workflow | null {
     });
     const needs = (Array.isArray(j.needs) ? j.needs : [j.needs]).filter((n): n is string => typeof n === 'string');
     const gate = JSON.stringify([j.if ?? null, j['continue-on-error'] ?? null, [...needs].sort()]);
-    jobs.set(id, { id, name: typeof j.name === 'string' ? j.name : id, steps, if: j.if, continueOnError: j['continue-on-error'], usesWorkflow: typeof j.uses === 'string' ? j.uses : '', gate, needs });
+    const context = JSON.stringify([wfContext, j['runs-on'] ?? null, j.container ?? null, j.services ?? null, j.env ?? null, j.strategy ?? null, j.defaults ?? null, j['timeout-minutes'] ?? null, j.environment ?? null]);
+    jobs.set(id, { id, name: typeof j.name === 'string' ? j.name : id, steps, if: j.if, continueOnError: j['continue-on-error'], usesWorkflow: typeof j.uses === 'string' ? j.uses : '', gate, context, needs });
   }
   return { triggers, jobs };
 }
@@ -143,11 +147,15 @@ function checkWorkflow(f: FileChange, out: Draft[], movedTo?: string) {
   // A job renamed with its checks intact (`test` → `test-old-go`) is compared under its new name.
   const runsOf = (j: Job) => new Set(j.steps.filter(isCheck).map((st) => st.check));
   // Checks that provably still run and still fail the build. A step counts only when the very same
-  // step (check, `if` and `continue-on-error`) sat in a job gated the same way before this change, and
-  // is live: so a step added, re-gated or re-shelled in this change never stands in for one removed,
+  // step (check, `if` and `continue-on-error`), after the very same steps, sat in a job gated and set
+  // up the same way before this change, and is live: so a step added, re-gated, re-shelled, moved
+  // to another runner or environment, or preceded by a new step never stands in for one removed,
   // nor does one in a job that now waits on a job whose gate changed.
   const live = (x: { if: unknown; continueOnError: unknown }) => !falsy(x.if) && !truthy(x.continueOnError);
-  const full = (j: Job, st: Step) => JSON.stringify([j.gate, st.check, st.if ?? null, st.continueOnError ?? null]);
+  // A step together with everything that decides how it runs: its job's gate and context, and every
+  // step before it in order, so a step added in front of it (`rm -rf test`) makes it unproven.
+  const one = (st: Step) => [st.check, st.if ?? null, st.continueOnError ?? null];
+  const full = (j: Job, st: Step) => JSON.stringify([j.gate, j.context, j.steps.slice(0, j.steps.indexOf(st)).map(one), one(st)]);
   const before_ = new Set([...before.jobs.values()].flatMap((j) => j.steps.map((st) => full(j, st))));
   const steadyGate = (id: string) => {
     const b = before.jobs.get(id);

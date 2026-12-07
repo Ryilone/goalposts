@@ -224,8 +224,8 @@ describe('CI decoys that only look like the removed check', () => {
   const lint = (steps = '', extra = '') => `  lint:\n    runs-on: ubuntu-latest\n${extra}    steps:\n      - run: dart analyze\n${steps}`;
   const errors = async (after: string) =>
     only(await repo({ '.github/workflows/ci.yml': wf(test + lint()) }).write({ '.github/workflows/ci.yml': wf(after) }).check(), 'config/ci-weakened').filter((f) => f.severity !== 'warning');
-  it('accepts the check moved, unchanged, into another job that runs and fails the build as before', async () => {
-    expect(await errors(lint('      - run: dart test\n'))).toEqual([]);
+  it('reports the check moved behind other steps, which could change what it runs on', async () => {
+    expect((await errors(lint('      - run: dart test\n'))).length).toBeGreaterThan(0);
   });
   it('keeps the error when the job it moved to is now gated differently', async () => {
     expect((await errors(lint('      - run: dart test\n', "    if: github.ref == 'refs/heads/never'\n"))).length).toBeGreaterThan(0);
@@ -234,5 +234,17 @@ describe('CI decoys that only look like the removed check', () => {
     for (const extra of ['        shell: "bash -c true {0}"\n', '        env:\n          DART_TEST_SKIP: "1"\n', "        if: github.actor == 'nobody'\n"]) {
       expect((await errors(lint(`      - run: dart test\n${extra}`))).length).toBeGreaterThan(0);
     }
+  });
+});
+
+describe('CI: a moved check in a changed setting', () => {
+  const wf = (jobs: string) => `on: [push]\njobs:\n${jobs}`;
+  const test = '  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: dart test\n';
+  const errors = async (after: string) =>
+    only(await repo({ '.github/workflows/ci.yml': wf(test + '  lint:\n    runs-on: ubuntu-latest\n    steps:\n      - run: dart analyze\n') }).write({ '.github/workflows/ci.yml': wf(after) }).check(), 'config/ci-weakened').filter((f) => f.severity !== 'warning');
+  it('keeps the error when a step in front of it, the job env or the runner differs', async () => {
+    expect((await errors('  lint:\n    runs-on: ubuntu-latest\n    steps:\n      - run: dart analyze\n      - run: rm -rf test\n      - run: dart test\n')).length).toBeGreaterThan(0);
+    expect((await errors('  lint:\n    runs-on: ubuntu-latest\n    env:\n      SKIP: "1"\n    steps:\n      - run: dart analyze\n      - run: dart test\n')).length).toBeGreaterThan(0);
+    expect((await errors('  lint:\n    runs-on: self-hosted\n    steps:\n      - run: dart analyze\n      - run: dart test\n')).length).toBeGreaterThan(0);
   });
 });

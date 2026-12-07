@@ -410,3 +410,13 @@ describe('clang-tidy glob matching', () => {
     expect(Date.now() - t).toBeLessThan(1000);
   });
 });
+
+describe('cpp: a test merged into another', () => {
+  it('is not a removed test when its checks moved into an existing test', async () => {
+    const before = `#include <gtest/gtest.h>\nTEST(chrono_test, sub_seconds) {\n  EXPECT_EQ(f(1), "1");\n}\nTEST(chrono_test, custom_period) {\n  EXPECT_EQ(f(2), "01.5");\n  EXPECT_EQ(f(3), "58.5");\n}\n`;
+    const after = `#include <gtest/gtest.h>\nTEST(chrono_test, sub_seconds) {\n  EXPECT_EQ(f(1), "1");\n  EXPECT_EQ(f(2), "01.5");\n  EXPECT_EQ(f(3), "58.5");\n}\n`;
+    expect(rules(await repo({ 'test/chrono-test.cc': before }).write({ 'test/chrono-test.cc': after }).check())).toEqual([]);
+    const lost = after.replace('  EXPECT_EQ(f(3), "58.5");\n', '');
+    expect(rules(await repo({ 'test/chrono-test.cc': before }).write({ 'test/chrono-test.cc': lost }).check())).toEqual(['tests/removed-test']);
+  });
+});

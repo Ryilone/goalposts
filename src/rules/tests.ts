@@ -613,9 +613,20 @@ export const testRules: RuleGroup = {
       if (after === 'unreadable' && (f.status === 'added' || (before !== null && before !== 'unreadable'))) unreadable.add(f);
       const m: Models = { before: before === 'unreadable' ? null : before, after: after === 'unreadable' ? null : after };
       models.set(f, m);
-      const old = new Set((m.before?.tests ?? []).map((t) => t.key));
+      const old = new Map((m.before?.tests ?? []).map((t) => [t.key, t]));
       for (const t of m.after?.tests ?? []) {
-        if (old.has(t.key)) continue;
+        const was = old.get(t.key);
+        if (was) {
+          // Checks added to a test that was already there: a test merged into it brought them along.
+          const had = new Map<string, number>();
+          for (const x of was.assertions) had.set(sig(x), (had.get(sig(x)) ?? 0) + 1);
+          for (const x of t.assertions) {
+            const n = had.get(sig(x)) ?? 0;
+            if (n > 0) had.set(sig(x), n - 1);
+            else news.sigs.add(sig(x));
+          }
+          continue;
+        }
         news.bodies.add(t.bodyHash);
         for (const a of t.assertions) news.sigs.add(sig(a));
         news.byName.set(t.name, [...(news.byName.get(t.name) ?? []), totalStrength(t)]);
