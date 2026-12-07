@@ -1,4 +1,6 @@
 import { goConfig } from './goConfig.js';
+import { rubyConfig } from './rubyConfig.js';
+import { elixirConfig } from './elixirConfig.js';
 import type { Draft, RuleContext } from './types.js';
 
 /**
@@ -12,7 +14,7 @@ export interface ConfigReader {
   findings(ctx: RuleContext): Draft[];
 }
 
-export const LANGUAGE_CONFIGS: ConfigReader[] = [goConfig];
+export const LANGUAGE_CONFIGS: ConfigReader[] = [goConfig, rubyConfig, elixirConfig];
 
 export function isLanguageConfig(path: string): boolean {
   return LANGUAGE_CONFIGS.some((c) => c.isConfig(path));

@@ -56,10 +56,13 @@ function stripStrings(line: string): string {
   return parts.join('');
 }
 
-function count(text: string | null, p: Pattern): number {
+function count(text: string | null, p: Pattern, before: string | null): number {
   if (!text) return 0;
   let n = 0;
-  for (const line of text.split('\n')) if (p.re.test(p.code ? stripStrings(line) : line)) n++;
+  const lines = text.split('\n');
+  lines.forEach((line, i) => {
+    if (p.re.test(p.code ? stripStrings(line) : line) && (!p.when || p.when(lines, i, before))) n++;
+  });
   return n;
 }
 
@@ -84,11 +87,12 @@ function checkFile(f: FileChange, out: Draft[], isTest: boolean) {
     // In a test, @ts-expect-error checks that a type error exists, which is a test of the types.
     if (isTest && p.notInTests) continue;
     // Only count suppressions that are new, not ones that moved.
-    if (count(f.after, p) <= count(f.before, p)) continue;
+    if (count(f.after, p, f.before) <= count(f.before, p, f.before)) continue;
     for (const n of f.addedLines) {
       const line = lines[n - 1];
       if (line === undefined) continue;
       if (!p.re.test(p.code ? stripStrings(line) : line)) continue;
+      if (p.when && !p.when(lines, n - 1, f.before)) continue;
       const lineKey = `${p.rule}:${n}`;
       if (seenLines.has(lineKey)) continue;
       seenLines.add(lineKey);
