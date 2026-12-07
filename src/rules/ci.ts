@@ -91,7 +91,7 @@ const RUN_WEAKENERS: Array<[RegExp, string]> = [
   [/-DskipTests\b|-Dmaven\.test\.skip=true\b|-DskipITs\b/, '-DskipTests'],
   [/-Dmaven\.test\.failure\.ignore=true\b|-Dtest\.failure\.ignore\b/, 'ignore test failures'],
   [/(^|\s)(-x|--exclude-task)\s+[\w:]*(test|Test|check|lint|detekt|ktlint)\b/, '-x test'],
-  [/\bgo\s+test\b[^\n]*\s-skip\b|\bcargo\s+(test|nextest)\b[^\n]*\s--skip\b/, 'skipped tests'],
+  [/\bgo\s+test\b[^\n]*\s-skip\b|\bcargo\s+(test|nextest)\b[^\n]*\s--skip\b|\bxcodebuild\b[^\n]*\s-skip-testing:|\bswift\s+test\b[^\n]*\s--skip\b|\bmix\s+test\b[^\n]*\s--exclude\b|\b(?:dart|flutter)\s+test\b[^\n]*\s(?:-x|--exclude-tags)\b/, 'skipped tests'],
   [/\bdotnet\s+test\b[^\n]*--filter\b|\brspec\b[^\n]*--tag\s+~|\bphpunit\b[^\n]*--exclude-group\b|\bpytest\b[^\n]*\s(-k\s+["']?not\b|--deselect\b)/, 'filtered tests'],
 ];
 

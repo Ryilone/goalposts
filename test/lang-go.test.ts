@@ -237,6 +237,10 @@ describe('CI runs in other ecosystems', () => {
       ['go test ./...', 'go test ./... -skip TestSlow'],
       ['cargo test', 'cargo test -- --skip slow'],
       ['dotnet test', 'dotnet test --filter Category!=Slow'],
+      ['xcodebuild test -scheme App', 'xcodebuild test -scheme App -skip-testing:AppTests/SlowTests'],
+      ['swift test', 'swift test --skip SlowTests'],
+      ['mix test', 'mix test --exclude slow'],
+      ['flutter test', 'flutter test --exclude-tags golden'],
     ]) {
       const report = await repo({ [wf]: flow(before!) }).write({ [wf]: flow(after!) }).check();
       expect([after, rules(report)]).toEqual([after, ['config/ci-weakened']]);
