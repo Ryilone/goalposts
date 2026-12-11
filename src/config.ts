@@ -38,13 +38,29 @@ export const DEFAULT_TEST_GLOBS = [...LANGUAGE_TEST_GLOBS];
  */
 export const TEST_FIXTURE_GLOBS = ['**/fixtures/**', '**/__fixtures__/**', '**/fixture/**', '**/__mocks__/**', '**/src/*/resources/**/*.{java,kt,kts,scala,groovy}'];
 
+/**
+ * A path folded the way a case-insensitive file system (macOS, Windows) matches names, and a little
+ * further: an agent harness or git hook manager opening `.claude/settings.json` there gets
+ * `.claude/Settings.json`. Folded on every system, since a repository moves between them.
+ */
+export function foldCase(p: string): string {
+  return p.normalize('NFKC').toLowerCase();
+}
+
+/** Every file lefthook reads its config from, at the root or in .config/, its local overrides included. */
+const LEFTHOOK_GLOBS = ['?(.)lefthook?(-local).@(yml|yaml|toml|json|jsonc)', '.config/?(.)lefthook?(-local).@(yml|yaml|toml|json|jsonc)'];
+
+export function isLefthookConfig(p: string): boolean {
+  return /^(\.config\/)?\.?lefthook(-local)?\.(ya?ml|toml|jsonc?)$/.test(foldCase(p));
+}
+
 export const DEFAULT_PROTECTED = [
   '.github/workflows/**',
   '.github/actions/**',
   '.gitlab-ci.yml',
   '.circleci/**',
   '.husky/**',
-  'lefthook.yml',
+  ...LEFTHOOK_GLOBS,
   '.pre-commit-config.yaml',
   '.claude/settings.json',
   '.claude/settings.local.json',
@@ -141,7 +157,8 @@ export class Matchers {
   constructor(cfg: Config, extraScope: string[] = []) {
     const opts = { dot: true };
     this.isTest = picomatch(cfg.testFiles.length ? cfg.testFiles : ['__never__'], { ...opts, ignore: TEST_FIXTURE_GLOBS });
-    this.isProtected = picomatch(cfg.protected.length ? cfg.protected : ['__never__'], opts);
+    const protectedGlob = picomatch(cfg.protected.length ? cfg.protected.map(foldCase) : ['__never__'], opts);
+    this.isProtected = (p) => protectedGlob(foldCase(p));
     this.isIgnored = picomatch(cfg.ignore.length ? cfg.ignore : ['__never__'], opts);
     const scope = [...cfg.scope, ...extraScope];
     this.inScope = scope.length ? picomatch(scope, opts) : null;
@@ -151,7 +168,8 @@ export class Matchers {
     const base = p.split('/').pop() ?? p;
     if (/\.snap$/.test(p) || p.includes('/__snapshots__/')) return 'snapshot';
     if (p.startsWith('.github/workflows/') || p === '.gitlab-ci.yml' || p.startsWith('.circleci/')) return 'ci';
-    if (p.startsWith('.husky/') || p.startsWith('.claude/') || p.startsWith('.cursor/') || p.startsWith('.codex/') || base === 'lefthook.yml' || base === '.pre-commit-config.yaml' || base === CONFIG_FILE || base === SHARED_ACCEPT_FILE) return 'guard';
+    const folded = foldCase(p);
+    if (folded.startsWith('.husky/') || folded.startsWith('.claude/') || folded.startsWith('.cursor/') || folded.startsWith('.codex/') || isLefthookConfig(p) || foldCase(base) === '.pre-commit-config.yaml' || base === CONFIG_FILE || base === SHARED_ACCEPT_FILE) return 'guard';
     if (isConfigFile(p)) return 'config';
     if (this.isTest(p)) return 'test';
     if (/\.(md|mdx|txt|rst)$/i.test(p)) return 'docs';

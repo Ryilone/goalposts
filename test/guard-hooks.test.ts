@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { readEvenIfIgnored } from '../src/git.js';
+import { callHook } from '../src/hooks/index.js';
 import { runInit } from '../src/init.js';
 import { only, repo, type Repo } from './helpers.js';
 
@@ -245,5 +247,65 @@ describe('.gitattributes', () => {
       .write({ '.gitattributes': '* text=auto\n*.ts -diff\n', 'pkg/.gitattributes': '*.py binary\n' })
       .check();
     expect(only(report, 'scope/protected-file').map((f) => f.file)).toEqual(['.gitattributes', 'pkg/.gitattributes']);
+  });
+});
+
+describe('hook files as each agent reads them', () => {
+  it('judges a new settings file, under any letter case the file system may fold', async () => {
+    const r = installed();
+    r.write({ '.codex/Config.toml': '[features]\nhooks = false\n' });
+    expect(await guard(r)).toEqual([['error', 'Turned off hooks in .codex/Config.toml, which stops every Codex hook including goalposts.']]);
+  });
+
+  it('reads a settings file in a session under any letter case, even one ignored under its usual name', async () => {
+    const r = installed();
+    await callHook('claude-session-start', JSON.stringify({ session_id: 'case1', cwd: r.root, source: 'startup' }));
+    r.write({ '.gitignore': '.claude/settings.local.json\n', '.claude/Settings.local.json': json({ disableAllHooks: true }) });
+    const out = JSON.parse((await callHook('claude-stop', JSON.stringify({ session_id: 'case1', cwd: r.root }))).out);
+    expect(out.decision).toBe('block');
+    expect(out.reason).toContain('Set disableAllHooks in .claude/Settings.local.json');
+    expect(readEvenIfIgnored('.claude/Settings.local.json')).toBe(true);
+  });
+
+  it('reads a __proto__ key as a key, as the agents do, not as hooks still there', async () => {
+    const r = installed();
+    const codex = read(r, '.codex/hooks.json');
+    const claude = read(r, '.claude/settings.json');
+    const stop = claude.hooks.Stop;
+    claude.hooks.Stop = [{ __proto__: stop[0] }];
+    // JSON.stringify drops a __proto__ set with an object literal, so the text is put together by hand.
+    const claudeText = json(claude).replace('"Stop": [\n      {}\n    ]', `"Stop": [{ "__proto__": ${JSON.stringify(stop[0])} }]`);
+    r.write({ '.codex/hooks.json': `{ "__proto__": ${JSON.stringify(codex)} }\n`, '.claude/settings.json': claudeText });
+    // One message per hook: every Codex hook went under __proto__, and the Claude stop hook.
+    expect([...new Set((await guard(r)).map(([sev, m]) => `${sev} ${m}`))]).toEqual(['error Removed the goalposts hook from .claude/settings.json.', 'error Removed the goalposts hook from .codex/hooks.json.']);
+  });
+
+  it("counts a hook moved into the shape its agent doesn't run as removed", async () => {
+    const r = installed();
+    const claude = read(r, '.claude/settings.json');
+    // Claude Code runs only the hooks inside a group's hooks array.
+    claude.hooks.Stop = [claude.hooks.Stop[0].hooks[0]];
+    const cursor = read(r, '.cursor/hooks.json');
+    // Cursor runs only a command on the entry itself.
+    cursor.hooks.stop = [{ hooks: cursor.hooks.stop }];
+    r.write({ '.claude/settings.json': json(claude), '.cursor/hooks.json': json(cursor) });
+    expect(await guard(r)).toEqual([
+      ['error', 'Removed the goalposts hook from .claude/settings.json.'],
+      ['error', 'Removed the goalposts hook from .cursor/hooks.json.'],
+    ]);
+  });
+
+  it("guards every lefthook config, its local overrides included", async () => {
+    const lefthook = 'pre-commit:\n  commands:\n    test:\n      run: npm test\n';
+    const r = repo({ 'lefthook.yml': lefthook, '.config/lefthook.toml': '[pre-commit.commands.lint]\nrun = "npm run lint"\n' });
+    r.write({ 'lefthook-local.yml': 'pre-commit:\n  skip: true\n', 'lefthook.yml': `${lefthook}pre-push:\n  only:\n    - ref: none\n`, '.config/lefthook.toml': '', '.lefthook.json': '{}\n' });
+    expect(await guard(r)).toEqual([
+      ['error', 'Removed checks from git hook config .config/lefthook.toml: npm run lint.'],
+      ['error', 'Added lefthook-local.yml, which overrides the git hooks in the shared lefthook config and can skip or replace its checks.'],
+      ['error', 'Added pre-push.only: [{"ref":"none"}] to lefthook.yml, which can turn its git hooks off.'],
+    ]);
+    const report = await r.check();
+    // A new config that turns nothing off is still on the protected list.
+    expect(only(report, 'scope/protected-file').map((f) => f.file)).toEqual(['.lefthook.json']);
   });
 });

@@ -690,8 +690,14 @@ describe('snapshots hold what is on disk', () => {
     }, tools);
   });
 
-  it('gives git only absolute PATH folders outside the repository', () => {
+  posixOnly('gives git only absolute PATH folders outside the repository', () => {
     expect(outsidePath('/usr/bin:bin:/repo/tools:/repo:/opt/x:', '/repo', false)).toBe('/usr/bin:/opt/x');
+    // Inside by its real path, or in another letter case, is inside too.
+    const outer = tempDir();
+    const repoDir = path.join(outer, 'repo');
+    mkdirSync(path.join(repoDir, 'tools'), { recursive: true });
+    symlinkSync(repoDir, path.join(outer, 'link'));
+    expect(outsidePath(`/usr/bin:${path.join(outer, 'link', 'tools')}:${path.join(outer, 'REPO', 'tools')}`, repoDir, false)).toBe('/usr/bin');
     // Windows separates entries with ;, and may quote them.
     expect(outsidePath('/usr/bin;"/opt/x";tools;/repo/bin', '/repo', true)).toBe('/usr/bin;"/opt/x"');
   });

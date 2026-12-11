@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { accessSync, appendFileSync, constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync, statSync, utimesSync } from 'node:fs';
 import path from 'node:path';
 import picomatch from 'picomatch';
-import { DEFAULT_PROTECTED, isConfigFile } from './config.js';
+import { DEFAULT_PROTECTED, foldCase, isConfigFile } from './config.js';
 import { canonicalPath, isWithin, trustedDir } from './store.js';
 
 export class GitError extends Error {}
@@ -46,10 +46,22 @@ export function gitPath(): string {
 }
 
 /** The first git on searchPath in an absolute folder outside cwd, or null. */
+/**
+ * Whether a PATH folder is in the repository: by its path as written or by where links in it lead,
+ * in any letter case, since the file system may fold it. Dropping a folder too many only means a
+ * program isn't looked for there.
+ */
+function inRepository(cwd: string, dir: string): boolean {
+  return [
+    [cwd, dir],
+    [canonicalPath(cwd), canonicalPath(dir)],
+  ].some(([a, b]) => isWithin(foldCase(a!), foldCase(b!)));
+}
+
 export function findGit(searchPath: string, cwd: string, win: boolean): string | null {
   for (const entry of searchPath.split(win ? ';' : ':')) {
     const dir = entry.replace(/^"(.*)"$/, '$1');
-    if (!dir || !path.isAbsolute(dir) || isWithin(cwd, dir)) continue;
+    if (!dir || !path.isAbsolute(dir) || inRepository(cwd, dir)) continue;
     const exe = path.join(dir, win ? 'git.exe' : 'git');
     try {
       if (!statSync(exe).isFile()) continue;
@@ -127,15 +139,21 @@ interface GitOptions {
  * tree, where a relative entry would find a program the agent put there.
  */
 export function outsidePath(searchPath: string, cwd: string, win: boolean): string {
+  const key = `${win}\0${cwd}\0${searchPath}`;
+  const known = outsidePaths.get(key);
+  if (known !== undefined) return known;
   const sep = win ? ';' : ':';
-  return searchPath
+  const out = searchPath
     .split(sep)
     .filter((entry) => {
       const dir = entry.replace(/^"(.*)"$/, '$1');
-      return dir.length > 0 && path.isAbsolute(dir) && !isWithin(cwd, dir);
+      return dir.length > 0 && path.isAbsolute(dir) && !inRepository(cwd, dir);
     })
     .join(sep);
+  outsidePaths.set(key, out);
+  return out;
 }
+const outsidePaths = new Map<string, string>();
 
 function spawnArgs(cwd: string, args: string[], opts: GitOptions) {
   const env: NodeJS.ProcessEnv = { ...process.env, ...SAFE_ENV };
@@ -551,7 +569,9 @@ const isProtectedByDefault = picomatch(DEFAULT_PROTECTED, { dot: true });
 
 /** Ignored files a test, lint or type-check tool reads anyway. */
 export function readEvenIfIgnored(p: string): boolean {
-  return /(^|\/)conftest\.py$/.test(p) || isConfigFile(p) || isProtectedByDefault(p);
+  // Folded, as the tools open them: an ignored `.claude/Settings.local.json` is the settings file on macOS.
+  const f = foldCase(p);
+  return /(^|\/)conftest\.py$/.test(f) || isConfigFile(f) || isProtectedByDefault(f);
 }
 
 interface IndexEntry {
