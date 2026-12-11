@@ -8,9 +8,9 @@ import { describe, expect, it } from 'vitest';
 import { buildChangeSet } from '../src/changeset.js';
 import { splitPatch } from '../src/diff.js';
 import { runChecks } from '../src/engine.js';
-import { diffPatch, git, readBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, UntrustedRepoError } from '../src/git.js';
+import { diffPatch, findGit, git, gitPath, readBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, UntrustedRepoError } from '../src/git.js';
 import { resolveSelection } from '../src/selection.js';
-import { only, repo, rules, type Repo } from './helpers.js';
+import { only, repo, rules, tempDir, type Repo } from './helpers.js';
 
 /**
  * The agent can write the working tree and everything in .git: the index, the config, hooks,
@@ -80,6 +80,22 @@ describe('paths are never patterns', () => {
 });
 
 describe('git runs nothing from the repository', () => {
+  it('runs git by an absolute path that is not in the repository or in a relative PATH folder', () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const real = tempDir();
+    for (const dir of [path.join(r.root, 'bin'), real]) {
+      mkdirSync(dir, { recursive: true });
+      for (const name of ['git', 'git.exe']) writeFileSync(path.join(dir, name), '#!/bin/sh\n', { mode: 0o755 });
+    }
+    // On Windows a bare "git" is looked for in the folder it runs in, which is the repository.
+    for (const win of [false, true]) {
+      const sep = win ? ';' : ':';
+      expect(findGit(['bin', '', path.join(r.root, 'bin'), real].join(sep), r.root, win)).toBe(path.join(real, win ? 'git.exe' : 'git'));
+      expect(findGit(['bin', path.join(r.root, 'bin')].join(sep), r.root, win)).toBeNull();
+    }
+    expect(path.isAbsolute(gitPath())).toBe(true);
+  });
+
   it('never runs a planted fsmonitor command', async () => {
     const r = repo({ 'a.ts': '1\n' }).write({ 'a.ts': '2\n' });
     const marker = markerFor(r, 'fsmonitor');

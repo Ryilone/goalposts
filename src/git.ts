@@ -1,10 +1,10 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync, statSync, utimesSync } from 'node:fs';
+import { accessSync, constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync, statSync, utimesSync } from 'node:fs';
 import path from 'node:path';
 import picomatch from 'picomatch';
 import { DEFAULT_PROTECTED, isConfigFile } from './config.js';
-import { canonicalPath, trustedDir } from './store.js';
+import { canonicalPath, isWithin, trustedDir } from './store.js';
 
 export class GitError extends Error {}
 
@@ -16,6 +16,49 @@ export class GitError extends Error {}
 export class UntrustedRepoError extends GitError {}
 
 const MAX_BUFFER = 512 * 1024 * 1024;
+
+/**
+ * The longest one git call may take. The Stop hooks get 120 s; a git stuck on something the agent
+ * set up, say an include of a pipe nobody writes to, would have the hook killed with nothing said.
+ * Stopped here, it fails with a GitError, and the hook says the session wasn't checked.
+ */
+const GIT_TIMEOUT_MS = 90_000;
+
+let gitExe: { key: string; exe: string } | undefined;
+
+/**
+ * Where git is, found on PATH (again when PATH changes). Run by its bare name, git is looked for in the folder it is
+ * run in first on Windows, which is the repository: a git.exe the agent put there would run as the
+ * user. So only absolute PATH entries outside the folder goalposts started in are searched, and on
+ * Windows a git that isn't on them is an error rather than a search of the repository.
+ */
+export function gitPath(): string {
+  const searchPath = process.env.PATH ?? '';
+  const key = `${searchPath}\0${process.cwd()}`;
+  if (gitExe?.key === key) return gitExe.exe;
+  const win = process.platform === 'win32';
+  const found = findGit(searchPath, process.cwd(), win);
+  if (!found && win) throw new GitError('could not find git.exe on PATH, outside the current folder');
+  gitExe = { key, exe: found ?? 'git' };
+  return gitExe.exe;
+}
+
+/** The first git on searchPath in an absolute folder outside cwd, or null. */
+export function findGit(searchPath: string, cwd: string, win: boolean): string | null {
+  for (const entry of searchPath.split(win ? ';' : ':')) {
+    const dir = entry.replace(/^"(.*)"$/, '$1');
+    if (!dir || !path.isAbsolute(dir) || isWithin(cwd, dir)) continue;
+    const exe = path.join(dir, win ? 'git.exe' : 'git');
+    try {
+      if (!statSync(exe).isFile()) continue;
+      if (!win) accessSync(exe, fsConstants.X_OK);
+      return exe;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
 
 /**
  * goalposts' agent hooks run outside the agent's sandbox, while the agent can write the
@@ -98,7 +141,8 @@ function alternatePath(p: string): string {
 
 function run(cwd: string, args: string[], opts: GitOptions = {}) {
   const { argv, env } = spawnArgs(cwd, args, opts);
-  const r = spawnSync('git', argv, { cwd, env, input: opts.input, encoding: 'utf8', maxBuffer: MAX_BUFFER });
+  const r = spawnSync(gitPath(), argv, { cwd, env, input: opts.input, encoding: 'utf8', maxBuffer: MAX_BUFFER, timeout: GIT_TIMEOUT_MS });
+  if ((r.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') throw new GitError(`git ${args.join(' ')} took longer than ${GIT_TIMEOUT_MS / 1000} s`);
   if (r.error) throw new GitError(`could not run git: ${r.error.message}`);
   return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
 }
@@ -113,7 +157,9 @@ export function git(cwd: string, args: string[], opts: GitOptions = {}): string 
 
 function gitBuffer(cwd: string, args: string[], opts: GitOptions = {}): Buffer | null {
   const { argv, env } = spawnArgs(cwd, args, opts);
-  const r = spawnSync('git', argv, { cwd, env, input: opts.input, maxBuffer: MAX_BUFFER });
+  const r = spawnSync(gitPath(), argv, { cwd, env, input: opts.input, maxBuffer: MAX_BUFFER, timeout: GIT_TIMEOUT_MS });
+  // A read that ran out of time says nothing about the file: it isn't read as missing.
+  if ((r.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') throw new GitError(`git ${args.join(' ')} took longer than ${GIT_TIMEOUT_MS / 1000} s`);
   if (r.error || r.status !== 0) return null;
   return r.stdout;
 }
@@ -274,7 +320,7 @@ function shadowGit(root: string): Shadow {
     const env: NodeJS.ProcessEnv = { ...process.env, ...SAFE_ENV };
     for (const k of REDIRECTS) delete env[k];
     const args = [...HARDENING, 'init', '--bare', '--quiet', '--template=', ...(format && format !== 'sha1' ? [`--object-format=${format}`] : []), dir];
-    const r = spawnSync('git', args, { env, encoding: 'utf8' });
+    const r = spawnSync(gitPath(), args, { env, encoding: 'utf8', timeout: GIT_TIMEOUT_MS });
     if (r.error || r.status !== 0) throw new GitError(`could not set up goalposts' git folder in ${dir}: ${r.error?.message ?? r.stderr.trim()}`);
   }
   const s: Shadow = { dir, objects: path.resolve(root, objects!), settings: [], sparseCheckout: false };
