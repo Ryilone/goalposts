@@ -43,7 +43,8 @@ function refFor(input: Partial<CodexInput>, fresh = false): SessionRef | null {
 
 export async function sessionStart(raw: string): Promise<string> {
   const input = parseJson<CodexInput>(raw);
-  const ref = refFor(input, input.source === 'startup' || input.source === 'clear');
+  // Only a new session looks its repository up; /clear starts over in the one recorded.
+  const ref = refFor(input, input.source === 'startup');
   if (!ref) return '';
   // Resumed, compacted and forked sessions keep their starting point; /clear starts over.
   const note = startSession(ref, { restart: input.source === 'clear' });

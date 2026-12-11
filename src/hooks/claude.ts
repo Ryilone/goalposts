@@ -42,7 +42,8 @@ function refFor(input: Partial<HookInput>, cursorHook: string, fresh = false): S
 
 export async function sessionStart(raw: string): Promise<string> {
   const input = parseJson<HookInput>(raw);
-  const ref = refFor(input, 'cursor-session-start', input.source === 'startup' || input.source === 'clear');
+  // Only a new session looks its repository up; /clear starts over in the one recorded.
+  const ref = refFor(input, 'cursor-session-start', input.source === 'startup');
   if (!ref) return '';
   // Keep the original starting point when a session is resumed or compacted.
   return startSession(ref, { restart: input.source === 'clear' });

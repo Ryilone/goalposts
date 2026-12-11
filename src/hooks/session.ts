@@ -100,7 +100,7 @@ export function findRoot(...dirs: Array<string | undefined>): string | null {
  * Resumed and compacted sessions keep the record.
  */
 export function sessionRoot(agent: string, id: string, hostDir: string | undefined, find: () => string | null, opts: { fresh?: boolean } = {}): string | null {
-  // A session that starts afresh (a new one, or /clear) starts in the repository found now, and startSession records it.
+  // A new session starts in the repository found now, and startSession records it.
   const recorded = hostDir && id !== 'default' && !opts.fresh ? recordedSessionRoot(agent, id, hostDir) : null;
   if (!recorded) return find();
   const { root, real } = recorded;
