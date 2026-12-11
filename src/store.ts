@@ -159,6 +159,12 @@ export function writeInside(base: string, rel: string, content: string, opts: { 
       if (opened.nlink > 1n) throw new UnsafePathError(`refusing to append to ${shown}: it is hard-linked to another file. Remove it and run the command again.`);
       foldersInPlace();
       if (!sameFile(lstatSync(file, { bigint: true }), opened)) throw moved();
+      // A folder swapped and swapped back around the open passes the checks above; on Linux the
+      // kernel says where the open file is. (Elsewhere closing that gap needs openat, which Node lacks.)
+      if (process.platform === 'linux') {
+        const where = readlinkSync(`/proc/self/fd/${fd}`);
+        if (!isWithin(canonicalPath(base), where)) throw moved();
+      }
       const bytes = Buffer.from(content);
       for (let off = 0; off < bytes.length; ) off += writeSync(fd, bytes, off);
     } finally {
@@ -338,6 +344,12 @@ export interface Session {
   rebuilt?: boolean;
   /** The working tree when the agent was last sent back, to tell whether it changed anything since. */
   lastBlockedTree?: string;
+  /**
+   * The last commit's tree when the session started, which goalposts' config and shared accepts are
+   * read from: the working tree's are the agent's to change, and an earlier session's uncommitted
+   * edit to them would otherwise set the rules for this one. Missing in records from before it.
+   */
+  policyTree?: string;
 }
 
 const safeId = (id: string) => id.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 100);

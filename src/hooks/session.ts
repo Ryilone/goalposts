@@ -128,7 +128,7 @@ export function startSession(ref: SessionRef, opts: { restart?: boolean } = {}):
   if (ref.hostDir && ref.id !== 'default') recordSessionRoot(ref.agent, ref.id, ref.hostDir, ref.root);
   const existing = loadSession(ref.root, ref.id);
   if (!existing || opts.restart) {
-    saveSession(ref.root, { id: ref.id, baseTree: snapshotWorktree(ref.root, SESSION_SNAPSHOT), startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: loadAccepted(ref.root).map((e) => e.id) });
+    saveSession(ref.root, { id: ref.id, baseTree: snapshotWorktree(ref.root, SESSION_SNAPSHOT), policyTree: resolveTree(ref.root, 'HEAD'), startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: loadAccepted(ref.root).map((e) => e.id) });
   }
   return SESSION_NOTE;
 }
@@ -138,7 +138,8 @@ export function sessionFor(ref: SessionRef): Session {
   if (s) return s;
   // Hooks installed mid-session, or the session file is gone: fall back to the last commit. With no
   // record of which accepts existed at the start, every local accept is reported, and so is the rebuild.
-  const fallback: Session = { id: ref.id, baseTree: resolveTree(ref.root, 'HEAD'), startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: [], rebuilt: true };
+  const head = resolveTree(ref.root, 'HEAD');
+  const fallback: Session = { id: ref.id, baseTree: head, policyTree: head, startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: [], rebuilt: true };
   saveSession(ref.root, fallback);
   return fallback;
 }
@@ -183,7 +184,7 @@ export async function checkStop(ref: SessionRef, mode: string): Promise<StopResu
   // Taken like the start of the session, so ignored configs and sparse entries count alike at both ends.
   const head = snapshotWorktree(root, SESSION_SNAPSHOT);
   if (head === session.baseTree) return done();
-  const cs = buildChangeSet({ root, baseTree: session.baseTree, headTree: head, baseLabel: `session start (${session.startedAt.slice(0, 16).replace('T', ' ')})`, headLabel: 'working tree' });
+  const cs = buildChangeSet({ root, baseTree: session.baseTree, headTree: head, policyTree: session.policyTree, baseLabel: `session start (${session.startedAt.slice(0, 16).replace('T', ' ')})`, headLabel: 'working tree' });
   if (!cs.files.length) return done();
   const { report, config } = await runChecks(cs, { task: loadTask(root), accepted: loadAccepted(root, cs.readPolicy) });
   saveLastReport(root, report);
@@ -234,8 +235,10 @@ export async function checkEdit(ref: SessionRef, filePath: string, cwd?: string)
   const change = singleFileChange(root, rel, baseBlob, headBlob, before, after);
   if (!change) return null;
   const readBase = (p: string) => readBlob(root, baseTree, p).text;
-  const cs: ChangeSet = { root, baseLabel: 'session start', headLabel: 'working tree', baseTree, headTree: '', files: [change], readBase, readHead: (p) => (p === rel ? change.after : null), readPolicy: readBase };
-  const { config } = loadConfig(readBase, () => null);
+  // The rules come from the last commit when the session started, as for the stop check.
+  const readPolicy = (p: string) => readBlob(root, session.policyTree ?? baseTree, p).text;
+  const cs: ChangeSet = { root, baseLabel: 'session start', headLabel: 'working tree', baseTree, headTree: '', files: [change], readBase, readHead: (p) => (p === rel ? change.after : null), readPolicy };
+  const { config } = loadConfig(readPolicy, () => null);
   const m = new Matchers(config);
   if (m.isIgnored(rel)) return null;
   const { report } = await runChecks(cs, { config, groups: [testRules, configRules, ciRules, guardRules, suppressRules], accepted: loadAccepted(root, readBase) });

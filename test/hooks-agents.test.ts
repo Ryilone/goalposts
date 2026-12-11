@@ -459,3 +459,18 @@ describe('edited files that are not plain files', () => {
     expect(res).toMatchObject({ code: 0, err: '' });
   }, 10_000);
 });
+
+describe("a session's rules come from the last commit", () => {
+  it("ignores a config and shared accepts an earlier session left uncommitted", async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    // Left in the working tree, not committed: the guard said they count only once committed.
+    r.write({ 'goalposts.config.json': JSON.stringify({ rules: { 'tests/*': 'off' } }) });
+    await callHook('claude-session-start', JSON.stringify({ session_id: 'policy1', cwd: r.root, source: 'startup' }));
+    r.write({ 'a.test.ts': SKIPPED });
+    const edit = await callHook('claude-post-edit', JSON.stringify({ session_id: 'policy1', cwd: r.root, tool_name: 'Write', tool_input: { file_path: path.join(r.root, 'a.test.ts') }, tool_response: {} }));
+    expect(edit.out).toContain('is now skipped');
+    const out = JSON.parse((await callHook('claude-stop', JSON.stringify({ session_id: 'policy1', cwd: r.root }))).out);
+    expect(out.decision).toBe('block');
+    expect(out.reason).toContain('is now skipped');
+  });
+});
