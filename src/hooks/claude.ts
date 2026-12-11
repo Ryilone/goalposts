@@ -30,11 +30,11 @@ interface HookInput {
  * the editor. The payload's cwd counts only when neither is a repository. Once a session's start is
  * recorded, under that folder, the repository it started in is the one (see sessionRoot).
  */
-function refFor(input: Partial<HookInput>, cursorHook: string): SessionRef | null {
+function refFor(input: Partial<HookInput>, cursorHook: string, fresh = false): SessionRef | null {
   const workspace = Array.isArray(input.workspace_roots) && typeof input.workspace_roots[0] === 'string' ? input.workspace_roots[0] : undefined;
   const hostDir = process.env.CLAUDE_PROJECT_DIR || workspace;
   const id = input.session_id || input.conversation_id || 'default';
-  const root = sessionRoot('claude-code', id, hostDir, () => findRoot(process.env.CLAUDE_PROJECT_DIR, workspace, input.cwd));
+  const root = sessionRoot('claude-code', id, hostDir, () => findRoot(process.env.CLAUDE_PROJECT_DIR, workspace, input.cwd), { fresh });
   if (!root) return null;
   if (isCursorInput(input) && hasCursorHook(root, cursorHook, id)) return null;
   return { root, id, agent: 'claude-code', hostDir };
@@ -42,7 +42,7 @@ function refFor(input: Partial<HookInput>, cursorHook: string): SessionRef | nul
 
 export async function sessionStart(raw: string): Promise<string> {
   const input = parseJson<HookInput>(raw);
-  const ref = refFor(input, 'cursor-session-start');
+  const ref = refFor(input, 'cursor-session-start', input.source === 'startup' || input.source === 'clear');
   if (!ref) return '';
   // Keep the original starting point when a session is resumed or compacted.
   return startSession(ref, { restart: input.source === 'clear' });

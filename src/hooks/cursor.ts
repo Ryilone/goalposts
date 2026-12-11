@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { readBlob } from '../git.js';
 import { isPinnedCli, parseHookCommand } from '../init.js';
-import { loadSession } from '../store.js';
+import { canonicalPath, loadSession } from '../store.js';
 import { checkEdit, checkStop, failureNote, findRoot, parseJson, sessionRoot, startSession, type SessionRef } from './session.js';
 
 /**
@@ -57,16 +57,31 @@ function rootFor(input: Partial<CursorInput>): string | null {
   return repos.find((r) => r === here) ?? repos[0] ?? findRoot(process.env.CURSOR_PROJECT_DIR, input.cwd) ?? null;
 }
 
-function refFor(input: Partial<CursorInput>): SessionRef | null {
+/**
+ * The workspace root a hook runs for, where the session's start is recorded: the one that holds the
+ * hook's folder (project hooks run from their project's root), else the first. Both come from
+ * Cursor, so in a workspace with several repositories each one's hooks keep their own record.
+ */
+function hostRoot(input: Partial<CursorInput>): string | undefined {
+  const roots = (Array.isArray(input.workspace_roots) ? input.workspace_roots : []).filter((r): r is string => typeof r === 'string' && r.length > 0);
+  const here = canonicalPath(process.cwd());
+  const holds = (r: string) => {
+    const c = canonicalPath(r);
+    return here === c || here.startsWith(c.endsWith(path.sep) ? c : c + path.sep);
+  };
+  return roots.find(holds) ?? roots[0] ?? process.env.CURSOR_PROJECT_DIR;
+}
+
+function refFor(input: Partial<CursorInput>, fresh = false): SessionRef | null {
   const id = input.conversation_id || input.session_id || 'default';
-  const workspace = Array.isArray(input.workspace_roots) && typeof input.workspace_roots[0] === 'string' ? input.workspace_roots[0] : undefined;
-  const hostDir = workspace || process.env.CURSOR_PROJECT_DIR;
-  const root = sessionRoot('cursor', id, hostDir, () => rootFor(input));
+  const hostDir = hostRoot(input);
+  const root = sessionRoot('cursor', id, hostDir, () => rootFor(input), { fresh });
   return root ? { root, id, agent: 'cursor', hostDir } : null;
 }
 
 export async function sessionStart(raw: string): Promise<string> {
-  const ref = refFor(parseJson<CursorInput>(raw));
+  // Cursor sends sessionStart once, when a conversation begins.
+  const ref = refFor(parseJson<CursorInput>(raw), true);
   if (!ref) return '';
   return JSON.stringify({ additional_context: startSession(ref) });
 }

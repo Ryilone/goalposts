@@ -34,16 +34,16 @@ interface CodexInput {
  * Code's, it does not follow the agent: each shell command names its own workdir, and a `cd` inside
  * one doesn't move the session.
  */
-function refFor(input: Partial<CodexInput>): SessionRef | null {
+function refFor(input: Partial<CodexInput>, fresh = false): SessionRef | null {
   const id = input.session_id || 'default';
   // The agent can still write in that folder: a repository it makes there isn't the session's (see sessionRoot).
-  const root = sessionRoot('codex', id, input.cwd, () => findRoot(input.cwd));
+  const root = sessionRoot('codex', id, input.cwd, () => findRoot(input.cwd), { fresh });
   return root ? { root, id, agent: 'codex', hostDir: input.cwd } : null;
 }
 
 export async function sessionStart(raw: string): Promise<string> {
   const input = parseJson<CodexInput>(raw);
-  const ref = refFor(input);
+  const ref = refFor(input, input.source === 'startup' || input.source === 'clear');
   if (!ref) return '';
   // Resumed, compacted and forked sessions keep their starting point; /clear starts over.
   const note = startSession(ref, { restart: input.source === 'clear' });

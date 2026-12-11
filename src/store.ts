@@ -346,25 +346,27 @@ export function loadSession(root: string, id: string): Session | null {
 /**
  * Where a session's repository was when it started, keyed on the agent, the session id and the
  * folder the agent's host gave the hook (the project folder, or the session's working folder). The
- * agent can't write the state folder or change that folder, so the record holds wherever it moves.
+ * agent can't write the state folder, and the key is the host's text as given, not where links in
+ * it lead now, so nothing the agent changes on disk makes a later hook miss the record.
  */
 function sessionRootFile(agent: string, id: string, hostDir: string): string {
-  const key = createHash('sha1').update(`${agent}\0${id}\0${canonicalPath(hostDir)}`).digest('hex').slice(0, 24);
+  const key = createHash('sha1').update(`${agent}\0${id}\0${path.resolve(hostDir)}`).digest('hex').slice(0, 24);
   return path.join(stateHome(), 'session-roots', `${key}.json`);
 }
 
 export function recordSessionRoot(agent: string, id: string, hostDir: string, root: string): void {
   try {
-    writeJson(sessionRootFile(agent, id, hostDir), { root });
+    writeJson(sessionRootFile(agent, id, hostDir), { root, real: canonicalPath(root) });
   } catch (e) {
     // From inside a sandbox: the hooks run outside it, so this is a manual run, which has no record to keep.
     if (!isReadOnlyError(e)) throw e;
   }
 }
 
-export function recordedSessionRoot(agent: string, id: string, hostDir: string): string | null {
-  const root = readJson<{ root?: unknown } | null>(sessionRootFile(agent, id, hostDir), null)?.root;
-  return typeof root === 'string' && root ? root : null;
+/** The repository a session started in, and the real path it had then. */
+export function recordedSessionRoot(agent: string, id: string, hostDir: string): { root: string; real: string } | null {
+  const r = readJson<{ root?: unknown; real?: unknown } | null>(sessionRootFile(agent, id, hostDir), null);
+  return typeof r?.root === 'string' && r.root && typeof r.real === 'string' && r.real ? { root: r.root, real: r.real } : null;
 }
 
 export function latestSession(root: string): Session | null {

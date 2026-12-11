@@ -376,6 +376,12 @@ describe('a session stays with the repository it started in', () => {
     gitIn(cwd, 'commit', '-q', '-m', 'decoy');
     const res = await codexHook('codex-stop', cwd, 'nest1', { turn_id: 't1', stop_hook_active: false, last_assistant_message: 'Done.' });
     expect(JSON.parse(res.out).decision).toBe('block');
+
+    // Compacting the conversation starts the session hook again: it keeps the repository it started in.
+    await codexHook('codex-session-start', cwd, 'nest1', { source: 'compact' });
+    const again = await codexHook('codex-stop', cwd, 'nest1', { turn_id: 't2', stop_hook_active: false, last_assistant_message: 'Done.' });
+    // Sent back once already, so this time the user hears of the weakened check.
+    expect(JSON.parse(again.out).systemMessage).toMatch(/sent back about a weakened check/);
   });
 
   it('tells the user when the agent breaks .git so that git finds no repository', async () => {

@@ -97,18 +97,22 @@ export function findRoot(...dirs: Array<string | undefined>): string | null {
  * When that repository can't be read now, or git finds another in its place, this throws, so the
  * stop hook tells the user the session wasn't checked instead of checking something else. Without
  * a record (hooks added mid-session, or no host folder or session id), `find` looks it up.
+ * Resumed and compacted sessions keep the record.
  */
-export function sessionRoot(agent: string, id: string, hostDir: string | undefined, find: () => string | null): string | null {
-  const recorded = hostDir && id !== 'default' ? recordedSessionRoot(agent, id, hostDir) : null;
+export function sessionRoot(agent: string, id: string, hostDir: string | undefined, find: () => string | null, opts: { fresh?: boolean } = {}): string | null {
+  // A session that starts afresh (a new one, or /clear) starts in the repository found now, and startSession records it.
+  const recorded = hostDir && id !== 'default' && !opts.fresh ? recordedSessionRoot(agent, id, hostDir) : null;
   if (!recorded) return find();
+  const { root, real } = recorded;
   let now: string;
   try {
-    now = repoRoot(recorded);
+    now = repoRoot(root);
   } catch (e) {
-    throw new UntrustedRepoError(`the repository this session started in, ${recorded}, can't be read now: ${(e as Error).message}`);
+    throw new UntrustedRepoError(`the repository this session started in, ${root}, can't be read now: ${(e as Error).message}`);
   }
-  if (canonicalPath(now) !== canonicalPath(recorded)) throw new UntrustedRepoError(`the repository this session started in, ${recorded}, isn't a repository of its own any more: git finds ${now} there.`);
-  return recorded;
+  // Against the real path it had at the start: a folder swapped for a link to another repository fails here.
+  if (canonicalPath(now) !== real) throw new UntrustedRepoError(`the repository this session started in, ${root}, isn't a repository of its own any more: git finds ${now} there.`);
+  return root;
 }
 
 export const SESSION_NOTE =
