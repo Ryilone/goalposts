@@ -79,21 +79,39 @@ function boundsFor(cwd: string): string[] {
 }
 
 export function findGit(searchPath: string, cwd: string | string[], win: boolean): string | null {
-  const bounds = Array.isArray(cwd) ? cwd : [cwd];
+  return findOnPath(win ? ['git.exe'] : ['git'], searchPath, Array.isArray(cwd) ? cwd : [cwd], win);
+}
+
+/**
+ * What a hook command naming a program bare would run: the first of `names` in an absolute PATH
+ * folder outside the repository at cwd and any around it. Null when there is none, so a name that
+ * resolves to nothing, or only to something the agent could have put there, is never trusted.
+ */
+export function findProgram(names: string[], cwd: string, searchPath = process.env.PATH ?? '', win = process.platform === 'win32'): string | null {
+  return findOnPath(names, searchPath, boundsFor(cwd), win);
+}
+
+function findOnPath(names: string[], searchPath: string, bounds: string[], win: boolean): string | null {
   for (const entry of searchPath.split(win ? ';' : ':')) {
     const dir = entry.replace(/^"(.*)"$/, '$1');
     if (!dir || !fullyQualified(dir, win) || inRepository(bounds, dir)) continue;
-    const exe = path.join(dir, win ? 'git.exe' : 'git');
-    try {
-      // A git outside reached by a link into the repository is the repository's.
-      if (!statSync(exe).isFile() || inRepository(bounds, exe)) continue;
-      if (!win) accessSync(exe, fsConstants.X_OK);
-      return exe;
-    } catch {
-      continue;
+    for (const name of names) {
+      const exe = path.join(dir, name);
+      if (isProgram(exe, bounds, win)) return exe;
     }
   }
   return null;
+}
+
+function isProgram(exe: string, bounds: string[], win: boolean): boolean {
+  try {
+    // A program outside reached by a link into the repository is the repository's.
+    if (!statSync(exe).isFile() || inRepository(bounds, exe)) return false;
+    if (!win) accessSync(exe, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

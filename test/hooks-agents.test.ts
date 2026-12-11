@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import * as claude from '../src/hooks/claude.js';
@@ -8,7 +8,7 @@ import * as cursor from '../src/hooks/cursor.js';
 import { callHook, HOOKS } from '../src/hooks/index.js';
 import { runInit } from '../src/init.js';
 import { addAccepted, loadLastReport, loadSession } from '../src/store.js';
-import { only, repo } from './helpers.js';
+import { only, repo, tempDir } from './helpers.js';
 
 const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
 const SKIPPED = TEST.replace("it('works'", "it.skip('works'");
@@ -123,15 +123,66 @@ describe('Cursor hooks', () => {
 describe('Claude Code hooks run by Cursor', () => {
   const cursorStop = (root: string) => JSON.stringify({ ...cursorCommon(root, 'stop'), status: 'completed', loop_count: 0 });
 
-  it('step aside when the repo also has the goalposts Cursor hooks', async () => {
+  /** A `goalposts` program in a folder outside the repository, put first on PATH for the test. */
+  function goalpostsOnPath(): void {
+    const bin = tempDir();
+    writeFileSync(path.join(bin, 'goalposts'), '#!/bin/sh\nexit 0\n');
+    chmodSync(path.join(bin, 'goalposts'), 0o755);
+    vi.stubEnv('PATH', `${bin}${path.delimiter}${process.env.PATH ?? ''}`);
+  }
+
+  it.skipIf(process.platform === 'win32')('step aside when the repo also has the goalposts Cursor hooks', async () => {
+    goalpostsOnPath();
+    try {
+      const r = repo({ 'a.test.ts': TEST });
+      runInit(r.root, { claude: true, cursor: true, command: 'goalposts' });
+      r.commit('hooks');
+      await cursor.sessionStart(JSON.stringify({ ...cursorCommon(r.root, 'sessionStart'), session_id: 'c1' }));
+      r.write({ 'a.test.ts': SKIPPED });
+      expect(await claude.stop(cursorStop(r.root))).toBe('');
+      // Claude Code itself is unaffected.
+      expect(JSON.parse(await claude.stop(JSON.stringify({ session_id: 'cc', cwd: r.root }))).decision).toBe('block');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('do not step aside for a bare goalposts command that runs nothing', async () => {
     const r = repo({ 'a.test.ts': TEST });
-    runInit(r.root, { claude: true, cursor: true, command: 'goalposts' });
-    r.commit('hooks');
-    await cursor.sessionStart(JSON.stringify({ ...cursorCommon(r.root, 'sessionStart'), session_id: 'c1' }));
-    r.write({ 'a.test.ts': SKIPPED });
-    expect(await claude.stop(cursorStop(r.root))).toBe('');
-    // Claude Code itself is unaffected.
-    expect(JSON.parse(await claude.stop(JSON.stringify({ session_id: 'cc', cwd: r.root }))).decision).toBe('block');
+    // The documented install: a devDependency, so `goalposts` is only in node_modules/.bin.
+    const bin = path.join(r.root, 'node_modules', '.bin');
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(path.join(bin, 'goalposts'), '#!/bin/sh\nexit 0\n');
+    chmodSync(path.join(bin, 'goalposts'), 0o755);
+    vi.stubEnv('PATH', `${bin}${path.delimiter}${process.env.PATH ?? ''}`);
+    try {
+      r.write({ '.cursor/hooks.json': JSON.stringify({ version: 1, hooks: { stop: [{ command: 'goalposts hook cursor-stop', timeout: 120, loop_limit: null }] } }) }).commit('hooks');
+      await cursor.sessionStart(JSON.stringify({ ...cursorCommon(r.root, 'sessionStart'), session_id: 'c1' }));
+      r.write({ 'a.test.ts': SKIPPED });
+      expect(JSON.parse(await claude.stop(cursorStop(r.root))).decision).toBe('block');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('do not step aside for a goalposts Cursor hook that is set to let the agent go', async () => {
+    goalpostsOnPath();
+    try {
+      for (const entry of [
+        { loop_limit: 0, timeout: 120 },
+        { loop_limit: null, timeout: 1 },
+        { loop_limit: null, timeout: 120, disabled: true },
+        { loop_limit: null, timeout: 120, matcher: 'Nothing' },
+      ]) {
+        const r = repo({ 'a.test.ts': TEST });
+        r.write({ '.cursor/hooks.json': JSON.stringify({ version: 1, hooks: { stop: [{ command: 'goalposts hook cursor-stop', ...entry }] } }) }).commit('hooks');
+        await cursor.sessionStart(JSON.stringify({ ...cursorCommon(r.root, 'sessionStart'), session_id: 'c1' }));
+        r.write({ 'a.test.ts': SKIPPED });
+        expect(JSON.parse(await claude.stop(cursorStop(r.root))).decision, JSON.stringify(entry)).toBe('block');
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('do not step aside for Cursor hooks the agent committed during the session', async () => {

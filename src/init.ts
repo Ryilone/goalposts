@@ -360,6 +360,17 @@ type CursorHook = { command: string; matcher?: string; timeout?: number; loop_li
  * Cursor project hooks: { version: 1, hooks: { <event>: [{ command, matcher?, timeout?, loop_limit? }] } }.
  * https://docs.grok.com/build/agents-window/hooks (cursor.com/docs/agent/hooks redirects there)
  */
+/**
+ * The Cursor hooks `goalposts init` writes: event, hook, and the options it sets. Cursor's own hook
+ * stands in for the Claude-format one only while its entry asks no less than these.
+ */
+export const CURSOR_HOOKS: ReadonlyArray<readonly [string, string, Readonly<Omit<CursorHook, 'command'>>]> = [
+  ['sessionStart', 'cursor-session-start', { timeout: 30 }],
+  ['postToolUse', 'cursor-post-edit', { matcher: 'Write', timeout: 30 }],
+  // loop_limit null: goalposts counts its own follow-ups (maxBlocksPerSession) and resets after a clean stop.
+  ['stop', 'cursor-stop', { timeout: 120, loop_limit: null }],
+];
+
 function installCursor(root: string, cmd: string, steps: InitStep[]) {
   const rel = '.cursor/hooks.json';
   const file = path.join(root, rel);
@@ -370,14 +381,8 @@ function installCursor(root: string, cmd: string, steps: InitStep[]) {
     return;
   }
   const hooks = (config.hooks && typeof config.hooks === 'object' ? config.hooks : {}) as Record<string, CursorHook[]>;
-  // loop_limit null: goalposts counts its own follow-ups (maxBlocksPerSession) and resets after a clean stop.
-  const wanted: Array<[string, string, Omit<CursorHook, 'command'>]> = [
-    ['sessionStart', 'cursor-session-start', { timeout: 30 }],
-    ['postToolUse', 'cursor-post-edit', { matcher: 'Write', timeout: 30 }],
-    ['stop', 'cursor-stop', { timeout: 120, loop_limit: null }],
-  ];
   let changed = false;
-  for (const [event, hook, options] of wanted) {
+  for (const [event, hook, options] of CURSOR_HOOKS) {
     const list = Array.isArray(hooks[event]) ? hooks[event] : [];
     const found = repoint(list, hook, `${cmd} hook ${hook}`);
     changed ||= found.changed;

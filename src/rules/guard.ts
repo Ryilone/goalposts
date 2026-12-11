@@ -135,7 +135,7 @@ const PLAIN_ALTERNATION = /^[A-Za-z0-9_]+(\|[A-Za-z0-9_]+)*$/;
  * list of names that includes every old name is sure to cover as much. A space or any other regex
  * syntax can narrow it in ways a comparison here would miss.
  */
-function matcherCovers(before: unknown, after: unknown): boolean {
+export function matcherCovers(before: unknown, after: unknown): boolean {
   if (canonical(before) === canonical(after) || matchesAll(after)) return true;
   if (typeof before !== 'string' || typeof after !== 'string') return false;
   if (!PLAIN_ALTERNATION.test(before) || !PLAIN_ALTERNATION.test(after)) return false;
@@ -158,7 +158,7 @@ const MAX_COUNT = 2 ** 31 - 1;
 /** A count or a number of seconds an agent can't bend: not a string, NaN, infinite, negative or huge. */
 const plainNumber = (v: unknown, max = MAX_COUNT): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= max;
 
-function timeoutCut(before: unknown, after: unknown): boolean {
+export function timeoutCut(before: unknown, after: unknown): boolean {
   if (after === undefined || canonical(before) === canonical(after)) return false;
   // What an agent harness does with a timeout of "120", nan, inf or -1 isn't known, so any of those counts as a cut.
   if (!plainNumber(after, LONG_TIMEOUT)) return true;
@@ -166,7 +166,7 @@ function timeoutCut(before: unknown, after: unknown): boolean {
 }
 
 /** Cursor's loop_limit: null is no limit, a missing one is Cursor's default of 5, and anything else that isn't a plain number counts as none. */
-function loopLimitCut(before: unknown, after: unknown, maxBlocks: number): boolean {
+export function loopLimitCut(before: unknown, after: unknown, maxBlocks: number): boolean {
   // An odd value before counts as no limit, so any real limit set now is judged; an odd value now counts as none.
   const n = (v: unknown, odd: number) => (v === null ? Infinity : v === undefined ? 5 : plainNumber(v) ? v : odd);
   return n(after, -1) < n(before, Infinity) && n(after, -1) < maxBlocks;

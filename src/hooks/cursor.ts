@@ -1,7 +1,9 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { readBlob } from '../git.js';
-import { isPinnedCli, parseHookCommand } from '../init.js';
+import { loadConfig } from '../config.js';
+import { findProgram, readBlob } from '../git.js';
+import { CURSOR_HOOKS, isPinnedCli, parseHookCommand } from '../init.js';
+import { loopLimitCut, matcherCovers, timeoutCut } from '../rules/guard.js';
 import { canonicalPath, loadSession } from '../store.js';
 import { checkEdit, checkStop, failureNote, findRoot, parseJson, sessionRoot, startSession, type SessionRef } from './session.js';
 
@@ -166,10 +168,28 @@ Object.setPrototypeOf(CURSOR_EVENT, null);
  * (in the repository, or in $TMPDIR, which the sandbox lets it write too), so with those Cursor's
  * hook could run the agent's code and nothing would check.
  */
-function isOurCommand(command: string, hook: string): boolean {
+function isOurCommand(command: string, hook: string, root: string): boolean {
   const c = parseHookCommand(command);
   if (!c || c.hook !== hook || c.runner === 'npx') return false;
-  return c.runner === 'bare' || (c.cli !== undefined && path.isAbsolute(c.cli) && isPinnedCli(c.cli));
+  // The bare name counts only if it names a program outside the repository: with the documented
+  // install (a devDependency run through npx) it isn't on PATH, and Cursor's hook would run nothing.
+  if (c.runner === 'bare') return findProgram(process.platform === 'win32' ? ['goalposts.cmd', 'goalposts.exe'] : ['goalposts'], root) !== null;
+  return c.cli !== undefined && path.isAbsolute(c.cli) && isPinnedCli(c.cli);
+}
+
+const ENTRY_KEYS = new Set(['command', 'matcher', 'timeout', 'loop_limit']);
+
+/**
+ * An entry that runs no less than the one init writes: no shorter time to finish, no narrower
+ * matcher, no lower loop_limit than goalposts sends the agent back, and no field Cursor might read
+ * as a way to turn it off.
+ */
+function asksNoLess(entry: Record<string, unknown>, hook: string, maxBlocks: number): boolean {
+  const wanted = CURSOR_HOOKS.find(([, h]) => h === hook)?.[2];
+  if (!wanted || Object.keys(entry).some((k) => !ENTRY_KEYS.has(k))) return false;
+  if (timeoutCut(wanted.timeout, entry.timeout)) return false;
+  if (!matcherCovers(wanted.matcher, entry.matcher)) return false;
+  return !('loop_limit' in wanted) || !loopLimitCut(wanted.loop_limit, entry.loop_limit, maxBlocks);
 }
 
 /**
@@ -190,9 +210,11 @@ export function hasCursorHook(root: string, hook: string, sessionId?: string): b
     if (trusted === null || !existsSync(file) || readFileSync(file, 'utf8') !== trusted) return false;
     const entries = (JSON.parse(trusted) as { hooks?: Record<string, unknown> })?.hooks?.[event];
     if (!Array.isArray(entries)) return false;
+    const maxBlocks = loadConfig((p) => readBlob(root, session?.policyTree ?? session?.baseTree ?? 'HEAD', p).text, () => null).config.maxBlocksPerSession;
     return entries.some((e) => {
-      const cmd = (e as { command?: unknown })?.command;
-      return typeof cmd === 'string' && isOurCommand(cmd, hook);
+      if (!e || typeof e !== 'object' || Array.isArray(e)) return false;
+      const entry = e as Record<string, unknown>;
+      return typeof entry.command === 'string' && isOurCommand(entry.command, hook, root) && asksNoLess(entry, hook, maxBlocks);
     });
   } catch {
     return false;
