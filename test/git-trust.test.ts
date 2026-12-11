@@ -87,8 +87,9 @@ describe('git runs nothing from the repository', () => {
       mkdirSync(dir, { recursive: true });
       for (const name of ['git', 'git.exe']) writeFileSync(path.join(dir, name), '#!/bin/sh\n', { mode: 0o755 });
     }
-    // On Windows a bare "git" is looked for in the folder it runs in, which is the repository.
-    for (const win of [false, true]) {
+    // On Windows a bare "git" is looked for in the folder it runs in, which is the repository. Its
+    // paths need a drive, so that case runs there only.
+    for (const win of [process.platform === 'win32']) {
       const sep = win ? ';' : ':';
       expect(findGit(['bin', '', path.join(r.root, 'bin'), real].join(sep), r.root, win)).toBe(path.join(real, win ? 'git.exe' : 'git'));
       expect(findGit(['bin', path.join(r.root, 'bin')].join(sep), r.root, win)).toBeNull();
@@ -181,6 +182,12 @@ describe('git runs nothing from the repository', () => {
       if (saved === undefined) delete process.env.GIT_CONFIG_GLOBAL;
       else process.env.GIT_CONFIG_GLOBAL = saved;
     }
+  });
+
+  posixOnly('takes a .git link whose target is gone for a broken repository, not none', () => {
+    const dir = tempDir();
+    symlinkSync(path.join(dir, 'gone'), path.join(dir, '.git'));
+    expect(() => repoRoot(dir)).toThrow(UntrustedRepoError);
   });
 
   it('refuses a working tree that core.worktree moved to another folder', () => {
@@ -698,7 +705,8 @@ describe('snapshots hold what is on disk', () => {
     mkdirSync(path.join(repoDir, 'tools'), { recursive: true });
     symlinkSync(repoDir, path.join(outer, 'link'));
     expect(outsidePath(`/usr/bin:${path.join(outer, 'link', 'tools')}:${path.join(outer, 'REPO', 'tools')}`, repoDir, false)).toBe('/usr/bin');
-    // Windows separates entries with ;, and may quote them.
-    expect(outsidePath('/usr/bin;"/opt/x";tools;/repo/bin', '/repo', true)).toBe('/usr/bin;"/opt/x"');
+    // Windows separates entries with ;, may quote them, and needs a drive or share: \\tools is on
+    // whichever drive the process is on, which may not be the one checked.
+    expect(outsidePath('C:\\Git\\cmd;"D:\\x";\\\\server\\bin;\\tools;tools', '/repo', true)).toBe('C:\\Git\\cmd;"D:\\x";\\\\server\\bin');
   });
 });

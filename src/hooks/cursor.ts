@@ -44,32 +44,46 @@ export function isCursorInput(input: object): boolean {
   return typeof i.cursor_version === 'string' || Array.isArray(i.workspace_roots);
 }
 
+const workspaceRoots = (input: Partial<CursorInput>) => (Array.isArray(input.workspace_roots) ? input.workspace_roots : []).filter((r): r is string => typeof r === 'string' && r.length > 0);
+
 /**
- * The repository this hook belongs to. Project hooks run from their project's root, so in a
- * workspace with several folders the one that holds the current directory wins; otherwise the
- * first workspace root. Both come from Cursor, not from the agent. Only when no workspace root is a
- * repository: CURSOR_PROJECT_DIR, then the payload's cwd, which can follow the agent's `cd`.
+ * The workspace root a hook runs for: the innermost one that holds the hook's folder (project hooks
+ * run from their project's root, so with /repo and /repo/sub open, sub's hooks are sub's), else the
+ * first. Both come from Cursor, not from the agent. The session's start is recorded under it.
  */
-function rootFor(input: Partial<CursorInput>): string | null {
-  const roots = (Array.isArray(input.workspace_roots) ? input.workspace_roots : []).filter((r): r is string => typeof r === 'string');
-  const repos = roots.map((r) => findRoot(r)).filter((r): r is string => r !== null);
-  const here = findRoot(process.cwd());
-  return repos.find((r) => r === here) ?? repos[0] ?? findRoot(process.env.CURSOR_PROJECT_DIR, input.cwd) ?? null;
+function hostRoot(input: Partial<CursorInput>): string | undefined {
+  const roots = workspaceRoots(input);
+  const here = canonicalPath(process.cwd());
+  const depth = (r: string) => {
+    const c = canonicalPath(r);
+    return here === c || here.startsWith(c.endsWith(path.sep) ? c : c + path.sep) ? c.length : -1;
+  };
+  const holding = roots.filter((r) => depth(r) >= 0).sort((a, b) => depth(b) - depth(a));
+  return holding[0] ?? roots[0] ?? process.env.CURSOR_PROJECT_DIR;
 }
 
 /**
- * The workspace root a hook runs for, where the session's start is recorded: the one that holds the
- * hook's folder (project hooks run from their project's root), else the first. Both come from
- * Cursor, so in a workspace with several repositories each one's hooks keep their own record.
+ * The repository this hook belongs to: its own workspace root's. Only when that isn't a repository,
+ * another workspace root's (one git can't read is passed over: it isn't this hook's), then
+ * CURSOR_PROJECT_DIR, then the payload's cwd, which can follow the agent's `cd`.
  */
-function hostRoot(input: Partial<CursorInput>): string | undefined {
-  const roots = (Array.isArray(input.workspace_roots) ? input.workspace_roots : []).filter((r): r is string => typeof r === 'string' && r.length > 0);
-  const here = canonicalPath(process.cwd());
-  const holds = (r: string) => {
-    const c = canonicalPath(r);
-    return here === c || here.startsWith(c.endsWith(path.sep) ? c : c + path.sep);
-  };
-  return roots.find(holds) ?? roots[0] ?? process.env.CURSOR_PROJECT_DIR;
+function rootFor(input: Partial<CursorInput>): string | null {
+  const mine = hostRoot(input);
+  const roots = workspaceRoots(input);
+  if (mine !== undefined && roots.includes(mine)) {
+    const own = findRoot(mine);
+    if (own) return own;
+  }
+  for (const r of roots) {
+    if (r === mine) continue;
+    try {
+      const other = findRoot(r);
+      if (other) return other;
+    } catch {
+      // another folder's repository, broken: not this hook's
+    }
+  }
+  return findRoot(process.env.CURSOR_PROJECT_DIR, input.cwd);
 }
 
 function refFor(input: Partial<CursorInput>, fresh = false): SessionRef | null {

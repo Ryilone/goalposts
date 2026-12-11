@@ -8,7 +8,7 @@ import { git } from '../src/git.js';
 import { runInit, workflowFor } from '../src/init.js';
 import { resolveSelection } from '../src/selection.js';
 import { VERSION } from '../src/version.js';
-import { repo, rules } from './helpers.js';
+import { repo, rules, tempDir } from './helpers.js';
 
 const test = (names: string[]) => `import { it, expect } from 'vitest';\n${names.map((n) => `it('${n}', () => { expect(1).toBe(1); });`).join('\n')}\n`;
 
@@ -146,7 +146,8 @@ describe('--base and history that hides a removal', () => {
   it.skipIf(process.platform === 'win32')('refuses with an old git when there is more than one merge base', () => {
     const r = oursMerge();
     const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
-    const bin = path.join(r.root, '.git', 'old-git');
+    // Outside the repository: goalposts runs no git from inside it.
+    const bin = path.join(tempDir(), 'old-git');
     mkdirSync(bin);
     writeFileSync(path.join(bin, 'git'), `#!/bin/sh\nfor a in "$@"; do [ "$a" = merge-tree ] && { echo 'usage: git merge-tree <base-tree> <branch1> <branch2>' >&2; exit 129; }; done\nexec '${realGit}' "$@"\n`);
     chmodSync(path.join(bin, 'git'), 0o755);

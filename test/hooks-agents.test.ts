@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import * as claude from '../src/hooks/claude.js';
@@ -408,4 +408,54 @@ describe('a session stays with the repository it started in', () => {
       else process.env.CLAUDE_PROJECT_DIR = saved;
     }
   });
+});
+
+describe('Cursor workspaces with several repositories', () => {
+  const gitIn = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.email=a@b.c', '-c', 'user.name=a', '-c', 'commit.gpgsign=false', ...args], { cwd, stdio: 'ignore' });
+  /** Runs a Cursor hook as Cursor would for the project at `cwd`: project hooks run from their project's root. */
+  const asProject = async <T>(cwd: string, run: () => Promise<T>): Promise<T> => {
+    const spy = vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    try {
+      return await run();
+    } finally {
+      spy.mockRestore();
+    }
+  };
+  const input = (roots: string[], event: string, extra: object = {}) => JSON.stringify({ ...cursorCommon(roots[0]!, event, 'multi1'), workspace_roots: roots, session_id: 'multi1', ...extra });
+
+  it('keeps one record per repository, with one open inside another', async () => {
+    const outer = repo({ 'a.test.ts': TEST });
+    const sub = path.join(outer.root, 'sub');
+    mkdirSync(sub);
+    writeFileSync(path.join(sub, 'b.test.ts'), TEST);
+    gitIn(sub, 'init', '-q', '-b', 'main');
+    gitIn(sub, 'add', '-A');
+    gitIn(sub, 'commit', '-q', '-m', 'base');
+    const roots = [outer.root, sub];
+    // The outer project's hooks start last: they must not take over the inner one's record.
+    await asProject(sub, () => cursor.sessionStart(input(roots, 'sessionStart')));
+    await asProject(outer.root, () => cursor.sessionStart(input(roots, 'sessionStart')));
+    writeFileSync(path.join(sub, 'b.test.ts'), SKIPPED);
+    const out = await asProject(sub, () => cursor.stop(input(roots, 'stop', { status: 'completed', loop_count: 0 })));
+    expect(JSON.parse(out).followup_message).toContain('is now skipped');
+  });
+
+  it("starts a healthy repository's session beside a broken one", async () => {
+    const good = repo({ 'a.test.ts': TEST });
+    const broken = repo({ 'a.test.ts': TEST });
+    writeFileSync(path.join(broken.root, '.git', 'HEAD'), 'junk\n');
+    await asProject(good.root, () => cursor.sessionStart(input([broken.root, good.root], 'sessionStart')));
+    expect(loadSession(good.root, 'multi1')).not.toBeNull();
+  });
+});
+
+describe('edited files that are not plain files', () => {
+  it.skipIf(process.platform === 'win32')('passes over a FIFO instead of waiting on it', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    await callHook('claude-session-start', JSON.stringify({ session_id: 'fifo1', cwd: r.root, source: 'startup' }));
+    const pipe = path.join(r.root, 'pipe.test.ts');
+    execFileSync('mkfifo', [pipe]);
+    const res = await callHook('claude-post-edit', JSON.stringify({ session_id: 'fifo1', cwd: r.root, tool_name: 'Write', tool_input: { file_path: pipe }, tool_response: {} }));
+    expect(res).toMatchObject({ code: 0, err: '' });
+  }, 10_000);
 });

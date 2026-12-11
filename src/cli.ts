@@ -194,7 +194,8 @@ async function cmdReport(v: Parsed['values']) {
   if (out === null) {
     // The state folder is read-only here (a sandbox): a new temp folder, where nothing can have planted a link.
     out = path.join(mkdtempSync(path.join(os.tmpdir(), 'goalposts-report-')), 'report.html');
-    writeFileSync(out, html);
+    // wx: never a file or link put there since the folder was made.
+    writeFileSync(out, html, { flag: 'wx' });
   }
   process.stdout.write(`${summaryLine(report)} — ${report.verdict}\n`);
   process.stdout.write(`Review map: ${out}\n`);

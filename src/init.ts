@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { CONFIG_FILE } from './config.js';
-import { gitDir } from './git.js';
+import { hooksFolder } from './git.js';
 import { isWithin, stateHome, writeInside } from './store.js';
 import { VERSION } from './version.js';
 
@@ -437,23 +437,33 @@ function installCodex(root: string, cmd: string, steps: InitStep[]) {
 }
 
 const HUSKY_NOTE = "a commit runs the goalposts in the project's node_modules, which an agent can change: look over that folder before committing after an agent session";
+
+/** What to say about the command a Husky hook runs, which is committed and runs for everyone. */
+function huskyNote(cmd: string): string {
+  if (/^(?:npx(?: --no-install)? )?goalposts$/.test(cmd.trim())) return HUSKY_NOTE;
+  return `it runs ${cmd}, which is on this machine only: add goalposts to the project's devDependencies and use \`npx --no-install goalposts\` there (--command) so the hook runs for everyone`;
+}
 const GIT_HOOK_HEAD = '#!/bin/sh\n# Added by goalposts init: blocks commits that weaken tests or checks.\n';
 
-function installGitHook(root: string, cmd: string, steps: InitStep[]) {
+function installGitHook(root: string, cmd: string, husky: boolean, steps: InitStep[]) {
   const line = `${cmd} check --staged`;
-  const husky = path.join(root, '.husky');
-  if (existsSync(husky)) {
-    const file = path.join(husky, 'pre-commit');
+  if (husky) {
+    const file = path.join(root, '.husky', 'pre-commit');
     const current = existsSync(file) ? readFileSync(file, 'utf8') : '';
     if (current.includes('goalposts')) {
-      steps.push({ what: 'pre-commit hook', path: '.husky/pre-commit', status: 'unchanged', note: HUSKY_NOTE });
+      steps.push({ what: 'pre-commit hook', path: '.husky/pre-commit', status: 'unchanged', note: huskyNote(cmd) });
       return;
     }
     writeInside(root, '.husky/pre-commit', `${current}${current && !current.endsWith('\n') ? '\n' : ''}${line}\n`, { mode: 0o755 });
-    steps.push({ what: 'pre-commit hook', path: '.husky/pre-commit', status: current ? 'updated' : 'created', note: HUSKY_NOTE });
+    steps.push({ what: 'pre-commit hook', path: '.husky/pre-commit', status: current ? 'updated' : 'created', note: huskyNote(cmd) });
     return;
   }
-  const git = gitDir(root);
+  // The hooks folder every worktree shares: a linked worktree's own git folder has none that runs.
+  const { shared: git, hooksPath } = hooksFolder(root);
+  if (hooksPath !== null) {
+    steps.push({ what: 'pre-commit hook', path: hooksPath, status: 'skipped', note: `git runs hooks from ${hooksPath} (core.hooksPath), not .git/hooks; add this line to the pre-commit hook there: ${line}` });
+    return;
+  }
   const file = path.join(git, 'hooks', 'pre-commit');
   const content = `${GIT_HOOK_HEAD}${line}\n`;
   if (existsSync(file)) {
@@ -643,7 +653,7 @@ export function runInit(root: string, opts: InitOptions): InitStep[] {
   if (opts.claude) installClaude(root, agentCmd!, steps);
   if (opts.cursor) installCursor(root, agentCmd!, steps);
   if (opts.codex) installCodex(root, agentCmd!, steps);
-  if (opts.gitHook) installGitHook(root, husky ? (opts.command ?? detectCommand(root)) : agentCmd!, steps);
+  if (opts.gitHook) installGitHook(root, husky ? (opts.command ?? detectCommand(root)) : agentCmd!, husky, steps);
   if (opts.githubAction) installAction(root, steps);
   if (opts.agentsMd) installAgentsMd(root, steps);
   return steps;

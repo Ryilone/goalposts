@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { accessSync, appendFileSync, constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync, statSync, utimesSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import picomatch from 'picomatch';
 import { DEFAULT_PROTECTED, foldCase, isConfigFile } from './config.js';
@@ -24,7 +25,6 @@ const MAX_BUFFER = 512 * 1024 * 1024;
  */
 const GIT_TIMEOUT_MS = 90_000;
 
-let gitExe: { key: string; exe: string } | undefined;
 
 /**
  * Where git is, found on PATH (again when PATH changes). Run by its bare name, git is looked for
@@ -33,17 +33,20 @@ let gitExe: { key: string; exe: string } | undefined;
  * So only absolute PATH entries outside the folder goalposts started in are searched, and a git
  * that isn't on them is an error rather than a search of the repository.
  */
-export function gitPath(): string {
+export function gitPath(cwd = process.cwd()): string {
   const searchPath = process.env.PATH ?? '';
-  const key = `${searchPath}\0${process.cwd()}`;
-  if (gitExe?.key === key) return gitExe.exe;
+  const key = `${searchPath}\0${cwd}`;
+  const known = gitExes.get(key);
+  if (known) return known;
   const win = process.platform === 'win32';
-  const found = findGit(searchPath, process.cwd(), win);
+  // Not only the folder git runs in: a hook may run in a subfolder, with the repository's tools on PATH.
+  const found = findGit(searchPath, boundsFor(cwd), win);
   // A bare name would be looked for in the folders this skipped, which are the repository's.
-  if (!found) throw new GitError(`could not find ${win ? 'git.exe' : 'git'} in an absolute folder on PATH outside the current folder`);
-  gitExe = { key, exe: found };
+  if (!found) throw new GitError(`could not find ${win ? 'git.exe' : 'git'} in an absolute folder on PATH outside the repository`);
+  gitExes.set(key, found);
   return found;
 }
+const gitExes = new Map<string, string>();
 
 /** The first git on searchPath in an absolute folder outside cwd, or null. */
 /**
@@ -51,20 +54,39 @@ export function gitPath(): string {
  * in any letter case, since the file system may fold it. Dropping a folder too many only means a
  * program isn't looked for there.
  */
-function inRepository(cwd: string, dir: string): boolean {
-  return [
-    [cwd, dir],
-    [canonicalPath(cwd), canonicalPath(dir)],
-  ].some(([a, b]) => isWithin(foldCase(a!), foldCase(b!)));
+/** A folder that names its drive or share on Windows: `\\tools` is "absolute" to Node but means the current drive, which can differ between the check and the spawn. */
+function fullyQualified(dir: string, win: boolean): boolean {
+  return win ? /^(?:[A-Za-z]:[\\/]|[\\/]{2})/.test(dir) : path.isAbsolute(dir);
 }
 
-export function findGit(searchPath: string, cwd: string, win: boolean): string | null {
+function inRepository(bounds: string[], dir: string): boolean {
+  const real = canonicalPath(dir);
+  return bounds.some((b) => isWithin(foldCase(b), foldCase(dir)) || isWithin(foldCase(canonicalPath(b)), foldCase(real)));
+}
+
+/**
+ * The folders a program must not come from when git runs in cwd: cwd, and every repository that
+ * holds it. Not only the nearest: the agent can make a repository of its own in a subfolder. A
+ * repository of dotfiles in the home folder doesn't count, or every program installed under it would.
+ */
+function boundsFor(cwd: string): string[] {
+  const out = [cwd];
+  const home = path.resolve(os.homedir());
+  for (let d = path.resolve(cwd); d !== home && path.dirname(d) !== d; d = path.dirname(d)) {
+    if (lstatSync(path.join(d, '.git'), { throwIfNoEntry: false })) out.push(d);
+  }
+  return out;
+}
+
+export function findGit(searchPath: string, cwd: string | string[], win: boolean): string | null {
+  const bounds = Array.isArray(cwd) ? cwd : [cwd];
   for (const entry of searchPath.split(win ? ';' : ':')) {
     const dir = entry.replace(/^"(.*)"$/, '$1');
-    if (!dir || !path.isAbsolute(dir) || inRepository(cwd, dir)) continue;
+    if (!dir || !fullyQualified(dir, win) || inRepository(bounds, dir)) continue;
     const exe = path.join(dir, win ? 'git.exe' : 'git');
     try {
-      if (!statSync(exe).isFile()) continue;
+      // A git outside reached by a link into the repository is the repository's.
+      if (!statSync(exe).isFile() || inRepository(bounds, exe)) continue;
       if (!win) accessSync(exe, fsConstants.X_OK);
       return exe;
     } catch {
@@ -143,11 +165,12 @@ export function outsidePath(searchPath: string, cwd: string, win: boolean): stri
   const known = outsidePaths.get(key);
   if (known !== undefined) return known;
   const sep = win ? ';' : ':';
+  const bounds = boundsFor(cwd);
   const out = searchPath
     .split(sep)
     .filter((entry) => {
       const dir = entry.replace(/^"(.*)"$/, '$1');
-      return dir.length > 0 && path.isAbsolute(dir) && !inRepository(cwd, dir);
+      return dir.length > 0 && fullyQualified(dir, win) && !inRepository(bounds, dir);
     })
     .join(sep);
   outsidePaths.set(key, out);
@@ -181,7 +204,7 @@ function alternatePath(p: string): string {
 
 function run(cwd: string, args: string[], opts: GitOptions = {}) {
   const { argv, env } = spawnArgs(cwd, args, opts);
-  const r = spawnSync(gitPath(), argv, { cwd, env, input: opts.input, encoding: 'utf8', maxBuffer: MAX_BUFFER, timeout: GIT_TIMEOUT_MS });
+  const r = spawnSync(gitPath(cwd), argv, { cwd, env, input: opts.input, encoding: 'utf8', maxBuffer: MAX_BUFFER, timeout: GIT_TIMEOUT_MS, killSignal: 'SIGKILL' });
   if ((r.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') throw new GitError(`git ${args.join(' ')} took longer than ${GIT_TIMEOUT_MS / 1000} s`);
   if (r.error) throw new GitError(`could not run git: ${r.error.message}`);
   return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
@@ -197,7 +220,7 @@ export function git(cwd: string, args: string[], opts: GitOptions = {}): string 
 
 function gitBuffer(cwd: string, args: string[], opts: GitOptions = {}): Buffer | null {
   const { argv, env } = spawnArgs(cwd, args, opts);
-  const r = spawnSync(gitPath(), argv, { cwd, env, input: opts.input, maxBuffer: MAX_BUFFER, timeout: GIT_TIMEOUT_MS });
+  const r = spawnSync(gitPath(cwd), argv, { cwd, env, input: opts.input, maxBuffer: MAX_BUFFER, timeout: GIT_TIMEOUT_MS, killSignal: 'SIGKILL' });
   // A read that ran out of time says nothing about the file: it isn't read as missing.
   if ((r.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') throw new GitError(`git ${args.join(' ')} took longer than ${GIT_TIMEOUT_MS / 1000} s`);
   if (r.error || r.status !== 0) return null;
@@ -207,7 +230,8 @@ function gitBuffer(cwd: string, args: string[], opts: GitOptions = {}): Buffer |
 /** The nearest folder at or above dir that holds a .git folder or file: where git found the repository. */
 function repositoryFolder(dir: string): string | null {
   for (let d = path.resolve(dir); ; d = path.dirname(d)) {
-    if (existsSync(path.join(d, '.git'))) return d;
+    // lstat, not exists: a .git link whose target is gone is a repository broken, not none there.
+    if (lstatSync(path.join(d, '.git'), { throwIfNoEntry: false })) return d;
     if (path.dirname(d) === d) return null;
   }
 }
@@ -249,6 +273,17 @@ export function repoRoot(cwd: string): string {
 
 export function gitDir(root: string): string {
   return git(root, ['rev-parse', '--absolute-git-dir']).trim();
+}
+
+/**
+ * Where git looks for this repository's hooks: the folder that all its worktrees share, or, when
+ * core.hooksPath is set, that setting as written (null when unset).
+ */
+export function hooksFolder(root: string): { shared: string; hooksPath: string | null } {
+  const common = git(root, ['rev-parse', '--git-common-dir']).trim();
+  // goalposts' own calls set core.hooksPath on the command line, so that one isn't the user's.
+  const set = configEntries(root).filter((e) => e.key === 'core.hookspath' && e.scope !== 'command' && e.value);
+  return { shared: path.resolve(root, common), hooksPath: set.at(-1)?.value ?? null };
 }
 
 let emptyTreeCache: string | undefined;
@@ -381,7 +416,7 @@ function shadowGit(root: string): Shadow {
     const env: NodeJS.ProcessEnv = { ...process.env, ...SAFE_ENV };
     for (const k of REDIRECTS) delete env[k];
     const args = [...HARDENING, 'init', '--bare', '--quiet', '--template=', ...(format && format !== 'sha1' ? [`--object-format=${format}`] : []), dir];
-    const r = spawnSync(gitPath(), args, { env, encoding: 'utf8', timeout: GIT_TIMEOUT_MS });
+    const r = spawnSync(gitPath(root), args, { env, encoding: 'utf8', timeout: GIT_TIMEOUT_MS, killSignal: 'SIGKILL' });
     if (r.error || r.status !== 0) throw new GitError(`could not set up goalposts' git folder in ${dir}: ${r.error?.message ?? r.stderr.trim()}`);
   }
   const s: Shadow = { dir, objects: path.resolve(root, objects!), settings: [], sparseCheckout: false };

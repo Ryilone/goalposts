@@ -131,26 +131,41 @@ export function writeInside(base: string, rel: string, content: string, opts: { 
     if (st.isDirectory() && isGitFolder(at)) throw gitRefusal(shown);
     if (st.isFile()) existingMode = st.mode & 0o777;
   }
-  // Appending keeps what the file held, read without following a link put at its name since.
-  let prefix = '';
+  const dirs = parts.slice(0, -1);
+  // Each folder below base still a real folder, and base the same one: checked again just before a write.
+  const foldersInPlace = () => {
+    if (!sameFile(statSync(base, { bigint: true }), baseId)) throw moved();
+    let d = base;
+    for (const part of dirs) {
+      d = path.join(d, part);
+      const st = lstatSync(d);
+      if (st.isSymbolicLink()) throw linkAt(d);
+      if (!st.isDirectory()) throw moved();
+      if (isGitFolder(d)) throw gitRefusal(shown);
+    }
+  };
+  // An existing file is appended to where it is, never read and copied: a folder swapped for a
+  // moment can then at worst lead the write elsewhere, never copy another file's text into this
+  // one. O_APPEND also keeps two runs appending at once from losing either's text.
   if (opts.append && existingMode !== undefined) {
     const file = path.join(base, ...parts);
     const seen = lstatSync(file, { bigint: true });
     if (seen.isSymbolicLink()) throw linkAt(file);
-    const fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    const fd = openSync(file, fsConstants.O_WRONLY | fsConstants.O_APPEND | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
     try {
       const opened = fstatSync(fd, { bigint: true });
-      if (!sameFile(opened, seen)) throw moved();
-      // A hard link could be to a file the agent may not read, which this would copy into a new file it may.
+      if (!opened.isFile() || !sameFile(opened, seen)) throw moved();
+      // A hard link could be to any file of the user's, which this would add text to.
       if (opened.nlink > 1n) throw new UnsafePathError(`refusing to append to ${shown}: it is hard-linked to another file. Remove it and run the command again.`);
-      prefix = readFileSync(fd, 'utf8');
-      // What was read is the file at that name now, not one a swapped folder led to for a moment.
+      foldersInPlace();
       if (!sameFile(lstatSync(file, { bigint: true }), opened)) throw moved();
+      const bytes = Buffer.from(content);
+      for (let off = 0; off < bytes.length; ) off += writeSync(fd, bytes, off);
     } finally {
       closeSync(fd);
     }
+    return;
   }
-  const dirs = parts.slice(0, -1);
   const dir = path.join(base, ...dirs);
   const file = path.join(dir, parts[parts.length - 1]!);
   mkdirSync(dir, { recursive: true });
@@ -166,15 +181,7 @@ export function writeInside(base: string, rel: string, content: string, opts: { 
     // the one opened here. (Closing the gap entirely needs openat, which Node doesn't offer.)
     const opened = fstatSync(fd, { bigint: true });
     const stillInPlace = () => {
-      if (!sameFile(statSync(base, { bigint: true }), baseId)) throw moved();
-      let d = base;
-      for (const part of dirs) {
-        d = path.join(d, part);
-        const st = lstatSync(d);
-        if (st.isSymbolicLink()) throw linkAt(d);
-        if (!st.isDirectory()) throw moved();
-        if (isGitFolder(d)) throw gitRefusal(shown);
-      }
+      foldersInPlace();
       let st;
       try {
         st = lstatSync(tmp, { bigint: true });
@@ -186,7 +193,8 @@ export function writeInside(base: string, rel: string, content: string, opts: { 
     try {
       stillInPlace();
       if (mode !== undefined && process.platform !== 'win32') fchmodSync(fd, mode);
-      writeSync(fd, prefix + content);
+      const bytes = Buffer.from(content);
+      for (let off = 0; off < bytes.length; ) off += writeSync(fd, bytes, off);
     } finally {
       closeSync(fd);
     }

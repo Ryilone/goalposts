@@ -1,4 +1,4 @@
-import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { buildChangeSet, singleFileChange } from '../changeset.js';
 import { loadConfig, Matchers } from '../config.js';
@@ -281,6 +281,9 @@ const MAX_EDITED_BYTES = 64 * 1024 * 1024;
  * too big to read, and the edit isn't checked here (the Stop check still sees it).
  */
 function readEdited(root: string, abs: string): Buffer | null | undefined {
+  // An edit made through a link is left to the stop check, which judges links: read here, the
+  // target would be checked under the link's name.
+  if (lstatSync(abs, { throwIfNoEntry: false })?.isSymbolicLink()) return undefined;
   let real: string;
   try {
     real = realpathSync.native(abs);
@@ -290,7 +293,8 @@ function readEdited(root: string, abs: string): Buffer | null | undefined {
   if (relativeToRoot(root, real) === null) return undefined;
   let fd: number;
   try {
-    fd = openSync(real, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    // Non-blocking: opening a FIFO with no writer would otherwise wait until the hook is killed.
+    fd = openSync(real, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
   } catch {
     return undefined;
   }

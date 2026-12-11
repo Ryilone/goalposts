@@ -125,6 +125,28 @@ describe('agent hooks run a pinned copy of goalposts', () => {
     expect(steps.some((s) => s.what === 'goalposts for hooks')).toBe(false);
   });
 
+  it('says when the Husky hook runs a path on this machine only', () => {
+    const r = repo({ '.husky/.keep': '' });
+    const steps = runInit(r.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) });
+    expect(readFileSync(path.join(r.root, '.husky', 'pre-commit'), 'utf8')).toMatch(/^node ".+cli\.js" check --staged\n$/);
+    expect(steps.find((s) => s.what === 'pre-commit hook')?.note).toMatch(/on this machine only/);
+  });
+
+  it('puts the pre-commit hook where a linked worktree runs it, and leaves core.hooksPath to the user', () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const wt = path.join(tempDir(), 'wt');
+    git(r.root, ['worktree', 'add', '-q', wt]);
+    runInit(wt, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) });
+    // Git runs every worktree's hooks from the shared folder, not .git/worktrees/wt.
+    expect(readFileSync(path.join(r.root, '.git', 'hooks', 'pre-commit'), 'utf8')).toMatch(/check --staged/);
+
+    const other = repo({ 'a.ts': 'a\n' });
+    git(other.root, ['config', 'core.hooksPath', '.githooks']);
+    const steps = runInit(other.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) });
+    expect(steps.find((s) => s.what === 'pre-commit hook')).toMatchObject({ status: 'skipped', path: '.githooks' });
+    expect(existsSync(path.join(other.root, '.git', 'hooks', 'pre-commit'))).toBe(false);
+  });
+
   const cursorStop = (root: string) => JSON.stringify({ ...cursorCommon(root, 'stop'), status: 'completed', loop_count: 0 });
 
   it('lets the Claude Code hooks step aside under Cursor for the pinned copy, but not for code in the repository', async () => {
