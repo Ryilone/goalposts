@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { accessSync, constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync, statSync, utimesSync } from 'node:fs';
+import { accessSync, appendFileSync, constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync, statSync, utimesSync } from 'node:fs';
 import path from 'node:path';
 import picomatch from 'picomatch';
 import { DEFAULT_PROTECTED, isConfigFile } from './config.js';
@@ -83,6 +83,8 @@ const HARDENING = [
   'core.trustctime=true',
   'core.checkStat=default',
   'core.ignoreStat=false',
+  // An attribute the agent sets (eol=crlf on a file with mixed line endings) can't make git refuse a file.
+  'core.safecrlf=false',
 ].flatMap((kv) => ['-c', kv]);
 
 /**
@@ -119,8 +121,26 @@ interface GitOptions {
   store?: Store;
 }
 
+/**
+ * The PATH that git and what it starts (git-lfs, a shell for a filter) search: absolute folders
+ * outside the repository only, as for git itself (see findGit). Git runs filters in the working
+ * tree, where a relative entry would find a program the agent put there.
+ */
+export function outsidePath(searchPath: string, cwd: string, win: boolean): string {
+  const sep = win ? ';' : ':';
+  return searchPath
+    .split(sep)
+    .filter((entry) => {
+      const dir = entry.replace(/^"(.*)"$/, '$1');
+      return dir.length > 0 && path.isAbsolute(dir) && !isWithin(cwd, dir);
+    })
+    .join(sep);
+}
+
 function spawnArgs(cwd: string, args: string[], opts: GitOptions) {
   const env: NodeJS.ProcessEnv = { ...process.env, ...SAFE_ENV };
+  const pathKey = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
+  env[pathKey] = outsidePath(env[pathKey] ?? '', cwd, process.platform === 'win32');
   const pre = [...HARDENING];
   if (opts.store) {
     const s = shadowGit(cwd);
@@ -238,7 +258,10 @@ export function resolveTree(root: string, rev: string): string {
 
 interface ConfigEntry {
   scope: string;
+  /** Lowercased. */
   key: string;
+  /** As written: a subsection name keeps its case. */
+  name: string;
   value: string | null;
 }
 
@@ -249,7 +272,8 @@ function configEntries(root: string): ConfigEntry[] {
   for (let i = 0; i + 1 < parts.length; i += 2) {
     const kv = parts[i + 1]!;
     const nl = kv.indexOf('\n');
-    out.push({ scope: parts[i]!, key: (nl < 0 ? kv : kv.slice(0, nl)).toLowerCase(), value: nl < 0 ? null : kv.slice(nl + 1) });
+    const name = nl < 0 ? kv : kv.slice(0, nl);
+    out.push({ scope: parts[i]!, key: name.toLowerCase(), name, value: nl < 0 ? null : kv.slice(nl + 1) });
   }
   return out;
 }
@@ -324,7 +348,7 @@ const COPIED = ['info/exclude', 'info/attributes', 'shallow'];
  * tree (git add, hash-object) or could run a command named in config (merge-tree, diffs) run there,
  * with --work-tree set to the working copy. The repository's config, hooks and core.worktree are
  * never read by them, so there is nothing to plant in .git and nothing to swap between a check and
- * the command. Global and system config apply as usual, so git-lfs still works.
+ * the command. Global and system config apply, but of their filters only git-lfs runs (see refreshShadow).
  *
  * Snapshots write to this store only. Git skips writing an object it already has, and the
  * repository's store is the agent's to fill: a planted object under the id of a weakened file,
@@ -351,8 +375,13 @@ function shadowGit(root: string): Shadow {
 /** Takes the repository's current settings and info files into goalposts' git folder. */
 function refreshShadow(root: string, s: Shadow): void {
   const settings = new Map<string, string>();
+  const stopped = new Set<string>();
   let sparse = false;
   for (const e of configEntries(root)) {
+    // The repository's own config is never read in goalposts' folder; any other filter would run,
+    // outside the sandbox, on whatever files the agent's .gitattributes name. Only git-lfs runs.
+    const filter = /^filter\.(.+)\.(?:clean|smudge|process|required)$/i.exec(e.name);
+    if (filter && filter[1] !== 'lfs' && e.scope !== 'local' && e.scope !== 'worktree') stopped.add(filter[1]!);
     if (e.scope === 'command') continue;
     if (e.key === 'core.sparsecheckout') sparse = isTrue(e.value);
     // Global and system config are read in goalposts' folder too.
@@ -365,6 +394,10 @@ function refreshShadow(root: string, s: Shadow): void {
   // What git init sets on macOS, whose file names may come back decomposed.
   settings.set('core.precomposeunicode', String(process.platform === 'darwin'));
   if (process.platform !== 'win32') settings.set('core.symlinks', 'true');
+  for (const name of stopped) {
+    for (const k of ['clean', 'smudge', 'process']) settings.set(`filter.${name}.${k}`, '');
+    settings.set(`filter.${name}.required`, 'false');
+  }
   s.settings = [...settings].flatMap(([k, v]) => ['-c', `${k}=${v}`]);
   s.sparseCheckout = sparse;
   const from = git(root, ['rev-parse', ...COPIED.flatMap((p) => ['--git-path', p])]).split('\n').map((l) => l.trim());
@@ -377,7 +410,17 @@ function refreshShadow(root: string, s: Shadow): void {
       rmSync(to, { force: true });
     }
   });
+  mkdirSync(path.join(s.dir, 'info'), { recursive: true });
+  appendFileSync(path.join(s.dir, 'info', 'attributes'), OWN_ATTRIBUTES);
 }
+
+/**
+ * Added to the end of the copy of info/attributes, which outranks every .gitattributes and every
+ * line above it. No attribute the agent writes may make git store other text than the file holds
+ * (`ident`, `working-tree-encoding`), or make a merge conflict, or run a driver, where git's own
+ * text merge wouldn't (`merge`). Line endings (`text`, `eol`) are still converted as git would.
+ */
+const OWN_ATTRIBUTES = '\n* -ident -working-tree-encoding merge=text\n';
 
 const ownObjects = new Set<string>();
 const notOwnObjects = new Set<string>();
@@ -603,15 +646,18 @@ export function snapshotWorktree(root: string, opts: SnapshotOptions = {}): stri
 
     // Tracked files goalposts' index lacks, ignored ones included, then everything else. A tracked
     // path that is now a folder is left to `add -A`, which skips the ignored files inside it.
+    // A file goalposts' index holds, or the repository tracks, that git can't read is an error: left
+    // out, it would keep its old entry and read as unchanged (`chmod 000` on an edited test).
     const toForce = [...trackedPaths].filter((p) => !ownPaths.has(p) && onDisk(root, p) === 'file');
+    git(root, ['add', '-u'], at);
+    if (toForce.length) git(root, ['add', '--force', '--pathspec-from-file=-', '--pathspec-file-nul'], { ...at, input: toForce.join('\0') });
+    // New files: one git can't read is left out, as a file not there yet.
     git(root, ['add', '-A', '--ignore-errors'], { ...at, allowFail: true });
     if (opts.session) {
       // Every ignored file, not ignored folders as one entry: .claude/ may be ignored as a whole.
       const ignored = git(root, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--', '.', ...NOT_SEARCHED], { ...at, env: { GIT_LITERAL_PATHSPECS: '0' } }).split('\0');
-      toForce.push(...ignored.filter((p) => p && readEvenIfIgnored(p)));
-    }
-    if (toForce.length) {
-      git(root, ['add', '--force', '--ignore-errors', '--pathspec-from-file=-', '--pathspec-file-nul'], { ...at, input: toForce.join('\0'), allowFail: true });
+      const read = ignored.filter((p) => p && readEvenIfIgnored(p));
+      if (read.length) git(root, ['add', '--force', '--ignore-errors', '--pathspec-from-file=-', '--pathspec-file-nul'], { ...at, input: read.join('\0'), allowFail: true });
     }
     // Entries taken from a sparse checkout point at objects only the repository's store holds.
     const tree = git(root, ['write-tree', ...(away.length ? ['--missing-ok'] : [])], at).trim();

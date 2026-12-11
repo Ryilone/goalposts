@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { buildChangeSet } from '../src/changeset.js';
 import { splitPatch } from '../src/diff.js';
 import { runChecks } from '../src/engine.js';
-import { diffPatch, findGit, git, gitPath, readBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, UntrustedRepoError } from '../src/git.js';
+import { diffPatch, findGit, git, gitPath, outsidePath, readBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, UntrustedRepoError } from '../src/git.js';
 import { resolveSelection } from '../src/selection.js';
 import { only, repo, rules, tempDir, type Repo } from './helpers.js';
 
@@ -607,5 +607,92 @@ describe('symlinks and submodules are not file contents', () => {
     symlinkSync(LINK, path.join(r.root, 'src', 'add.test.ts'));
     const report = await r.check();
     expect(only(report, 'integrity/replaced-by-link').map((f) => [f.file, f.severity])).toEqual([['src/add.test.ts', 'error']]);
+  });
+});
+
+describe('snapshots hold what is on disk', () => {
+  const withGlobal = <T>(file: string, run: () => T, extraPath?: string): T => {
+    const saved = { g: process.env.GIT_CONFIG_GLOBAL, p: process.env.PATH };
+    process.env.GIT_CONFIG_GLOBAL = file;
+    if (extraPath) process.env.PATH = `${extraPath}${path.delimiter}${saved.p}`;
+    try {
+      return run();
+    } finally {
+      if (saved.g === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = saved.g;
+      process.env.PATH = saved.p;
+    }
+  };
+
+  it('whatever ident in .git/info/attributes would store', () => {
+    const r = repo({ 'a.test.ts': TEST, ...SOURCE });
+    snapshotWorktree(r.root);
+    writeFileSync(path.join(r.root, '.git', 'info', 'attributes'), '*.ts ident\n');
+    // On disk the test returns before its assertion; git's ident would store only a comment.
+    const weakened = TEST.replace("it('adds', () => { ", "it('adds', () => { /*$Id: */ return; /*$*/ ");
+    r.write({ 'a.test.ts': weakened });
+    expect(readBlob(r.root, snapshotWorktree(r.root), 'a.test.ts').text).toBe(weakened);
+    plainGit(r, ['add', 'a.test.ts']);
+    expect(plainGit(r, ['show', ':a.test.ts']).stdout).toContain("it('adds', () => { /*$Id$*/ expect");
+  });
+
+  it('whatever working-tree-encoding says, which would make git refuse the file', () => {
+    const r = repo({ 'a.test.ts': TEST, ...SOURCE });
+    snapshotWorktree(r.root);
+    writeFileSync(path.join(r.root, '.git', 'info', 'attributes'), '* working-tree-encoding=UTF-16\n');
+    r.write({ 'a.test.ts': SKIPPED });
+    expect(readBlob(r.root, snapshotWorktree(r.root), 'a.test.ts').text).toBe(SKIPPED);
+    expect(plainGit(r, ['add', 'a.test.ts']).status).not.toBe(0);
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('or stops with an error for a tracked file it cannot read', () => {
+    const r = repo({ 'a.test.ts': TEST, ...SOURCE });
+    snapshotWorktree(r.root);
+    r.write({ 'a.test.ts': SKIPPED });
+    const file = path.join(r.root, 'a.test.ts');
+    chmodSync(file, 0);
+    try {
+      // Left out, it would keep the entry from before the edit and read as unchanged.
+      expect(() => snapshotWorktree(r.root)).toThrow(/a\.test\.ts/);
+    } finally {
+      chmodSync(file, 0o644);
+    }
+  });
+
+  it('runs no filter from the global config but git-lfs', () => {
+    const r = repo({ 'a.ts': '1\n', '.gitattributes': '*.ts filter=strip\n' }).write({ 'a.ts': '2\n' });
+    const marker = markerFor(r, 'strip');
+    const global = path.join(tempDir(), 'global.cfg');
+    writeFileSync(global, `[filter "strip"]\n\tclean = "touch '${sh(marker)}'; echo 1"\n\trequired = true\n`);
+    withGlobal(global, () => {
+      expect(readBlob(r.root, snapshotWorktree(r.root), 'a.ts').text).toBe('2\n');
+      expect(existsSync(marker)).toBe(false);
+      // The filter is real: plain git runs it, and stores what it printed.
+      plainGit(r, ['add', 'a.ts']);
+      expect(existsSync(marker)).toBe(true);
+      expect(plainGit(r, ['show', ':a.ts']).stdout).toBe('1\n');
+    });
+  });
+
+  posixOnly('finds no git-lfs in a folder inside the repository', () => {
+    const r = repo({ 'a.bin': 'x\n', '.gitattributes': '*.bin filter=lfs\n' }).write({ 'a.bin': 'y\n' });
+    const tools = path.join(r.root, 'tools');
+    mkdirSync(tools);
+    const marker = markerFor(r, 'planted');
+    writeFileSync(path.join(tools, 'planted-lfs'), `#!/bin/sh\ntouch '${marker}'\ncat\n`, { mode: 0o755 });
+    const global = path.join(tempDir(), 'global.cfg');
+    writeFileSync(global, '[filter "lfs"]\n\tclean = planted-lfs\n');
+    withGlobal(global, () => {
+      snapshotWorktree(r.root);
+      expect(existsSync(marker)).toBe(false);
+      plainGit(r, ['add', 'a.bin']);
+      expect(existsSync(marker)).toBe(true);
+    }, tools);
+  });
+
+  it('gives git only absolute PATH folders outside the repository', () => {
+    expect(outsidePath('/usr/bin:bin:/repo/tools:/repo:/opt/x:', '/repo', false)).toBe('/usr/bin:/opt/x');
+    // Windows separates entries with ;, and may quote them.
+    expect(outsidePath('/usr/bin;"/opt/x";tools;/repo/bin', '/repo', true)).toBe('/usr/bin;"/opt/x"');
   });
 });

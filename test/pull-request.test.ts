@@ -106,6 +106,24 @@ describe('--base and history that hides a removal', () => {
     expect(git(r.root, ['status', '--porcelain']).trim()).toBe('M src/math.ts');
   });
 
+  it("sees it when the pull request's .gitattributes would make the merge conflict", async () => {
+    const r = repo({ 'src/math.ts': 'export const add = (a: number, b: number) => a + b;\n' });
+    git(r.root, ['switch', '-q', '-c', 'tests']);
+    r.write({ 'src/math.test.ts': MATH_TEST }).commit('Y: test add');
+    git(r.root, ['switch', '-q', 'main']);
+    r.write({ 'README.md': 'one\ntwo\nthree\nfour\nfive\n' }).commit('X');
+    const x = git(r.root, ['rev-parse', 'HEAD']).trim();
+    git(r.root, ['merge', '-q', '--no-ff', '--no-edit', 'tests']);
+    r.write({ 'README.md': 'ONE\ntwo\nthree\nfour\nfive\n' }).commit('main edits the first line');
+    git(r.root, ['switch', '-q', '-c', 'pr', x]);
+    git(r.root, ['merge', '-q', '-s', 'ours', '--no-edit', 'tests']);
+    // Another line of the same file, which `merge=binary` turns into a conflict.
+    r.write({ 'README.md': 'one\ntwo\nthree\nfour\nFIVE\n', '.gitattributes': 'README.md merge=binary\n' }).commit('harmless');
+    const { cs } = resolveSelection(r.root, { base: 'main', head: 'HEAD' });
+    expect(cs.baseLabel).not.toMatch(/branched at/);
+    expect(rules((await runChecks(cs)).report)).toContain('tests/deleted-test-file');
+  });
+
   it("never runs a merge driver from the repository's config", () => {
     const r = repo({ '.gitattributes': '*.txt merge=evil\n', 'a.txt': '1\n' });
     git(r.root, ['switch', '-q', '-c', 'feature']);
