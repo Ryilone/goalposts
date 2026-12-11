@@ -169,7 +169,7 @@ async function cmdCheck(v: Parsed['values']) {
   else if (format === 'pretty') process.stdout.write(`${formatPretty(report, { verbose: v.verbose as boolean })}\n`);
   else fail(`unknown format ${format}`);
   if (v['sarif-file']) writeUserFile(root, v['sarif-file'] as string, `${formatSarif(report)}\n`);
-  if (v['summary-file']) writeFileSync(path.resolve(v['summary-file'] as string), `${formatMarkdown(report)}\n`, { flag: 'a' });
+  if (v['summary-file']) writeUserFile(root, v['summary-file'] as string, `${formatMarkdown(report)}\n`, { append: true });
   process.exitCode = exitCodeFor(report, v['fail-on'] as string | undefined, blockOn);
 }
 

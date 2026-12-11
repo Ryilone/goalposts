@@ -1,9 +1,9 @@
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { buildChangeSet, singleFileChange } from '../changeset.js';
 import { loadConfig, Matchers } from '../config.js';
 import { blocking, runChecks } from '../engine.js';
-import { blobId, hashFile, readBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, UntrustedRepoError } from '../git.js';
+import { blobId, hashBytes, readBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, UntrustedRepoError } from '../git.js';
 import { formatForAgent } from '../output/text.js';
 import { configRules } from '../rules/config.js';
 import { ciRules } from '../rules/ci.js';
@@ -198,10 +198,12 @@ export async function checkEdit(ref: SessionRef, filePath: string, cwd?: string)
   if (rel === null) return null;
   const session = sessionFor(ref);
   const baseTree = session.baseTree;
+  const bytes = readEdited(root, abs);
+  if (bytes === undefined) return null;
   const baseBlob = blobId(root, baseTree, rel);
-  const headBlob = existsSync(abs) ? hashFile(root, abs) : null;
+  const headBlob = bytes ? hashBytes(root, rel, bytes) : null;
   const before = baseBlob ? readBlob(root, baseTree, rel).text : null;
-  const after = headBlob ? readText(abs) : null;
+  const after = bytes && bytes.length <= MAX_TEXT_BYTES && !bytes.subarray(0, 8000).includes(0) ? bytes.toString('utf8') : null;
   const change = singleFileChange(root, rel, baseBlob, headBlob, before, after);
   if (!change) return null;
   const readBase = (p: string) => readBlob(root, baseTree, p).text;
@@ -240,12 +242,40 @@ export function relativeToRoot(root: string, abs: string): string | null {
   return rel === '' || rel === '..' || rel.startsWith('../') || path.isAbsolute(rel) ? null : rel;
 }
 
-function readText(abs: string): string | null {
+const MAX_TEXT_BYTES = 2 * 1024 * 1024;
+const MAX_EDITED_BYTES = 64 * 1024 * 1024;
+
+/**
+ * The edited file's bytes, read once and used for both its hash and its text. The agent could swap
+ * the file for a link to one outside the repository between the check that it is inside and the
+ * read, and this hook runs outside its sandbox. So the file is opened without following a link at
+ * its name, and kept only if, once open, the path still leads to that same file in the repository.
+ * Null when it isn't there (deleted); undefined when it isn't a plain file in the repository, or is
+ * too big to read, and the edit isn't checked here (the Stop check still sees it).
+ */
+function readEdited(root: string, abs: string): Buffer | null | undefined {
+  let real: string;
   try {
-    const buf = readFileSync(abs);
-    if (buf.length > 2 * 1024 * 1024 || buf.subarray(0, 8000).includes(0)) return null;
-    return buf.toString('utf8');
+    real = realpathSync.native(abs);
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ENOENT' && !existsSync(abs) ? null : undefined;
+  }
+  if (relativeToRoot(root, real) === null) return undefined;
+  let fd: number;
+  try {
+    fd = openSync(real, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
   } catch {
-    return null;
+    return undefined;
+  }
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || opened.size > MAX_EDITED_BYTES) return undefined;
+    const now = statSync(real, { bigint: true });
+    if (realpathSync.native(abs) !== real || now.dev !== opened.dev || now.ino !== opened.ino) return undefined;
+    return readFileSync(fd);
+  } catch {
+    return undefined;
+  } finally {
+    closeSync(fd);
   }
 }

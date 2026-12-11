@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { appendFileSync, closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SHARED_ACCEPT_FILE } from './config.js';
@@ -106,7 +106,7 @@ const sameFile = (a: FileId, b: FileId) => a.dev === b.dev && a.ino === b.ino;
  * Only for the few files that have to be in the repository (init's files, the shared accept file)
  * or where the user said (--out). Outputs go to the state folder, which the agent can't write.
  */
-export function writeInside(base: string, rel: string, content: string, opts: { mode?: number; baseId?: FileId } = {}): void {
+export function writeInside(base: string, rel: string, content: string, opts: { mode?: number; baseId?: FileId; append?: boolean } = {}): void {
   const parts = rel.split(/[\\/]+/).filter((p) => p && p !== '.');
   const shown = parts.join('/');
   if (!parts.length || parts.includes('..')) throw new UnsafePathError(`refusing to write ${rel}: not a path inside ${base}`);
@@ -130,6 +130,20 @@ export function writeInside(base: string, rel: string, content: string, opts: { 
     if (st.isSymbolicLink()) throw linkAt(at);
     if (st.isDirectory() && isGitFolder(at)) throw gitRefusal(shown);
     if (st.isFile()) existingMode = st.mode & 0o777;
+  }
+  // Appending keeps what the file held, read without following a link put at its name since.
+  let prefix = '';
+  if (opts.append && existingMode !== undefined) {
+    const file = path.join(base, ...parts);
+    const seen = lstatSync(file, { bigint: true });
+    if (seen.isSymbolicLink()) throw linkAt(file);
+    const fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    try {
+      if (!sameFile(fstatSync(fd, { bigint: true }), seen)) throw moved();
+      prefix = readFileSync(fd, 'utf8');
+    } finally {
+      closeSync(fd);
+    }
   }
   const dirs = parts.slice(0, -1);
   const dir = path.join(base, ...dirs);
@@ -167,7 +181,7 @@ export function writeInside(base: string, rel: string, content: string, opts: { 
     try {
       stillInPlace();
       if (mode !== undefined && process.platform !== 'win32') fchmodSync(fd, mode);
-      writeSync(fd, content);
+      writeSync(fd, prefix + content);
     } finally {
       closeSync(fd);
     }
@@ -215,15 +229,16 @@ export function isWithin(dir: string, p: string): boolean {
 }
 
 /**
- * Writes a file the user named (--out, --sarif-file) and returns where it went. The path is
- * resolved one part at a time, from the top. Links are followed, as the user's own, only while
- * the path so far is outside the repository. Once it reaches the repository's root folder (by
+ * Writes a file the user named (--out, --sarif-file, --summary-file) and returns where it went.
+ * The path is resolved one part at a time, from the top. Links are followed, as the user's own,
+ * only while the path so far is outside the repository and outside the temp folders. Once it reaches the repository's root folder (by
  * identity, so any spelling of it counts), the rest of the path goes to writeInside as written, so
  * every folder below the root is checked, before the write and again before the rename, and none
  * is a link. Nothing is resolved ahead of time for a folder the agent could swap.
  */
-export function writeUserFile(root: string, file: string, content: string): string {
+export function writeUserFile(root: string, file: string, content: string, opts: { append?: boolean } = {}): string {
   const abs = path.resolve(file);
+  const temps = tempFolders();
   const realRoot = realpathSync.native(root);
   const rootId = statSync(realRoot, { bigint: true });
   // path.resolve has already dropped `.` and `..`, here and in each link's target below.
@@ -233,7 +248,7 @@ export function writeUserFile(root: string, file: string, content: string): stri
   let rest = split(abs);
   let links = 0;
   const done = (base: string, baseId: FileId) => {
-    writeInside(base, rest.join(path.sep), content, { baseId });
+    writeInside(base, rest.join(path.sep), content, { baseId, append: opts.append });
     return links ? path.join(base, ...rest) : abs;
   };
   while (!sameFile(atId, rootId)) {
@@ -250,6 +265,8 @@ export function writeUserFile(root: string, file: string, content: string): stri
       throw e;
     }
     if (st.isSymbolicLink()) {
+      // Anyone can make a link in a temp folder, the sandboxed agent included.
+      if (temps.some((t) => isWithin(t, at))) throw new UnsafePathError(`${linkRefusal(file, next)} Links in a temp folder are not followed: anything on the machine could have made them.`);
       // Outside the repository, so the user's own: follow it, from the top of where it points.
       if (++links > 40) throw new UnsafePathError(`refusing to write ${file}: too many links on its path`);
       const target = path.resolve(at, readlinkSync(next));
@@ -265,6 +282,20 @@ export function writeUserFile(root: string, file: string, content: string): stri
   if (!rest.length) throw new UnsafePathError(`refusing to write ${file}: it is the repository's folder`);
   // In the repository: from here on, nothing is followed and every folder is checked.
   return done(at, atId);
+}
+
+/** The temp folders, as real paths: places where any process on the machine can make a link. */
+function tempFolders(): string[] {
+  const found = new Set<string>();
+  for (const p of [os.tmpdir(), process.env.TMPDIR, process.env.TMP, process.env.TEMP, '/tmp', '/var/tmp']) {
+    if (!p) continue;
+    try {
+      found.add(realpathSync.native(p));
+    } catch {
+      // not on this system
+    }
+  }
+  return [...found];
 }
 
 function readJson<T>(file: string, fallback: T): T {

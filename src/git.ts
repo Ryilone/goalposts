@@ -27,10 +27,11 @@ const GIT_TIMEOUT_MS = 90_000;
 let gitExe: { key: string; exe: string } | undefined;
 
 /**
- * Where git is, found on PATH (again when PATH changes). Run by its bare name, git is looked for in the folder it is
- * run in first on Windows, which is the repository: a git.exe the agent put there would run as the
- * user. So only absolute PATH entries outside the folder goalposts started in are searched, and on
- * Windows a git that isn't on them is an error rather than a search of the repository.
+ * Where git is, found on PATH (again when PATH changes). Run by its bare name, git is looked for
+ * in the folder it runs in first on Windows, which is the repository, so a git.exe the agent put
+ * there would run as the user; a relative PATH entry (`.`, or an empty one) does the same anywhere.
+ * So only absolute PATH entries outside the folder goalposts started in are searched, and a git
+ * that isn't on them is an error rather than a search of the repository.
  */
 export function gitPath(): string {
   const searchPath = process.env.PATH ?? '';
@@ -38,9 +39,10 @@ export function gitPath(): string {
   if (gitExe?.key === key) return gitExe.exe;
   const win = process.platform === 'win32';
   const found = findGit(searchPath, process.cwd(), win);
-  if (!found && win) throw new GitError('could not find git.exe on PATH, outside the current folder');
-  gitExe = { key, exe: found ?? 'git' };
-  return gitExe.exe;
+  // A bare name would be looked for in the folders this skipped, which are the repository's.
+  if (!found) throw new GitError(`could not find ${win ? 'git.exe' : 'git'} in an absolute folder on PATH outside the current folder`);
+  gitExe = { key, exe: found };
+  return found;
 }
 
 /** The first git on searchPath in an absolute folder outside cwd, or null. */
@@ -721,9 +723,9 @@ export function blobId(root: string, tree: string, filePath: string): string | n
   return out || null;
 }
 
-/** Writes a file's contents to goalposts' store, as a snapshot would record it. */
-export function hashFile(root: string, absPath: string): string {
-  const id = git(root, ['hash-object', '-w', '--', absPath], { store: 'own' }).trim();
+/** Writes a file's contents, read by the caller, to goalposts' store as a snapshot would record it at rel. */
+export function hashBytes(root: string, rel: string, bytes: Buffer): string {
+  const id = git(root, ['hash-object', '-w', '--stdin', `--path=${rel}`], { store: 'own', input: bytes }).trim();
   wroteObjects();
   return id;
 }
