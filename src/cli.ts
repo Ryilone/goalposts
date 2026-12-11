@@ -266,7 +266,7 @@ async function cmdAccept(v: Parsed['values'], ids: string[]) {
     }
   }
   const at = new Date().toISOString();
-  addAccepted(root, found.map(({ id, f }) => ({ id, reason, at, rule: f?.rule, file: f?.file, message: f?.message })), Boolean(v.shared));
+  addAccepted(root, found.map(({ id, f }) => ({ id, ...(f?.digest ? { digest: f.digest } : {}), reason, at, rule: f?.rule, file: f?.file, message: f?.message })), Boolean(v.shared));
   process.stdout.write(`Accepted ${ids.length} finding${ids.length === 1 ? '' : 's'}${v.shared ? ' on this machine and in goalposts.accepted.json (it counts in CI from the next change after it is committed)' : ' on this machine'}.\n`);
 }
 

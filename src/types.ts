@@ -39,6 +39,9 @@ export interface FileChange {
   linkTarget?: string;
   /** The same for a symlink or submodule before the change. A link that became a file has all its lines as added. */
   oldLinkTarget?: string;
+  /** The git blob ids of each side, where known: what an accept of a whole-file finding is bound to. */
+  oldBlob?: string;
+  newBlob?: string;
   hunks: Hunk[];
   /** New-side line numbers that were added. */
   addedLines: Set<number>;
@@ -84,8 +87,10 @@ export interface Finding {
   hint?: string;
   /** For a check that slid down a scale (assertion strength, lint level): the scale, low to high, and both positions. */
   levels?: { scale: string[]; before: number; after: number };
-  /** Stable key used to accept a finding. Filled in by the engine. */
+  /** Short id shown to people and typed into `goalposts accept`. Filled in by the engine. */
   id: string;
+  /** The full SHA-1 the short id is cut from, which an accept is matched on. Filled in by the engine. */
+  digest?: string;
   /** Extra text folded into the id so two findings on one line stay distinct. */
   key?: string;
   accepted?: { reason: string; at: string };

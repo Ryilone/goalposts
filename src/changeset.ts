@@ -139,6 +139,8 @@ export function buildChangeSet(opts: BuildOptions): ChangeSet {
       binary: before.binary || after.binary,
       ...(e.oldMode ? { oldMode: e.oldMode } : {}),
       ...(e.newMode ? { newMode: e.newMode } : {}),
+      ...(status !== 'added' && e.oldId ? { oldBlob: e.oldId } : {}),
+      ...(status !== 'deleted' && e.newId ? { newBlob: e.newId } : {}),
       ...link,
       ...oldLink,
       hunks,
@@ -175,5 +177,5 @@ export function singleFileChange(root: string, filePath: string, baseBlob: strin
     hunks = [{ oldStart: 1, oldLines: lines.length, newStart: 0, newLines: 0, header: '', lines: lines.map((text, i) => ({ kind: 'del' as const, text, oldNo: i + 1 })) }];
   }
   const status: FileStatus = !baseBlob ? 'added' : !headBlob ? 'deleted' : 'modified';
-  return { path: filePath, status, before, after, binary: false, hunks, ...lineSets(hunks) };
+  return { path: filePath, status, before, after, binary: false, ...(baseBlob ? { oldBlob: baseBlob } : {}), ...(headBlob ? { newBlob: headBlob } : {}), hunks, ...lineSets(hunks) };
 }

@@ -433,6 +433,8 @@ export function acceptedFile(root: string): string {
 
 export interface AcceptedEntry {
   id: string;
+  /** The finding's full digest, which the accept is matched on; missing in accepts made before it was kept. */
+  digest?: string;
   reason: string;
   at: string;
   rule?: string;
@@ -447,7 +449,8 @@ function asEntries(v: unknown): AcceptedEntry[] {
   const str = (x: unknown) => (typeof x === 'string' ? x : undefined);
   for (const e of v as Record<string, unknown>[]) {
     if (!e || typeof e !== 'object' || typeof e.id !== 'string' || typeof e.reason !== 'string') continue;
-    out.push({ id: e.id, reason: e.reason, at: str(e.at) ?? '', rule: str(e.rule), file: str(e.file), message: str(e.message) });
+    const digest = typeof e.digest === 'string' && /^[0-9a-f]{40,64}$/.test(e.digest) ? e.digest : undefined;
+    out.push({ id: e.id, ...(digest ? { digest } : {}), reason: e.reason, at: str(e.at) ?? '', rule: str(e.rule), file: str(e.file), message: str(e.message) });
   }
   return out;
 }

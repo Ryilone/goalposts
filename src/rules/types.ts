@@ -12,7 +12,7 @@ export interface RuleContext {
   ruleDefaults: Map<string, Severity>;
 }
 
-export type Draft = Omit<Finding, 'id' | 'severity'> & { severity?: Finding['severity'] };
+export type Draft = Omit<Finding, 'id' | 'digest' | 'severity'> & { severity?: Finding['severity'] };
 
 export interface Rule {
   meta: RuleMeta;

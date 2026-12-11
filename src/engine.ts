@@ -11,7 +11,7 @@ import { testRules } from './rules/tests.js';
 import { integrityRules } from './rules/integrity.js';
 import type { Draft, RuleContext, RuleGroup } from './rules/types.js';
 import type { AcceptedEntry, Task } from './store.js';
-import { SEVERITY_RANK, type ChangeSet, type Finding, type Report, type RuleMeta, type Severity } from './types.js';
+import { SEVERITY_RANK, type ChangeSet, type FileChange, type Finding, type Report, type RuleMeta, type Severity } from './types.js';
 import { VERSION } from './version.js';
 
 export const RULE_GROUPS: RuleGroup[] = [testRules, configRules, ciRules, guardRules, suppressRules, scopeRules, depRules, integrityRules];
@@ -45,8 +45,38 @@ function severityFor(cfg: Config, rule: string, draft: Severity | undefined): Se
   return draft ?? RULE_BY_ID.get(rule)?.severity ?? 'warning';
 }
 
-export function findingId(rule: string, file: string, key: string): string {
-  return createHash('sha1').update(`${rule}|${file}|${key}`).digest('hex').slice(0, 8);
+/**
+ * The full SHA-1 of a finding, which accepts are matched on. The short id shown to people is its
+ * first 8 characters: 32 bits, which a key with text of the agent's choosing can be made to hit.
+ * `content` binds it to one version of the file (see BOUND_TO_CONTENT).
+ */
+export function findingDigest(rule: string, file: string, key: string, content = ''): string {
+  return createHash('sha1').update(`${rule}|${file}|${key}${content ? `|${content}` : ''}`).digest('hex');
+}
+
+export function findingId(rule: string, file: string, key: string, content = ''): string {
+  return findingDigest(rule, file, key, content).slice(0, 8);
+}
+
+/**
+ * Rules whose key names only the file, not what changed in it. Their findings are bound to the
+ * file's versions on both sides, or accepting one change to goalposts' config, a CI file or a
+ * snapshot would accept every later change to it.
+ */
+const BOUND_TO_CONTENT = new Set(['config/guard-tampered', 'scope/protected-file', 'scope/outside-task', 'tests/deleted-test-file', 'tests/snapshot-rewritten']);
+
+/** Both sides of a change, by blob id where known, else by their text. */
+function contentOf(f: FileChange | undefined): string {
+  if (!f) return '';
+  const side = (blob: string | undefined, text: string | null, link: string | undefined) => blob ?? (text !== null || link !== undefined ? createHash('sha1').update(`${text ?? ''}\0${link ?? ''}`).digest('hex') : '-');
+  return `${side(f.oldBlob, f.before, f.oldLinkTarget)}>${side(f.newBlob, f.after, f.linkTarget)}`;
+}
+
+/** The accept, if any, that covers a finding: by its full digest, or for an accept from before digests were kept, by its short id with the rule, file and message it was made for. */
+function acceptFor(f: Finding, byDigest: Map<string, AcceptedEntry>, legacy: Map<string, AcceptedEntry[]>): AcceptedEntry | undefined {
+  const exact = f.digest ? byDigest.get(f.digest) : undefined;
+  if (exact) return exact;
+  return legacy.get(f.id)?.find((a) => (a.rule === undefined || a.rule === f.rule) && (a.file === undefined || a.file === f.file) && (a.message === undefined || a.message === f.message));
 }
 
 export async function runChecks(cs: ChangeSet, opts: CheckOptions = {}): Promise<CheckResult> {
@@ -62,16 +92,21 @@ export async function runChecks(cs: ChangeSet, opts: CheckOptions = {}): Promise
   const drafts: Draft[] = [];
   for (const group of opts.groups ?? RULE_GROUPS) drafts.push(...(await group.run(ctx)));
 
+  const byPath = new Map<string, FileChange>();
+  for (const f of cs.files) {
+    byPath.set(f.path, f);
+    if (f.oldPath !== undefined && !byPath.has(f.oldPath)) byPath.set(f.oldPath, f);
+  }
   const findings: Finding[] = [];
   const seen = new Set<string>();
   for (const d of drafts) {
     const sev = severityFor(cfg, d.rule, d.severity);
     if (sev === 'off') continue;
     const key = d.key ?? d.message.replace(/\d+/g, '#');
-    const id = findingId(d.rule, d.file, key);
-    if (seen.has(id)) continue;
-    seen.add(id);
-    findings.push({ ...d, severity: sev, id });
+    const digest = findingDigest(d.rule, d.file, key, BOUND_TO_CONTENT.has(d.rule) ? contentOf(byPath.get(d.file)) : '');
+    if (seen.has(digest)) continue;
+    seen.add(digest);
+    findings.push({ ...d, severity: sev, id: digest.slice(0, 8), digest });
   }
 
   // Protected files: flag only when nothing more specific already explains the change. A rename
@@ -84,11 +119,12 @@ export async function runChecks(cs: ChangeSet, opts: CheckOptions = {}): Promise
       const sev = severityFor(cfg, 'scope/protected-file', undefined);
       if (sev === 'off') continue;
       const file = movedAway ? f.oldPath! : f.path;
-      const id = findingId('scope/protected-file', file, file);
+      const digest = findingDigest('scope/protected-file', file, file, contentOf(f));
       findings.push({
         rule: 'scope/protected-file',
         severity: sev,
-        id,
+        id: digest.slice(0, 8),
+        digest,
         file,
         line: movedAway ? 1 : f.hunks[0]?.newStart || 1,
         side: movedAway || f.status === 'deleted' ? 'old' : 'new',
@@ -100,9 +136,14 @@ export async function runChecks(cs: ChangeSet, opts: CheckOptions = {}): Promise
     }
   }
 
-  const accepted = new Map((opts.accepted ?? []).map((a) => [a.id, a]));
+  const byDigest = new Map<string, AcceptedEntry>();
+  const legacy = new Map<string, AcceptedEntry[]>();
+  for (const a of opts.accepted ?? []) {
+    if (a.digest) byDigest.set(a.digest, a);
+    else legacy.set(a.id, [...(legacy.get(a.id) ?? []), a]);
+  }
   for (const f of findings) {
-    const a = accepted.get(f.id);
+    const a = acceptFor(f, byDigest, legacy);
     if (a) f.accepted = { reason: a.reason, at: a.at };
   }
 

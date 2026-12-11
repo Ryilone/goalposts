@@ -215,7 +215,7 @@ Python tool settings can move between the files listed above without a finding. 
 
 ## Accepting a finding
 
-Sometimes a check really should change. A person runs `goalposts accept <id> --reason "…"` in a terminal and the finding stops counting on that machine. The id is stable across runs, so accepting it once is enough. Accepted findings are stored outside the repository, with the rest of what goalposts trusts (see [Where state lives](#where-state-lives)).
+Sometimes a check really should change. A person runs `goalposts accept <id> --reason "…"` in a terminal and the finding stops counting on that machine. The id is stable across runs, so accepting it once is enough. The accept is kept with the finding's full SHA-1, which it is matched on: the 8 characters shown are for typing, and a finding made to share them is not covered. A finding about a whole file (a change to goalposts' config or a protected file, a deleted test file, a rewritten snapshot, a file outside the task) is bound to that version of the file, so a later change to it is a new finding. Accepts made by goalposts 0.2 or earlier count only for a finding with the same rule, file and message. Accepted findings are stored outside the repository, with the rest of what goalposts trusts (see [Where state lives](#where-state-lives)).
 
 With `--shared` the entry also goes to `goalposts.accepted.json`, which you commit and review like any other file. Like the config, that file is read from the version before the change, so an entry counts from the next change on and an agent can't accept its own findings by editing it. Adding entries to it is an error, so the pre-commit hook and CI make a person look at it.
 
