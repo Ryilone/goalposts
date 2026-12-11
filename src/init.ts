@@ -29,9 +29,9 @@ export interface InitStep {
 }
 
 /**
- * How the git pre-commit hook calls goalposts: the project's own install if it has one, else this
- * exact build. The agent hooks don't use this (see pinRuntime): a git hook only runs in a commit,
- * which an agent can skip with --no-verify anyway, and .husky/pre-commit is shared with the team.
+ * How .husky/pre-commit calls goalposts: the project's own install if it has one, else this exact
+ * build. That file is shared with the team, so it can't name a copy on this machine; the hook in
+ * .git/hooks is this machine's own and runs the pinned copy (see pinRuntime), like the agent hooks.
  */
 export function detectCommand(root: string): string {
   if (existsSync(path.join(root, 'node_modules', '.bin', 'goalposts'))) return 'npx --no-install goalposts';
@@ -436,6 +436,9 @@ function installCodex(root: string, cmd: string, steps: InitStep[]) {
   steps.push({ what: 'Codex hooks', path: rel, status: existed ? 'updated' : 'created', note: 'they run in a trusted project once you review them in Codex with /hooks' });
 }
 
+const HUSKY_NOTE = "a commit runs the goalposts in the project's node_modules, which an agent can change: look over that folder before committing after an agent session";
+const GIT_HOOK_HEAD = '#!/bin/sh\n# Added by goalposts init: blocks commits that weaken tests or checks.\n';
+
 function installGitHook(root: string, cmd: string, steps: InitStep[]) {
   const line = `${cmd} check --staged`;
   const husky = path.join(root, '.husky');
@@ -443,22 +446,30 @@ function installGitHook(root: string, cmd: string, steps: InitStep[]) {
     const file = path.join(husky, 'pre-commit');
     const current = existsSync(file) ? readFileSync(file, 'utf8') : '';
     if (current.includes('goalposts')) {
-      steps.push({ what: 'pre-commit hook', path: '.husky/pre-commit', status: 'unchanged' });
+      steps.push({ what: 'pre-commit hook', path: '.husky/pre-commit', status: 'unchanged', note: HUSKY_NOTE });
       return;
     }
     writeInside(root, '.husky/pre-commit', `${current}${current && !current.endsWith('\n') ? '\n' : ''}${line}\n`, { mode: 0o755 });
-    steps.push({ what: 'pre-commit hook', path: '.husky/pre-commit', status: current ? 'updated' : 'created' });
+    steps.push({ what: 'pre-commit hook', path: '.husky/pre-commit', status: current ? 'updated' : 'created', note: HUSKY_NOTE });
     return;
   }
   const git = gitDir(root);
   const file = path.join(git, 'hooks', 'pre-commit');
+  const content = `${GIT_HOOK_HEAD}${line}\n`;
   if (existsSync(file)) {
     const current = readFileSync(file, 'utf8');
-    if (current.includes('goalposts')) steps.push({ what: 'pre-commit hook', path: '.git/hooks/pre-commit', status: 'unchanged' });
+    // One init wrote, perhaps running the project's install, is pointed at the pinned copy; a hook of
+    // the user's own is left alone.
+    const ours = current.startsWith(GIT_HOOK_HEAD) && /^[^\n]+ check --staged\n$/.test(current.slice(GIT_HOOK_HEAD.length));
+    const runner = ours ? parseHookCommand(current.slice(GIT_HOOK_HEAD.length).replace(/ check --staged\n$/, ' hook x')) : null;
+    if (runner && current !== content) {
+      writeInside(git, 'hooks/pre-commit', content, { mode: 0o755 });
+      steps.push({ what: 'pre-commit hook', path: '.git/hooks/pre-commit', status: 'updated' });
+    } else if (current.includes('goalposts')) steps.push({ what: 'pre-commit hook', path: '.git/hooks/pre-commit', status: 'unchanged' });
     else steps.push({ what: 'pre-commit hook', path: '.git/hooks/pre-commit', status: 'skipped', note: `a pre-commit hook already exists; add this line to it: ${line}` });
     return;
   }
-  writeInside(git, 'hooks/pre-commit', `#!/bin/sh\n# Added by goalposts init: blocks commits that weaken tests or checks.\n${line}\n`, { mode: 0o755 });
+  writeInside(git, 'hooks/pre-commit', content, { mode: 0o755 });
   steps.push({ what: 'pre-commit hook', path: '.git/hooks/pre-commit', status: 'created' });
 }
 
@@ -620,17 +631,19 @@ export function runInit(root: string, opts: InitOptions): InitStep[] {
   const steps: InitStep[] = [];
   let agentCmd = opts.command;
   let pinned: PinnedRuntime | undefined;
+  // git runs .git/hooks/pre-commit as the user, outside any sandbox, so it runs the pinned copy too.
+  const husky = existsSync(path.join(root, '.husky'));
   // Pinned before anything is written, so a copy that can't be made leaves the repository as it was.
-  if (!agentCmd && (opts.claude || opts.cursor || opts.codex)) {
+  if (!agentCmd && (opts.claude || opts.cursor || opts.codex || (opts.gitHook && !husky))) {
     pinned = pinRuntime(opts.packageRoot, root);
     agentCmd = nodeCommand(pinned.cli);
   }
   writeConfig(root, steps);
-  if (pinned) steps.push({ what: 'goalposts for hooks', path: pinned.dir, status: pinned.created ? 'created' : 'unchanged', note: 'a private copy the agent hooks run, outside the repository' });
+  if (pinned) steps.push({ what: 'goalposts for hooks', path: pinned.dir, status: pinned.created ? 'created' : 'unchanged', note: 'a private copy the hooks run, outside the repository' });
   if (opts.claude) installClaude(root, agentCmd!, steps);
   if (opts.cursor) installCursor(root, agentCmd!, steps);
   if (opts.codex) installCodex(root, agentCmd!, steps);
-  if (opts.gitHook) installGitHook(root, opts.command ?? detectCommand(root), steps);
+  if (opts.gitHook) installGitHook(root, husky ? (opts.command ?? detectCommand(root)) : agentCmd!, steps);
   if (opts.githubAction) installAction(root, steps);
   if (opts.agentsMd) installAgentsMd(root, steps);
   return steps;

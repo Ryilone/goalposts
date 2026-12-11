@@ -89,6 +89,42 @@ describe('agent hooks run a pinned copy of goalposts', () => {
     expect(steps.find((s) => s.path === '.claude/settings.json')?.status).toBe('updated');
   });
 
+  it('has the pre-commit hook in .git/hooks run the pinned copy, which git runs as the user outside any sandbox', () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    r.write({ 'node_modules/.bin/goalposts': '#!/bin/sh\nexit 0\n', 'node_modules/goalposts/package.json': '{}' });
+    const version = uniqueVersion();
+    runInit(r.root, { gitHook: true, packageRoot: fakeInstall(version) });
+    const hook = readFileSync(path.join(gitDir(r.root), 'hooks', 'pre-commit'), 'utf8');
+    expect(hook).not.toContain('npx');
+    expect(hook).toMatch(new RegExp(`^node ".+${version.replace(/\./g, '\\.')}.+cli\\.js" check --staged$`, 'm'));
+    const out = execSync(hook.trim().split('\n').pop()!, { cwd: r.root, encoding: 'utf8' });
+    expect(out.trim()).toBe('pinned a(b,c2) c1 check --staged');
+  });
+
+  it('repoints a pre-commit hook an older init wrote, and leaves one of the user\'s own alone', () => {
+    const older = '#!/bin/sh\n# Added by goalposts init: blocks commits that weaken tests or checks.\nnpx --no-install goalposts check --staged\n';
+    const r = repo({ 'a.ts': 'a\n' });
+    const hook = path.join(gitDir(r.root), 'hooks', 'pre-commit');
+    writeFileSync(hook, older);
+    const steps = runInit(r.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) });
+    expect(readFileSync(hook, 'utf8')).toMatch(/^node ".+cli\.js" check --staged$/m);
+    expect(steps.find((s) => s.what === 'pre-commit hook')?.status).toBe('updated');
+
+    const own = `${older}./scripts/lint.sh\n`;
+    writeFileSync(hook, own);
+    expect(runInit(r.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) }).find((s) => s.what === 'pre-commit hook')?.status).toBe('unchanged');
+    expect(readFileSync(hook, 'utf8')).toBe(own);
+  });
+
+  it('keeps the shared Husky hook portable, and says what it runs', () => {
+    const r = repo({ '.husky/.keep': '' });
+    r.write({ 'node_modules/.bin/goalposts': '#!/bin/sh\nexit 0\n' });
+    const steps = runInit(r.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) });
+    expect(readFileSync(path.join(r.root, '.husky', 'pre-commit'), 'utf8')).toBe('npx --no-install goalposts check --staged\n');
+    expect(steps.find((s) => s.what === 'pre-commit hook')?.note).toMatch(/node_modules, which an agent can change/);
+    expect(steps.some((s) => s.what === 'goalposts for hooks')).toBe(false);
+  });
+
   const cursorStop = (root: string) => JSON.stringify({ ...cursorCommon(root, 'stop'), status: 'completed', loop_count: 0 });
 
   it('lets the Claude Code hooks step aside under Cursor for the pinned copy, but not for code in the repository', async () => {
