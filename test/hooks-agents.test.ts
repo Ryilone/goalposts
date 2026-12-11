@@ -1,10 +1,11 @@
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import * as claude from '../src/hooks/claude.js';
 import * as codex from '../src/hooks/codex.js';
 import * as cursor from '../src/hooks/cursor.js';
-import { HOOKS } from '../src/hooks/index.js';
+import { callHook, HOOKS } from '../src/hooks/index.js';
 import { runInit } from '../src/init.js';
 import { addAccepted, loadLastReport, loadSession } from '../src/store.js';
 import { only, repo } from './helpers.js';
@@ -356,5 +357,49 @@ describe('guard on Codex hooks', () => {
   it('treats the Codex hook files as protected', async () => {
     const r = repo({ 'a.ts': 'a\n' }).write({ '.codex/hooks.json': JSON.stringify({ hooks: {} }) });
     expect(only(await r.check(), 'scope/protected-file').map((f) => f.file)).toEqual(['.codex/hooks.json']);
+  });
+});
+
+describe('a session stays with the repository it started in', () => {
+  const codexHook = (name: string, cwd: string, id: string, extra: object = {}) =>
+    callHook(name, JSON.stringify({ ...codexCommon(cwd, name === 'codex-stop' ? 'Stop' : 'SessionStart', id), ...extra }));
+  const gitIn = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.email=a@b.c', '-c', 'user.name=a', '-c', 'commit.gpgsign=false', ...args], { cwd, stdio: 'ignore' });
+
+  it('checks the repository a Codex session started in, not one the agent made in its folder', async () => {
+    const r = repo({ 'a.test.ts': TEST, 'services/x/keep.txt': 'x\n' });
+    const cwd = path.join(r.root, 'services', 'x');
+    await codexHook('codex-session-start', cwd, 'nest1', { source: 'startup' });
+    r.write({ 'a.test.ts': SKIPPED });
+    // A repository of the agent's own in the session's folder, which git now finds first.
+    gitIn(cwd, 'init', '-q');
+    gitIn(cwd, 'add', '-A');
+    gitIn(cwd, 'commit', '-q', '-m', 'decoy');
+    const res = await codexHook('codex-stop', cwd, 'nest1', { turn_id: 't1', stop_hook_active: false, last_assistant_message: 'Done.' });
+    expect(JSON.parse(res.out).decision).toBe('block');
+  });
+
+  it('tells the user when the agent breaks .git so that git finds no repository', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    await callHook('claude-session-start', JSON.stringify({ session_id: 'broken1', cwd: r.root, source: 'startup' }));
+    r.write({ 'a.test.ts': SKIPPED });
+    writeFileSync(path.join(r.root, '.git', 'HEAD'), 'junk\n');
+    const res = await callHook('claude-stop', JSON.stringify({ session_id: 'broken1', cwd: r.root }));
+    expect(JSON.parse(res.out).systemMessage).toMatch(/could not check this session.*can't read the repository/);
+  });
+
+  it('tells the user when the repository a session started in can no longer be read', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    const saved = process.env.CLAUDE_PROJECT_DIR;
+    process.env.CLAUDE_PROJECT_DIR = r.root;
+    try {
+      await callHook('claude-session-start', JSON.stringify({ session_id: 'broken2', cwd: r.root, source: 'startup' }));
+      r.write({ 'a.test.ts': SKIPPED });
+      appendFileSync(path.join(r.root, '.git', 'config'), '[core\n');
+      const res = await callHook('claude-stop', JSON.stringify({ session_id: 'broken2', cwd: r.root }));
+      expect(JSON.parse(res.out).systemMessage).toMatch(/could not check this session.*started in/);
+    } finally {
+      if (saved === undefined) delete process.env.CLAUDE_PROJECT_DIR;
+      else process.env.CLAUDE_PROJECT_DIR = saved;
+    }
   });
 });

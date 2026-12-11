@@ -175,13 +175,30 @@ function repositoryFolder(dir: string): string | null {
 }
 
 /**
+ * For a folder git can't find a repository for although one is there: the agent can break .git
+ * (a bad HEAD or config) so that git calls it no repository. Passing over it, as over a folder
+ * without one, would skip the check exactly when it was broken, so it is an UntrustedRepoError.
+ */
+function unreadable(cwd: string, why: string): UntrustedRepoError | null {
+  const holder = repositoryFolder(cwd);
+  if (holder === null) return null;
+  return new UntrustedRepoError(`git can't read the repository in ${holder} (${why.trim().split('\n')[0]}). goalposts won't pass over it. Repair it (git status shows what is wrong).`);
+}
+
+/**
  * The working tree that holds cwd. A repository's core.worktree can point git at another folder,
  * say a pristine copy in the temp folder or the folder above, which would then be checked in place
  * of the real one; that is refused with an UntrustedRepoError.
  */
 export function repoRoot(cwd: string): string {
-  const [inside, top] = git(cwd, ['rev-parse', '--is-inside-work-tree', '--show-toplevel'], { allowFail: true }).split('\n').map((l) => l.trim());
-  if (!top) throw new GitError(`${cwd} is not inside a git repository`);
+  let out: string;
+  try {
+    out = git(cwd, ['rev-parse', '--is-inside-work-tree', '--show-toplevel'], { allowFail: true });
+  } catch (e) {
+    throw unreadable(cwd, (e as Error).message) ?? e;
+  }
+  const [inside, top] = out.split('\n').map((l) => l.trim());
+  if (!top) throw unreadable(cwd, 'git does not read it as a repository') ?? new GitError(`${cwd} is not inside a git repository`);
   const holder = repositoryFolder(cwd);
   if (inside !== 'true' || (holder !== null && canonicalPath(holder) !== canonicalPath(top))) {
     throw new UntrustedRepoError(

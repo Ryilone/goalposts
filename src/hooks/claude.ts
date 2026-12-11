@@ -1,5 +1,5 @@
 import { hasCursorHook, isCursorInput } from './cursor.js';
-import { checkEdit, checkStop, failureNote, findRoot, parseJson, startSession, type SessionRef } from './session.js';
+import { checkEdit, checkStop, failureNote, findRoot, parseJson, sessionRoot, startSession, type SessionRef } from './session.js';
 
 /**
  * Claude Code hooks: SessionStart, PostToolUse (Edit|Write|MultiEdit) and Stop, installed in
@@ -27,19 +27,17 @@ interface HookInput {
  * step into a repository of its own (`git init sub && cd sub`) and have that one checked instead.
  * CLAUDE_PROJECT_DIR is set by Claude Code to the folder the session was started in, so its
  * repository wins, and a cwd in another repository is ignored. Cursor's workspace_roots come from
- * the editor. The payload's cwd counts only when neither is a repository.
+ * the editor. The payload's cwd counts only when neither is a repository. Once a session's start is
+ * recorded, under that folder, the repository it started in is the one (see sessionRoot).
  */
-function rootFor(input: Partial<HookInput>): string | null {
-  const workspace = Array.isArray(input.workspace_roots) && typeof input.workspace_roots[0] === 'string' ? input.workspace_roots[0] : undefined;
-  return findRoot(process.env.CLAUDE_PROJECT_DIR, workspace, input.cwd);
-}
-
 function refFor(input: Partial<HookInput>, cursorHook: string): SessionRef | null {
-  const root = rootFor(input);
-  if (!root) return null;
+  const workspace = Array.isArray(input.workspace_roots) && typeof input.workspace_roots[0] === 'string' ? input.workspace_roots[0] : undefined;
+  const hostDir = process.env.CLAUDE_PROJECT_DIR || workspace;
   const id = input.session_id || input.conversation_id || 'default';
+  const root = sessionRoot('claude-code', id, hostDir, () => findRoot(process.env.CLAUDE_PROJECT_DIR, workspace, input.cwd));
+  if (!root) return null;
   if (isCursorInput(input) && hasCursorHook(root, cursorHook, id)) return null;
-  return { root, id, agent: 'claude-code' };
+  return { root, id, agent: 'claude-code', hostDir };
 }
 
 export async function sessionStart(raw: string): Promise<string> {

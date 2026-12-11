@@ -1,4 +1,4 @@
-import { checkEdit, checkStop, failureNote, findRoot, parseJson, startSession, type SessionRef } from './session.js';
+import { checkEdit, checkStop, failureNote, findRoot, parseJson, sessionRoot, startSession, type SessionRef } from './session.js';
 
 /**
  * Codex hooks, installed in the trusted project's .codex/hooks.json. Docs:
@@ -35,8 +35,10 @@ interface CodexInput {
  * one doesn't move the session.
  */
 function refFor(input: Partial<CodexInput>): SessionRef | null {
-  const root = findRoot(input.cwd);
-  return root ? { root, id: input.session_id || 'default', agent: 'codex' } : null;
+  const id = input.session_id || 'default';
+  // The agent can still write in that folder: a repository it makes there isn't the session's (see sessionRoot).
+  const root = sessionRoot('codex', id, input.cwd, () => findRoot(input.cwd));
+  return root ? { root, id, agent: 'codex', hostDir: input.cwd } : null;
 }
 
 export async function sessionStart(raw: string): Promise<string> {

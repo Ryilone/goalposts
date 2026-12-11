@@ -139,8 +139,13 @@ export function writeInside(base: string, rel: string, content: string, opts: { 
     if (seen.isSymbolicLink()) throw linkAt(file);
     const fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
     try {
-      if (!sameFile(fstatSync(fd, { bigint: true }), seen)) throw moved();
+      const opened = fstatSync(fd, { bigint: true });
+      if (!sameFile(opened, seen)) throw moved();
+      // A hard link could be to a file the agent may not read, which this would copy into a new file it may.
+      if (opened.nlink > 1n) throw new UnsafePathError(`refusing to append to ${shown}: it is hard-linked to another file. Remove it and run the command again.`);
       prefix = readFileSync(fd, 'utf8');
+      // What was read is the file at that name now, not one a swapped folder led to for a moment.
+      if (!sameFile(lstatSync(file, { bigint: true }), opened)) throw moved();
     } finally {
       closeSync(fd);
     }
@@ -336,6 +341,30 @@ export function saveSession(root: string, s: Session) {
 export function loadSession(root: string, id: string): Session | null {
   const file = path.join(trustedDir(root), 'sessions', `${safeId(id)}.json`);
   return existsSync(file) ? readJson<Session | null>(file, null) : null;
+}
+
+/**
+ * Where a session's repository was when it started, keyed on the agent, the session id and the
+ * folder the agent's host gave the hook (the project folder, or the session's working folder). The
+ * agent can't write the state folder or change that folder, so the record holds wherever it moves.
+ */
+function sessionRootFile(agent: string, id: string, hostDir: string): string {
+  const key = createHash('sha1').update(`${agent}\0${id}\0${canonicalPath(hostDir)}`).digest('hex').slice(0, 24);
+  return path.join(stateHome(), 'session-roots', `${key}.json`);
+}
+
+export function recordSessionRoot(agent: string, id: string, hostDir: string, root: string): void {
+  try {
+    writeJson(sessionRootFile(agent, id, hostDir), { root });
+  } catch (e) {
+    // From inside a sandbox: the hooks run outside it, so this is a manual run, which has no record to keep.
+    if (!isReadOnlyError(e)) throw e;
+  }
+}
+
+export function recordedSessionRoot(agent: string, id: string, hostDir: string): string | null {
+  const root = readJson<{ root?: unknown } | null>(sessionRootFile(agent, id, hostDir), null)?.root;
+  return typeof root === 'string' && root ? root : null;
 }
 
 export function latestSession(root: string): Session | null {

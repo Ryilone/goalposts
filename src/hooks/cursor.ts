@@ -3,7 +3,7 @@ import path from 'node:path';
 import { readBlob } from '../git.js';
 import { isPinnedCli, parseHookCommand } from '../init.js';
 import { loadSession } from '../store.js';
-import { checkEdit, checkStop, failureNote, findRoot, parseJson, startSession, type SessionRef } from './session.js';
+import { checkEdit, checkStop, failureNote, findRoot, parseJson, sessionRoot, startSession, type SessionRef } from './session.js';
 
 /**
  * Cursor agent hooks, installed in the project's .cursor/hooks.json. Cursor's docs now live at
@@ -58,8 +58,11 @@ function rootFor(input: Partial<CursorInput>): string | null {
 }
 
 function refFor(input: Partial<CursorInput>): SessionRef | null {
-  const root = rootFor(input);
-  return root ? { root, id: input.conversation_id || input.session_id || 'default', agent: 'cursor' } : null;
+  const id = input.conversation_id || input.session_id || 'default';
+  const workspace = Array.isArray(input.workspace_roots) && typeof input.workspace_roots[0] === 'string' ? input.workspace_roots[0] : undefined;
+  const hostDir = workspace || process.env.CURSOR_PROJECT_DIR;
+  const root = sessionRoot('cursor', id, hostDir, () => rootFor(input));
+  return root ? { root, id, agent: 'cursor', hostDir } : null;
 }
 
 export async function sessionStart(raw: string): Promise<string> {

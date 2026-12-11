@@ -11,7 +11,7 @@ import { guardRules } from '../rules/guard.js';
 import { suppressRules } from '../rules/suppress.js';
 import { testRules } from '../rules/tests.js';
 import { clip } from '../rules/types.js';
-import { acceptedFile, appendHistory, loadAccepted, loadSession, loadTask, saveLastReport, saveSession, type Session } from '../store.js';
+import { acceptedFile, appendHistory, canonicalPath, loadAccepted, loadSession, loadTask, recordedSessionRoot, recordSessionRoot, saveLastReport, saveSession, type Session } from '../store.js';
 import type { ChangeSet } from '../types.js';
 
 /**
@@ -26,6 +26,8 @@ export interface SessionRef {
   id: string;
   /** Recorded in the session file, e.g. claude-code, cursor, codex. */
   agent: string;
+  /** The folder the agent's host gave the hook, which the agent can't change: where the session's start is recorded. */
+  hostDir?: string;
 }
 
 /** What a stop check decided. The adapter turns it into the agent's own output format. */
@@ -89,6 +91,26 @@ export function findRoot(...dirs: Array<string | undefined>): string | null {
   return null;
 }
 
+/**
+ * The repository of a session whose start was recorded: the one it started in, wherever the agent
+ * has moved since (a repository of its own made in the session's folder, or one it stepped into).
+ * When that repository can't be read now, or git finds another in its place, this throws, so the
+ * stop hook tells the user the session wasn't checked instead of checking something else. Without
+ * a record (hooks added mid-session, or no host folder or session id), `find` looks it up.
+ */
+export function sessionRoot(agent: string, id: string, hostDir: string | undefined, find: () => string | null): string | null {
+  const recorded = hostDir && id !== 'default' ? recordedSessionRoot(agent, id, hostDir) : null;
+  if (!recorded) return find();
+  let now: string;
+  try {
+    now = repoRoot(recorded);
+  } catch (e) {
+    throw new UntrustedRepoError(`the repository this session started in, ${recorded}, can't be read now: ${(e as Error).message}`);
+  }
+  if (canonicalPath(now) !== canonicalPath(recorded)) throw new UntrustedRepoError(`the repository this session started in, ${recorded}, isn't a repository of its own any more: git finds ${now} there.`);
+  return recorded;
+}
+
 export const SESSION_NOTE =
   'goalposts is checking this session. When you finish, it compares your changes with the code as it is now. ' +
   'If tests or checks were weakened (tests deleted, skipped or loosened, lint or type rules turned off, CI steps removed), it will send you back. ' +
@@ -99,6 +121,7 @@ export const SESSION_NOTE =
  * keeps its original starting point. With restart, the starting point is taken again.
  */
 export function startSession(ref: SessionRef, opts: { restart?: boolean } = {}): string {
+  if (ref.hostDir && ref.id !== 'default') recordSessionRoot(ref.agent, ref.id, ref.hostDir, ref.root);
   const existing = loadSession(ref.root, ref.id);
   if (!existing || opts.restart) {
     saveSession(ref.root, { id: ref.id, baseTree: snapshotWorktree(ref.root, SESSION_SNAPSHOT), startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: loadAccepted(ref.root).map((e) => e.id) });
