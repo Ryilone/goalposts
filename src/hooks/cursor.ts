@@ -171,9 +171,10 @@ Object.setPrototypeOf(CURSOR_EVENT, null);
 function isOurCommand(command: string, hook: string, root: string): boolean {
   const c = parseHookCommand(command);
   if (!c || c.hook !== hook || c.runner === 'npx') return false;
-  // The bare name counts only if it names a program outside the repository: with the documented
-  // install (a devDependency run through npx) it isn't on PATH, and Cursor's hook would run nothing.
-  if (c.runner === 'bare') return findProgram(process.platform === 'win32' ? ['goalposts.cmd', 'goalposts.exe'] : ['goalposts'], root) !== null;
+  // The bare name counts only if what the shell would run for it is a program outside the
+  // repository: with the documented install (a devDependency run through npx) it isn't on PATH,
+  // and Cursor's hook would run nothing.
+  if (c.runner === 'bare') return findProgram('goalposts', root) !== null;
   return c.cli !== undefined && path.isAbsolute(c.cli) && isPinnedCli(c.cli);
 }
 

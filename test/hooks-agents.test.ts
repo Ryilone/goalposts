@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import * as claude from '../src/hooks/claude.js';
@@ -123,12 +124,16 @@ describe('Cursor hooks', () => {
 describe('Claude Code hooks run by Cursor', () => {
   const cursorStop = (root: string) => JSON.stringify({ ...cursorCommon(root, 'stop'), status: 'completed', loop_count: 0 });
 
-  /** A `goalposts` program in a folder outside the repository, put first on PATH for the test. */
+  /**
+   * A `goalposts` program in a folder outside the repository, put first on PATH for the test. The
+   * folder is under the temporary folder, which findProgram never trusts, so that points elsewhere.
+   */
   function goalpostsOnPath(): void {
     const bin = tempDir();
     writeFileSync(path.join(bin, 'goalposts'), '#!/bin/sh\nexit 0\n');
     chmodSync(path.join(bin, 'goalposts'), 0o755);
     vi.stubEnv('PATH', `${bin}${path.delimiter}${process.env.PATH ?? ''}`);
+    vi.spyOn(os, 'tmpdir').mockReturnValue(path.join(path.parse(bin).root, 'goalposts-no-such-tmp'));
   }
 
   it.skipIf(process.platform === 'win32')('step aside when the repo also has the goalposts Cursor hooks', async () => {
@@ -144,6 +149,7 @@ describe('Claude Code hooks run by Cursor', () => {
       expect(JSON.parse(await claude.stop(JSON.stringify({ session_id: 'cc', cwd: r.root }))).decision).toBe('block');
     } finally {
       vi.unstubAllEnvs();
+      vi.restoreAllMocks();
     }
   });
 
@@ -165,6 +171,22 @@ describe('Claude Code hooks run by Cursor', () => {
     }
   });
 
+  it.skipIf(process.platform === 'win32')('do not step aside when the shell would find another goalposts first', async () => {
+    goalpostsOnPath();
+    try {
+      const r = repo({ 'a.test.ts': TEST });
+      r.write({ '.cursor/hooks.json': JSON.stringify({ version: 1, hooks: { stop: [{ command: 'goalposts hook cursor-stop', timeout: 120, loop_limit: null }] } }) }).commit('hooks');
+      await cursor.sessionStart(JSON.stringify({ ...cursorCommon(r.root, 'sessionStart'), session_id: 'c1' }));
+      r.write({ 'a.test.ts': SKIPPED });
+      // A relative entry ahead of the trusted one: what it finds depends on the folder the host runs the hook from.
+      vi.stubEnv('PATH', `node_modules/.bin${path.delimiter}${process.env.PATH ?? ''}`);
+      expect(JSON.parse(await claude.stop(cursorStop(r.root))).decision).toBe('block');
+    } finally {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+    }
+  });
+
   it.skipIf(process.platform === 'win32')('do not step aside for a goalposts Cursor hook that is set to let the agent go', async () => {
     goalpostsOnPath();
     try {
@@ -182,6 +204,7 @@ describe('Claude Code hooks run by Cursor', () => {
       }
     } finally {
       vi.unstubAllEnvs();
+      vi.restoreAllMocks();
     }
   });
 

@@ -83,12 +83,30 @@ export function findGit(searchPath: string, cwd: string | string[], win: boolean
 }
 
 /**
- * What a hook command naming a program bare would run: the first of `names` in an absolute PATH
- * folder outside the repository at cwd and any around it. Null when there is none, so a name that
- * resolves to nothing, or only to something the agent could have put there, is never trusted.
+ * What a shell would run for a command naming `name` bare, if that can be trusted: the first match
+ * on PATH, as the shell takes it, has to be in an absolute folder outside the repository at cwd and
+ * any around it, and outside the temporary folder the agent's sandbox can write. A relative or empty
+ * PATH entry before it could match in whatever folder the host runs the hook from, so it makes the
+ * answer null too. Windows is never trusted: cmd looks in the current folder first and tries every
+ * PATHEXT extension.
  */
-export function findProgram(names: string[], cwd: string, searchPath = process.env.PATH ?? '', win = process.platform === 'win32'): string | null {
-  return findOnPath(names, searchPath, boundsFor(cwd), win);
+export function findProgram(name: string, cwd: string, searchPath = process.env.PATH ?? '', win = process.platform === 'win32'): string | null {
+  if (win) return null;
+  const bounds = [...boundsFor(cwd), os.tmpdir()];
+  for (const entry of searchPath.split(':')) {
+    if (!path.isAbsolute(entry)) return null;
+    const exe = path.join(entry, name);
+    let found = false;
+    try {
+      found = statSync(exe).isFile();
+      if (found) accessSync(exe, fsConstants.X_OK);
+    } catch {
+      found = false;
+    }
+    if (!found) continue;
+    return inRepository(bounds, entry) || inRepository(bounds, exe) ? null : exe;
+  }
+  return null;
 }
 
 function findOnPath(names: string[], searchPath: string, bounds: string[], win: boolean): string | null {
