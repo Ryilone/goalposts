@@ -45,6 +45,22 @@ export function assertAcyclic(v: unknown, open: Set<object>, depth: number): voi
   open.delete(v);
 }
 
+/**
+ * The smallest and largest of a list, with `empty` for none. Not Math.min(...xs): every value
+ * becomes an argument, and a list read from a file the agent wrote can be long enough to throw.
+ */
+export function minOf(xs: readonly number[], empty = Infinity): number {
+  let m = empty;
+  for (const x of xs) if (x < m || Number.isNaN(x)) m = x;
+  return m;
+}
+
+export function maxOf(xs: readonly number[], empty = -Infinity): number {
+  let m = empty;
+  for (const x of xs) if (x > m || Number.isNaN(x)) m = x;
+  return m;
+}
+
 /** Drops a leading byte order mark. tsc, npm, ESLint and Node accept one, but jsonc-parser does not. */
 export function stripBom(text: string): string {
   return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;

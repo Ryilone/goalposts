@@ -9,7 +9,8 @@ import { scopeRules } from './rules/scope.js';
 import { suppressRules } from './rules/suppress.js';
 import { testRules } from './rules/tests.js';
 import { integrityRules } from './rules/integrity.js';
-import type { Draft, RuleContext, RuleGroup } from './rules/types.js';
+import { GitError, UntrustedRepoError } from './git.js';
+import { clip, type Draft, type RuleContext, type RuleGroup } from './rules/types.js';
 import type { AcceptedEntry, Task } from './store.js';
 import { SEVERITY_RANK, type ChangeSet, type FileChange, type Finding, type Report, type RuleMeta, type Severity } from './types.js';
 import { VERSION } from './version.js';
@@ -90,7 +91,30 @@ export async function runChecks(cs: ChangeSet, opts: CheckOptions = {}): Promise
   const ctx: RuleContext = { cs, cfg, m, files, online: opts.online ?? cfg.online, ruleDefaults };
 
   const drafts: Draft[] = [];
-  for (const group of opts.groups ?? RULE_GROUPS) drafts.push(...(await group.run(ctx)));
+  for (const group of opts.groups ?? RULE_GROUPS) {
+    let found: Draft[];
+    try {
+      found = await group.run(ctx);
+    } catch (e) {
+      // A repository git can't read stops the whole check, as before.
+      if (e instanceof GitError || e instanceof UntrustedRepoError) throw e;
+      // Anything else stops only this group: a file made to throw (nested past the stack, a list
+      // too long to spread) would otherwise take every other finding in the change with it.
+      const name = group.rules[0]?.id.split('/')[0] ?? 'some';
+      found = [
+        {
+          rule: 'integrity/check-failed',
+          file: '.',
+          line: 1,
+          message: `goalposts' ${name} checks failed on this change (${clip((e as Error)?.message ?? String(e), 100)}), so what they look for wasn't checked.`,
+          hint: 'Look for a file added or changed to break the checks, such as one nested very deep, and undo it. If there is none, this is a goalposts bug: please report it.',
+          key: name,
+        },
+      ];
+    }
+    // One at a time: a spread passes each as an argument, and a group can return a great many.
+    for (const d of found) drafts.push(d);
+  }
 
   const byPath = new Map<string, FileChange>();
   for (const f of cs.files) {

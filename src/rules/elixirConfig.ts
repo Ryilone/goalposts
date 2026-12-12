@@ -170,7 +170,13 @@ const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.i
 function parseJson(text: string | null): Obj | null | 'broken' {
   if (text === null) return null;
   const errors: unknown[] = [];
-  const v = parseJsonc(stripBom(text), errors as never) as unknown;
+  let v: unknown;
+  try {
+    v = parseJsonc(stripBom(text), errors as never);
+  } catch {
+    // Nested deeper than the parser's stack allows.
+    return 'broken';
+  }
   return errors.length || !isObj(v) ? 'broken' : v;
 }
 

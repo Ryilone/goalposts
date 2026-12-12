@@ -105,7 +105,13 @@ function asStringArray(v: unknown): string[] | undefined {
 
 export function parseConfig(text: string, problems: string[]): Partial<Config> {
   const errors: { error: number; offset: number }[] = [];
-  const raw = parseJsonc(stripBom(text), errors as never, { allowTrailingComma: true }) as Record<string, unknown> | undefined;
+  let raw: Record<string, unknown> | undefined;
+  try {
+    raw = parseJsonc(stripBom(text), errors as never, { allowTrailingComma: true }) as Record<string, unknown> | undefined;
+  } catch {
+    // Nested deeper than the parser's stack allows.
+    raw = undefined;
+  }
   if (errors.length || !raw || typeof raw !== 'object') {
     problems.push(`${CONFIG_FILE} is not valid JSON; using defaults`);
     return {};

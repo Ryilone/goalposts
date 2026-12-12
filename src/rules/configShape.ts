@@ -58,13 +58,13 @@ export function shapeFromObject(obj: unknown, shape: Shape = emptyShape(true), p
 }
 
 export function shapeFromJson(text: string): Shape {
-  const errors: unknown[] = [];
-  const obj = parseJsonc(stripBom(text), errors as never, { allowTrailingComma: true });
-  if (errors.length || obj === undefined) return emptyShape(false);
   try {
+    const errors: unknown[] = [];
+    const obj = parseJsonc(stripBom(text), errors as never, { allowTrailingComma: true });
+    if (errors.length || obj === undefined) return emptyShape(false);
     return shapeFromObject(obj);
   } catch {
-    // Nested deeper than the stack allows.
+    // Nested deeper than the stack allows, for the parser or the walk.
     return emptyShape(false);
   }
 }

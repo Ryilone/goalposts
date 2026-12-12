@@ -48,10 +48,15 @@ function parseAny(path: string, text: string | null): unknown {
  */
 function jsonLevel(text: string | null): 0 | 1 | 2 {
   if (text === null) return 0;
-  const strict: unknown[] = [];
-  if (parseJsonc(text, strict as never, { disallowComments: true }) !== undefined && !strict.length) return 2;
-  const loose: unknown[] = [];
-  return parseJsonc(stripBom(text), loose as never, { allowTrailingComma: true }) !== undefined && !loose.length ? 1 : 0;
+  // jsonc-parser recurses: nested deeper than the stack allows, the file is no JSON goalposts can read.
+  try {
+    const strict: unknown[] = [];
+    if (parseJsonc(text, strict as never, { disallowComments: true }) !== undefined && !strict.length) return 2;
+    const loose: unknown[] = [];
+    return parseJsonc(stripBom(text), loose as never, { allowTrailingComma: true }) !== undefined && !loose.length ? 1 : 0;
+  } catch {
+    return 0;
+  }
 }
 
 interface HookEntry {

@@ -1,6 +1,6 @@
 import type { FileChange } from '../types.js';
 import type { ConfigReader } from './langConfig.js';
-import { clip, type Draft, nowLink, parseYaml, renameViews, type RuleContext, stripBom, unreadableDraft } from './types.js';
+import { clip, type Draft, maxOf, nowLink, parseYaml, renameViews, type RuleContext, stripBom, unreadableDraft } from './types.js';
 
 /**
  * Dart and Flutter tool configs: `analysis_options.yaml` (lint presets, rules, analyzer error
@@ -78,7 +78,7 @@ function analysisCompare(f: FileChange, b: Obj, a: Obj, out: Draft[]) {
   // Presets
   const ib = strings(get(b, 'include'));
   const ia = strings(get(a, 'include'));
-  const bestAfter = Math.max(-1, ...ia.map((x) => presetRank(x) ?? -1));
+  const bestAfter = maxOf(ia.map((x) => presetRank(x) ?? -1), -1);
   const unknownAfter = ia.some((x) => presetRank(x) === null);
   for (const inc of ib) {
     if (ia.includes(inc)) continue;
