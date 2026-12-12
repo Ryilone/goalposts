@@ -1,11 +1,10 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { loadConfig } from '../config.js';
-import { findProgram, readBlob } from '../git.js';
+import { findProgram, readPolicyBlob } from '../git.js';
 import { CURSOR_HOOKS, isPinnedCli, parseHookCommand } from '../init.js';
-import { loopLimitCut, matcherCovers, timeoutCut } from '../rules/guard.js';
+import { matcherCovers } from '../rules/guard.js';
 import { canonicalPath, loadSession } from '../store.js';
-import { checkEdit, checkStop, failureNote, findRoot, parseJson, sessionRoot, startSession, type SessionRef } from './session.js';
+import { checkEdit, checkStop, cursorHooksFile, failureNote, findRoot, parseJson, sessionRoot, startSession, type SessionRef } from './session.js';
 
 /**
  * Cursor agent hooks, installed in the project's .cursor/hooks.json. Cursor's docs now live at
@@ -180,43 +179,51 @@ function isOurCommand(command: string, hook: string, root: string): boolean {
 
 const ENTRY_KEYS = new Set(['command', 'matcher', 'timeout', 'loop_limit']);
 
+/** A day: past this a timeout is no longer a plain number to Node's timers either. */
+const LONGEST = 86_400;
+
 /**
- * An entry that runs no less than the one init writes: no shorter time to finish, no narrower
- * matcher, no lower loop_limit than goalposts sends the agent back, and no field Cursor might read
- * as a way to turn it off.
+ * An entry that asks no less than the one init writes, judged against init's own entry rather than
+ * the guard's looser warning limits: at least as long to finish, a matcher that covers as much, the
+ * same loop_limit (none: goalposts counts its own follow-ups), and no field Cursor might read as a
+ * way to turn it off. Claude's hooks step aside for it, so anything less would let the agent through.
  */
-function asksNoLess(entry: Record<string, unknown>, hook: string, maxBlocks: number): boolean {
+function asksNoLess(entry: Record<string, unknown>, hook: string): boolean {
   const wanted = CURSOR_HOOKS.find(([, h]) => h === hook)?.[2];
   if (!wanted || Object.keys(entry).some((k) => !ENTRY_KEYS.has(k))) return false;
-  if (timeoutCut(wanted.timeout, entry.timeout)) return false;
+  const t = entry.timeout;
+  if (typeof t !== 'number' || !Number.isFinite(t) || t < (wanted.timeout ?? 0) || t > LONGEST) return false;
   if (!matcherCovers(wanted.matcher, entry.matcher)) return false;
-  return !('loop_limit' in wanted) || !loopLimitCut(wanted.loop_limit, entry.loop_limit, maxBlocks);
+  return !('loop_limit' in wanted) || entry.loop_limit === wanted.loop_limit;
 }
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /**
  * Whether Cursor will run goalposts' own hook for this event, so the Claude-format hooks can step
- * aside. The agent can edit and commit files, so the hooks file is read from the session's starting
- * snapshot (recorded outside the repo), or from HEAD before a session exists; the working copy has to
+ * aside. The agent can edit and commit files, so the hooks file is read from the last commit when
+ * the session started (copied outside the repo), or from HEAD before a session exists; the working copy has to
  * be unchanged, and the hook has to be one goalposts installs, under the right event.
  */
-export function hasCursorHook(root: string, hook: string, sessionId?: string): boolean {
-  const rel = '.cursor/hooks.json';
+export function hasCursorHook(root: string, hook: string, sessionId: string | undefined, hostDir: string | undefined): boolean {
+  // The file Cursor reads for the folder it opened, which can be inside the repository.
+  const rel = cursorHooksFile(root, hostDir);
   const event = CURSOR_EVENT[hook];
-  if (!event) return false;
+  if (!event || !rel) return false;
   try {
     const session = sessionId ? loadSession(root, sessionId) : null;
     if (sessionId && hook !== 'cursor-session-start' && !session) return false;
-    const trusted = readBlob(root, session?.baseTree ?? 'HEAD', rel).text;
+    // From the last commit when the session started: a hooks file left uncommitted then is the agent's as much as any.
+    const rules = session?.policyTree ?? session?.baseTree ?? 'HEAD';
+    const trusted = readPolicyBlob(root, rules, rel);
     const file = path.join(root, rel);
     if (trusted === null || !existsSync(file) || readFileSync(file, 'utf8') !== trusted) return false;
-    const entries = (JSON.parse(trusted) as { hooks?: Record<string, unknown> })?.hooks?.[event];
+    // Cursor requires a schema version; a document without one may not be read at all.
+    const doc = JSON.parse(trusted) as unknown;
+    if (!isRecord(doc) || !Number.isInteger(doc.version) || (doc.version as number) < 1 || !isRecord(doc.hooks)) return false;
+    const entries = doc.hooks[event];
     if (!Array.isArray(entries)) return false;
-    const maxBlocks = loadConfig((p) => readBlob(root, session?.policyTree ?? session?.baseTree ?? 'HEAD', p).text, () => null).config.maxBlocksPerSession;
-    return entries.some((e) => {
-      if (!e || typeof e !== 'object' || Array.isArray(e)) return false;
-      const entry = e as Record<string, unknown>;
-      return typeof entry.command === 'string' && isOurCommand(entry.command, hook, root) && asksNoLess(entry, hook, maxBlocks);
-    });
+    return entries.some((entry) => isRecord(entry) && typeof entry.command === 'string' && isOurCommand(entry.command, hook, root) && asksNoLess(entry, hook));
   } catch {
     return false;
   }

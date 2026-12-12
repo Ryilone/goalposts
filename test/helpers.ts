@@ -55,6 +55,9 @@ export function repo(files: Record<string, string>): Repo {
   git(root, ['config', 'user.email', 'test@example.com']);
   git(root, ['config', 'user.name', 'test']);
   git(root, ['config', 'commit.gpgsign', 'false']);
+  // Newer git repacks after a commit, in the background: objects must stay where a test put them.
+  git(root, ['config', 'maintenance.auto', 'false']);
+  git(root, ['config', 'gc.auto', '0']);
   return new Repo(root).write(files).commit('base');
 }
 

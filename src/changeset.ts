@@ -1,4 +1,4 @@
-import { blobSizes, comparable, diffBlobs, diffPatch, diffRaw, isLinkMode, readBlob, readBlobId, readLink, MAX_FILE_BYTES, type BlobRead, type RawChange, type Store } from './git.js';
+import { blobSizes, comparable, diffBlobs, diffPatch, diffRaw, isLinkMode, readBlob, readBlobId, readLink, readPolicyBlob, MAX_FILE_BYTES, type BlobRead, type RawChange, type Store } from './git.js';
 import { parseHunks, splitPatch } from './diff.js';
 import type { ChangeSet, FileChange, FileStatus, Hunk } from './types.js';
 
@@ -214,7 +214,8 @@ export function buildChangeSet(opts: BuildOptions): ChangeSet {
     files,
     readBase,
     readHead,
-    readPolicy: opts.policyTree && opts.policyTree !== baseTree ? (p: string) => readBlob(root, opts.policyTree!, p).text : readBase,
+    // A rules file git can't read is an error, never read as no file (and the default rules).
+    readPolicy: (p: string) => readPolicyBlob(root, opts.policyTree ?? baseTree, p),
   };
 }
 

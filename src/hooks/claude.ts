@@ -33,15 +33,17 @@ interface HookInput {
 function refFor(input: Partial<HookInput>, cursorHook: string, fresh = false): SessionRef | null {
   // Under Cursor, its workspace folder is picked as Cursor's own hooks pick it: the innermost one
   // the hook runs in, not simply the first, which with one repository open inside another is the outer one.
+  // Cursor may set CLAUDE_PROJECT_DIR too, to a workspace folder that isn't this hook's, so its own
+  // payload decides there.
   const cursor = isCursorInput(input);
   const project = process.env.CLAUDE_PROJECT_DIR || undefined;
-  const hostDir = project ?? (cursor ? hostRoot(input) : undefined);
+  const hostDir = cursor ? hostRoot(input) : project;
   const id = input.session_id || input.conversation_id || 'default';
   // findRoot with nothing given looks in the hook's own folder, so only a folder that is set is passed.
-  const find = () => (project ? findRoot(project) : null) ?? (cursor ? rootFor(input) : findRoot(input.cwd));
+  const find = () => (cursor ? rootFor(input) : (project ? findRoot(project) : null) ?? findRoot(input.cwd));
   const root = sessionRoot('claude-code', id, hostDir, find, { fresh });
   if (!root) return null;
-  if (isCursorInput(input) && hasCursorHook(root, cursorHook, id)) return null;
+  if (cursor && hasCursorHook(root, cursorHook, id, hostDir)) return null;
   return { root, id, agent: 'claude-code', hostDir };
 }
 

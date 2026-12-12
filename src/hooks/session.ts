@@ -1,9 +1,9 @@
 import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { buildChangeSet, singleFileChange } from '../changeset.js';
-import { loadConfig, Matchers } from '../config.js';
+import { CONFIG_FILE, loadConfig, Matchers, SHARED_ACCEPT_FILE } from '../config.js';
 import { blocking, runChecks } from '../engine.js';
-import { blobId, hashBytes, readBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, UntrustedRepoError } from '../git.js';
+import { blobId, hashBytes, pinPaths, readBlob, readPolicyBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, UntrustedRepoError } from '../git.js';
 import { formatForAgent } from '../output/text.js';
 import { configRules } from '../rules/config.js';
 import { ciRules } from '../rules/ci.js';
@@ -122,6 +122,28 @@ export const SESSION_NOTE =
   'Fix the code, not the checks. If a check really has to change, explain why to the user.';
 
 /**
+ * The hooks file Cursor reads for a workspace folder, as a path in the repository, or null when the
+ * folder isn't in it. Cursor reads `.cursor/hooks.json` in the folder it opened, which can be a
+ * folder inside the repository rather than its top.
+ */
+export function cursorHooksFile(root: string, hostDir: string | undefined): string | null {
+  if (!hostDir) return null;
+  const rel = path.relative(canonicalPath(root), canonicalPath(hostDir));
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
+  return [...(rel ? rel.split(path.sep) : []), '.cursor', 'hooks.json'].join('/');
+}
+
+/**
+ * The files of a commit's tree a session's rules come from (goalposts' settings and shared accepts,
+ * and Cursor's hooks file for the workspace folder), copied to goalposts' own store, where the
+ * agent can't prune them.
+ */
+export function pinPolicy(root: string, tree: string, hostDir?: string): string {
+  const hooks = cursorHooksFile(root, hostDir);
+  return pinPaths(root, tree, [CONFIG_FILE, SHARED_ACCEPT_FILE, '.cursor/hooks.json', ...(hooks ? [hooks] : [])]);
+}
+
+/**
  * Records where a session starts, unless it already has a record: a resumed or compacted session
  * keeps its original starting point. With restart, the starting point is taken again.
  */
@@ -129,7 +151,10 @@ export function startSession(ref: SessionRef, opts: { restart?: boolean } = {}):
   if (ref.hostDir && ref.id !== 'default') recordSessionRoot(ref.agent, ref.id, ref.hostDir, ref.root);
   const existing = loadSession(ref.root, ref.id);
   if (!existing || opts.restart) {
-    saveSession(ref.root, { id: ref.id, baseTree: snapshotWorktree(ref.root, SESSION_SNAPSHOT), policyTree: resolveTree(ref.root, 'HEAD'), startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: loadAccepted(ref.root).map((e) => e.id) });
+    // The rules first: Cursor doesn't wait for this hook, so a commit the agent makes during a slow
+    // snapshot must not become the commit the session's rules are read from.
+    const policyTree = pinPolicy(ref.root, resolveTree(ref.root, 'HEAD'), ref.hostDir);
+    saveSession(ref.root, { id: ref.id, baseTree: snapshotWorktree(ref.root, SESSION_SNAPSHOT), policyTree, startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: loadAccepted(ref.root).map((e) => e.id) });
   }
   return SESSION_NOTE;
 }
@@ -140,7 +165,7 @@ export function sessionFor(ref: SessionRef): Session {
   // Hooks installed mid-session, or the session file is gone: fall back to the last commit. With no
   // record of which accepts existed at the start, every local accept is reported, and so is the rebuild.
   const head = resolveTree(ref.root, 'HEAD');
-  const fallback: Session = { id: ref.id, baseTree: head, policyTree: head, startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: [], rebuilt: true };
+  const fallback: Session = { id: ref.id, baseTree: head, policyTree: pinPolicy(ref.root, head, ref.hostDir), startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: [], rebuilt: true };
   saveSession(ref.root, fallback);
   return fallback;
 }
@@ -237,12 +262,12 @@ export async function checkEdit(ref: SessionRef, filePath: string, cwd?: string)
   if (!change) return null;
   const readBase = (p: string) => readBlob(root, baseTree, p).text;
   // The rules come from the last commit when the session started, as for the stop check.
-  const readPolicy = (p: string) => readBlob(root, session.policyTree ?? baseTree, p).text;
+  const readPolicy = (p: string) => readPolicyBlob(root, session.policyTree ?? baseTree, p);
   const cs: ChangeSet = { root, baseLabel: 'session start', headLabel: 'working tree', baseTree, headTree: '', files: [change], readBase, readHead: (p) => (p === rel ? change.after : null), readPolicy };
   const { config } = loadConfig(readPolicy, () => null);
   const m = new Matchers(config);
   if (m.isIgnored(rel)) return null;
-  const { report } = await runChecks(cs, { config, groups: [testRules, configRules, ciRules, guardRules, suppressRules], accepted: loadAccepted(root, readBase) });
+  const { report } = await runChecks(cs, { config, groups: [testRules, configRules, ciRules, guardRules, suppressRules], accepted: loadAccepted(root, readPolicy) });
   const live = report.findings.filter((f) => !f.accepted && f.severity !== 'info');
   if (!live.length) return null;
   return formatForAgent(live, report).replace('in this session', `in ${rel}`);

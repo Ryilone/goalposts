@@ -345,8 +345,11 @@ export function writeUserFile(root: string, file: string, content: string, opts:
   return done(at, atId);
 }
 
-/** The temp folders, as real paths: places where any process on the machine can make a link. */
-function tempFolders(): string[] {
+/**
+ * The temp folders, as real paths: places where any process on the machine, an agent in its
+ * sandbox included, can make a link or a program.
+ */
+export function tempFolders(): string[] {
   const found = new Set<string>();
   for (const p of [os.tmpdir(), process.env.TMPDIR, process.env.TMP, process.env.TEMP, '/tmp', '/var/tmp']) {
     if (!p) continue;

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import picomatch from 'picomatch';
 import { DEFAULT_PROTECTED, foldCase, isConfigFile } from './config.js';
-import { canonicalPath, isWithin, trustedDir } from './store.js';
+import { canonicalPath, isWithin, tempFolders, trustedDir } from './store.js';
 
 export class GitError extends Error {}
 
@@ -90,16 +90,17 @@ export function findGit(searchPath: string, cwd: string | string[], win: boolean
 /**
  * What a shell would run for a command naming `name` bare, if that can be trusted: the first match
  * on PATH, as the shell takes it, has to be in an absolute folder outside the repository at cwd and
- * any around it, and outside the temporary folder the agent's sandbox can write. A relative or empty
- * PATH entry before it could match in whatever folder the host runs the hook from, so it makes the
- * answer null too. Windows is never trusted: cmd looks in the current folder first and tries every
+ * any around it, and outside the temp folders the agent's sandbox can write. A relative or empty
+ * PATH entry before it could match in whatever folder the host runs the hook from, and one with a
+ * `..` could name a folder other than the one checked, so either makes the answer null too. Windows is never trusted: cmd looks in the current folder first and tries every
  * PATHEXT extension.
  */
 export function findProgram(name: string, cwd: string, searchPath = process.env.PATH ?? '', win = process.platform === 'win32'): string | null {
   if (win) return null;
-  const bounds = [...boundsFor(cwd), os.tmpdir()];
+  // Every temp folder, not only this process's: the agent's sandbox lets it write /tmp too.
+  const bounds = [...boundsFor(cwd), os.tmpdir(), ...tempFolders()];
   for (const entry of searchPath.split(':')) {
-    if (!path.isAbsolute(entry)) return null;
+    if (!path.isAbsolute(entry) || climbs(entry)) return null;
     const exe = path.join(entry, name);
     let found = false;
     try {
@@ -114,10 +115,18 @@ export function findProgram(name: string, cwd: string, searchPath = process.env.
   return null;
 }
 
+/**
+ * A PATH entry with a `..` in it. Node folds `a/link/../bin` to `a/bin` before it looks, while the
+ * system resolves `link` first, so the folder checked and the folder searched could differ.
+ */
+function climbs(dir: string): boolean {
+  return dir.split(/[\\/]/).includes('..');
+}
+
 function findOnPath(names: string[], searchPath: string, bounds: string[], win: boolean): string | null {
   for (const entry of searchPath.split(win ? ';' : ':')) {
     const dir = entry.replace(/^"(.*)"$/, '$1');
-    if (!dir || !fullyQualified(dir, win) || inRepository(bounds, dir)) continue;
+    if (!dir || !fullyQualified(dir, win) || climbs(dir) || inRepository(bounds, dir)) continue;
     for (const name of names) {
       const exe = path.join(dir, name);
       if (isProgram(exe, bounds, win)) return exe;
@@ -211,7 +220,7 @@ export function outsidePath(searchPath: string, cwd: string, win: boolean): stri
     .split(sep)
     .filter((entry) => {
       const dir = entry.replace(/^"(.*)"$/, '$1');
-      return dir.length > 0 && fullyQualified(dir, win) && !inRepository(bounds, dir);
+      return dir.length > 0 && fullyQualified(dir, win) && !climbs(dir) && !inRepository(bounds, dir);
     })
     .join(sep);
   outsidePaths.set(key, out);
@@ -1070,6 +1079,58 @@ export function readBlob(root: string, tree: string, filePath: string): BlobRead
   const [, mode, type, blob] = m;
   if (type !== 'blob' || isLinkMode(mode)) return { text: null, binary: false, mode };
   return { ...readBlobId(root, blob!, store), mode };
+}
+
+/**
+ * A policy file in a tree-ish, such as goalposts.config.json. Like readBlob, except that a tree or a
+ * listed blob git can't read is an error: read as no file, it would put the default rules in place
+ * of the user's stricter ones.
+ */
+export function readPolicyBlob(root: string, tree: string, filePath: string): string | null {
+  const id = treeId(root, tree);
+  if (!id) throw new GitError(`can't read the rules from ${tree}`);
+  const store = storeFor(root, id);
+  const r = run(root, ['ls-tree', '-z', '--full-tree', id, '--', filePath], { store });
+  if (r.status !== 0) throw new GitError(`can't read the rules from ${shortId(id)}: ${r.stderr.trim() || `git exited with ${r.status}`}`);
+  const m = /^(\d+) (\w+) ([0-9a-f]+)\t(.*)$/s.exec(r.stdout.split('\0')[0] ?? '');
+  if (!m || m[4] !== filePath) return null;
+  const [, mode, type, blob] = m;
+  if (type !== 'blob' || isLinkMode(mode)) return null;
+  if (!catBlob(root, blob!, store)) throw new GitError(`can't read ${filePath} (${shortId(blob!)}) from ${shortId(id)}`);
+  return readBlobId(root, blob!, store).text;
+}
+
+/**
+ * A tree in goalposts' own store with only these paths of a tree-ish, under the same blob ids: what
+ * a session reads its rules from. The repository's store is the agent's to prune, and a policy file
+ * gone from it later must not read as no file at all.
+ */
+export function pinPaths(root: string, tree: string, paths: string[]): string {
+  const id = treeId(root, tree);
+  if (!id) throw new GitError(`can't read ${tree}`);
+  const store = storeFor(root, id);
+  const r = run(root, ['ls-tree', '-z', '--full-tree', id, '--', ...paths], { store });
+  if (r.status !== 0) throw new GitError(`can't read ${shortId(id)}: ${r.stderr.trim() || `git exited with ${r.status}`}`);
+  const entries: { mode: string; id: string; path: string }[] = [];
+  for (const line of r.stdout.split('\0')) {
+    const m = /^(\d+) blob ([0-9a-f]+)\t(.*)$/s.exec(line);
+    if (!m || !paths.includes(m[3]!)) continue;
+    const bytes = catBlob(root, m[2]!, store);
+    if (!bytes) throw new GitError(`can't read ${m[3]} (${shortId(m[2]!)}) from ${shortId(id)}`);
+    const copied = git(root, ['hash-object', '-w', '--stdin', '--no-filters'], { store: 'own', input: bytes }).trim();
+    if (copied !== m[2]) throw new GitError(`copying ${m[3]} gave ${shortId(copied)}, not ${shortId(m[2]!)}`);
+    entries.push({ mode: m[1]!, id: m[2]!, path: m[3]! });
+  }
+  const index = path.join(shadowGit(root).dir, `policy-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
+  try {
+    const at: GitOptions = { store: 'own', index };
+    if (entries.length) git(root, ['update-index', '-z', '--add', '--index-info'], { ...at, input: entries.map((e) => `${e.mode} ${e.id} 0\t${e.path}\0`).join('') });
+    const pinned = git(root, ['write-tree'], at).trim();
+    wroteObjects();
+    return pinned;
+  } finally {
+    rmSync(index, { force: true });
+  }
 }
 
 // ---------------------------------------------------------------- history

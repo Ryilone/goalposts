@@ -4,11 +4,11 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { deflateSync } from 'node:zlib';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import { buildChangeSet } from '../src/changeset.js';
 import { splitPatch } from '../src/diff.js';
 import { runChecks } from '../src/engine.js';
-import { diffPatch, findGit, git, gitPath, outsidePath, readBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, UntrustedRepoError } from '../src/git.js';
+import { diffPatch, findGit, findProgram, git, gitPath, outsidePath, readBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, UntrustedRepoError } from '../src/git.js';
 import { resolveSelection } from '../src/selection.js';
 import { only, repo, rules, tempDir, type Repo } from './helpers.js';
 
@@ -223,6 +223,56 @@ describe('git runs nothing from the repository', () => {
     const tree = snapshotWorktree(r.root);
     expect(plainGit(r, ['cat-file', '-e', tree]).status).not.toBe(0);
     expect(readBlob(r.root, tree, 'a.ts').text).toBe('2\n');
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('a bare program name is trusted only where the shell would find it', () => {
+  /** A folder outside every temp folder, as an installed program's would be. */
+  const outside = () => {
+    const cache = path.join(import.meta.dirname, '..', 'node_modules', '.cache');
+    mkdirSync(cache, { recursive: true });
+    const dir = mkdtempSync(path.join(cache, 'goalposts-path-'));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  };
+  const program = (dir: string) => {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'goalposts'), '#!/bin/sh\nexit 0\n');
+    chmodSync(path.join(dir, 'goalposts'), 0o755);
+  };
+
+  it('not through a PATH entry with .. in it', () => {
+    const r = repo({ 'a.ts': '1\n' });
+    const o = outside();
+    program(path.join(o, 'bin'));
+    // o/link/../bin reads as o/bin to Node, but the system follows the link first: it is the repository's bin.
+    program(path.join(r.root, 'bin'));
+    mkdirSync(path.join(r.root, 'tools'));
+    symlinkSync(path.join(r.root, 'tools'), path.join(o, 'link'));
+    expect(findProgram('goalposts', r.root, path.join(o, 'bin'))).toBe(path.join(o, 'bin', 'goalposts'));
+    expect(findProgram('goalposts', r.root, `${o}/link/../bin`)).toBeNull();
+    expect(outsidePath(`${o}/link/../bin:/usr/bin`, r.root, false)).toBe('/usr/bin');
+  });
+
+  it('not in any temp folder, whichever one this process uses', () => {
+    const r = repo({ 'a.ts': '1\n' });
+    const dir = mkdtempSync('/tmp/goalposts-path-');
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    program(dir);
+    expect(findProgram('goalposts', r.root, dir)).toBeNull();
+  });
+});
+
+describe("the rules are never read as missing when git can't read them", () => {
+  it('stops with an error rather than check with the default rules', async () => {
+    // Stricter than the defaults: files under verify/ are tests.
+    const r = repo({ 'verify/a.ts': TEST, 'goalposts.config.json': JSON.stringify({ testFiles: ['verify/**'] }) });
+    r.write({ 'verify/a.ts': TEST.replace("it('adds'", "it.skip('adds'") }).commit('skip');
+    // The config is the same on both sides, so only the rules read it.
+    const blob = git(r.root, ['rev-parse', 'HEAD:goalposts.config.json']).trim();
+    rmSync(path.join(r.root, '.git', 'objects', blob.slice(0, 2), blob.slice(2)));
+    const { cs } = resolveSelection(r.root, { base: 'HEAD~1', head: 'HEAD' });
+    await expect(runChecks(cs)).rejects.toThrow(/goalposts\.config\.json/);
   });
 });
 

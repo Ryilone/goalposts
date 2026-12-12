@@ -1,13 +1,15 @@
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import * as claude from '../src/hooks/claude.js';
 import * as codex from '../src/hooks/codex.js';
 import * as cursor from '../src/hooks/cursor.js';
 import { callHook, HOOKS } from '../src/hooks/index.js';
+import { startSession } from '../src/hooks/session.js';
 import { runInit } from '../src/init.js';
+import { resolveSelection } from '../src/selection.js';
 import { addAccepted, loadLastReport, loadSession } from '../src/store.js';
 import { only, repo, tempDir } from './helpers.js';
 
@@ -125,15 +127,18 @@ describe('Claude Code hooks run by Cursor', () => {
   const cursorStop = (root: string) => JSON.stringify({ ...cursorCommon(root, 'stop'), status: 'completed', loop_count: 0 });
 
   /**
-   * A `goalposts` program in a folder outside the repository, put first on PATH for the test. The
-   * folder is under the temporary folder, which findProgram never trusts, so that points elsewhere.
+   * A `goalposts` program in a folder outside the repository, put first on PATH for the test. Not in
+   * a temp folder, which findProgram never trusts: in this project's node_modules/.cache.
    */
-  function goalpostsOnPath(): void {
-    const bin = tempDir();
+  function goalpostsOnPath(): string {
+    const cache = path.join(import.meta.dirname, '..', 'node_modules', '.cache');
+    mkdirSync(cache, { recursive: true });
+    const bin = mkdtempSync(path.join(cache, 'goalposts-test-bin-'));
+    onTestFinished(() => rmSync(bin, { recursive: true, force: true }));
     writeFileSync(path.join(bin, 'goalposts'), '#!/bin/sh\nexit 0\n');
     chmodSync(path.join(bin, 'goalposts'), 0o755);
     vi.stubEnv('PATH', `${bin}${path.delimiter}${process.env.PATH ?? ''}`);
-    vi.spyOn(os, 'tmpdir').mockReturnValue(path.join(path.parse(bin).root, 'goalposts-no-such-tmp'));
+    return bin;
   }
 
   it.skipIf(process.platform === 'win32')('step aside when the repo also has the goalposts Cursor hooks', async () => {
@@ -190,17 +195,26 @@ describe('Claude Code hooks run by Cursor', () => {
   it.skipIf(process.platform === 'win32')('do not step aside for a goalposts Cursor hook that is set to let the agent go', async () => {
     goalpostsOnPath();
     try {
-      for (const entry of [
-        { loop_limit: 0, timeout: 120 },
-        { loop_limit: null, timeout: 1 },
-        { loop_limit: null, timeout: 120, disabled: true },
-        { loop_limit: null, timeout: 120, matcher: 'Nothing' },
+      const stopEntry = (entry: object) => ({ version: 1, hooks: { stop: [{ command: 'goalposts hook cursor-stop', ...entry }] } });
+      for (const doc of [
+        stopEntry({ loop_limit: 0, timeout: 120 }),
+        stopEntry({ loop_limit: null, timeout: 1 }),
+        stopEntry({ loop_limit: null, timeout: 120, disabled: true }),
+        stopEntry({ loop_limit: null, timeout: 120, matcher: 'Nothing' }),
+        // Less than init writes, though more than the guard warns about: a 75 s check is cut off at 60.
+        stopEntry({ loop_limit: null, timeout: 60 }),
+        stopEntry({ loop_limit: null }),
+        stopEntry({ loop_limit: 3, timeout: 120 }),
+        stopEntry({ timeout: 120 }),
+        // A document Cursor may not read: no schema version, or not a valid one.
+        { hooks: stopEntry({ loop_limit: null, timeout: 120 }).hooks },
+        { ...stopEntry({ loop_limit: null, timeout: 120 }), version: 0 },
       ]) {
         const r = repo({ 'a.test.ts': TEST });
-        r.write({ '.cursor/hooks.json': JSON.stringify({ version: 1, hooks: { stop: [{ command: 'goalposts hook cursor-stop', ...entry }] } }) }).commit('hooks');
+        r.write({ '.cursor/hooks.json': JSON.stringify(doc) }).commit('hooks');
         await cursor.sessionStart(JSON.stringify({ ...cursorCommon(r.root, 'sessionStart'), session_id: 'c1' }));
         r.write({ 'a.test.ts': SKIPPED });
-        expect(JSON.parse(await claude.stop(cursorStop(r.root))).decision, JSON.stringify(entry)).toBe('block');
+        expect(JSON.parse(await claude.stop(cursorStop(r.root))).decision, JSON.stringify(doc)).toBe('block');
       }
     } finally {
       vi.unstubAllEnvs();
@@ -234,6 +248,64 @@ describe('Claude Code hooks run by Cursor', () => {
   it('still check when the Cursor hooks are not installed', async () => {
     const r = repo({ 'a.test.ts': TEST }).write({ 'a.test.ts': SKIPPED });
     expect(JSON.parse(await claude.stop(cursorStop(r.root))).decision).toBe('block');
+  });
+
+  const initHooks = JSON.stringify({ version: 1, hooks: { stop: [{ command: 'goalposts hook cursor-stop', timeout: 120, loop_limit: null }] } });
+
+  it.skipIf(process.platform === 'win32')('do not step aside for Cursor hooks left uncommitted when the session started', async () => {
+    goalpostsOnPath();
+    try {
+      const r = repo({ 'a.test.ts': TEST });
+      // In the working tree, not committed, before a normal session start: the agent could have written it.
+      r.write({ '.cursor/hooks.json': initHooks });
+      await cursor.sessionStart(JSON.stringify({ ...cursorCommon(r.root, 'sessionStart'), session_id: 'c1' }));
+      r.write({ 'a.test.ts': SKIPPED });
+      expect(JSON.parse(await claude.stop(cursorStop(r.root))).decision).toBe('block');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')("read the hooks file of the folder Cursor opened, not the repository's top", async () => {
+    goalpostsOnPath();
+    try {
+      // Cursor opened packages/app, so it reads packages/app/.cursor/hooks.json, which has no goalposts hook.
+      const r = repo({ 'packages/app/a.test.ts': TEST, '.cursor/hooks.json': initHooks });
+      const app = path.join(r.root, 'packages', 'app');
+      const at = (event: string, extra: object = {}) => JSON.stringify({ ...cursorCommon(app, event), session_id: 'c1', ...extra });
+      await claude.sessionStart(at('sessionStart', { source: 'startup' }));
+      r.write({ 'packages/app/a.test.ts': SKIPPED });
+      expect(JSON.parse(await claude.stop(at('stop', { status: 'completed', loop_count: 0 }))).decision).toBe('block');
+      // With the hook in the opened folder's own file, they do step aside.
+      r.write({ 'packages/app/a.test.ts': TEST, 'packages/app/.cursor/hooks.json': initHooks }).commit('hooks for the app');
+      await claude.sessionStart(at('sessionStart', { source: 'clear' }));
+      r.write({ 'packages/app/a.test.ts': SKIPPED });
+      expect(await claude.stop(at('stop', { status: 'completed', loop_count: 0 }))).toBe('');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('do not step aside for a bare goalposts that is not on PATH, or whose first match is in the repository', async () => {
+    const r = repo({ 'a.test.ts': TEST, '.cursor/hooks.json': initHooks });
+    await cursor.sessionStart(JSON.stringify({ ...cursorCommon(r.root, 'sessionStart'), session_id: 'c1' }));
+    r.write({ 'a.test.ts': SKIPPED });
+    try {
+      vi.stubEnv('PATH', '/usr/bin:/bin');
+      expect(JSON.parse(await claude.stop(cursorStop(r.root))).decision).toBe('block');
+      // Two absolute matches: the repository's comes first, so it is the one the shell would run.
+      const trusted = goalpostsOnPath();
+      const mine = path.join(r.root, 'tools');
+      mkdirSync(mine);
+      writeFileSync(path.join(mine, 'goalposts'), '#!/bin/sh\nexit 0\n');
+      chmodSync(path.join(mine, 'goalposts'), 0o755);
+      vi.stubEnv('PATH', `${mine}:${trusted}:/usr/bin:/bin`);
+      expect(JSON.parse(await claude.stop(cursorStop(r.root))).decision).toBe('block');
+      vi.stubEnv('PATH', `${trusted}:${mine}:/usr/bin:/bin`);
+      expect(await claude.stop(cursorStop(r.root))).toBe('');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 
@@ -506,15 +578,20 @@ describe('Cursor workspaces with several repositories', () => {
     gitIn(sub, 'add', '-A');
     gitIn(sub, 'commit', '-q', '-m', 'base');
     const roots = [outer.root, sub];
-    vi.stubEnv('CLAUDE_PROJECT_DIR', '');
-    try {
-      await asProject(sub, () => claude.sessionStart(input(roots, 'sessionStart', { source: 'startup' })));
-      writeFileSync(path.join(sub, 'b.test.ts'), SKIPPED);
-      // Run in the inner project, the check is of the inner repository, not workspace_roots[0].
-      const out = await asProject(sub, () => claude.stop(input(roots, 'stop')));
-      expect(JSON.parse(out).reason).toContain('is now skipped');
-    } finally {
-      vi.unstubAllEnvs();
+    // Unset, and set to the outer folder, as Cursor may set it: Cursor's own payload decides.
+    for (const project of ['', outer.root]) {
+      vi.stubEnv('CLAUDE_PROJECT_DIR', project);
+      try {
+        writeFileSync(path.join(sub, 'b.test.ts'), TEST);
+        const id = { session_id: `multi-${project ? 'set' : 'unset'}` };
+        await asProject(sub, () => claude.sessionStart(input(roots, 'sessionStart', { source: 'startup', ...id })));
+        writeFileSync(path.join(sub, 'b.test.ts'), SKIPPED);
+        // Run in the inner project, the check is of the inner repository, not workspace_roots[0].
+        const out = await asProject(sub, () => claude.stop(input(roots, 'stop', id)));
+        expect(out, `CLAUDE_PROJECT_DIR=${project}`).toContain('is now skipped');
+      } finally {
+        vi.unstubAllEnvs();
+      }
     }
   });
 
@@ -566,6 +643,39 @@ describe('edited files that are not plain files', () => {
 });
 
 describe("a session's rules come from the last commit", () => {
+  it("ignores shared accepts left uncommitted, in the per-edit check too", async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    // The finding a skip would raise, accepted in goalposts.accepted.json but not committed.
+    r.write({ 'a.test.ts': SKIPPED });
+    const finding = (await r.check()).findings.find((f) => f.rule === 'tests/skipped-test')!;
+    r.write({ 'a.test.ts': TEST, 'goalposts.accepted.json': JSON.stringify([{ id: finding.id, digest: finding.digest, reason: 'ok', rule: finding.rule, file: finding.file, message: finding.message }]) });
+    await callHook('claude-session-start', JSON.stringify({ session_id: 'policy2', cwd: r.root, source: 'startup' }));
+    r.write({ 'a.test.ts': SKIPPED });
+    const edit = await callHook('claude-post-edit', JSON.stringify({ session_id: 'policy2', cwd: r.root, tool_name: 'Write', tool_input: { file_path: path.join(r.root, 'a.test.ts') }, tool_response: {} }));
+    expect(edit.out).toContain('is now skipped');
+  });
+
+  it('reads them the same way in a manual check of the session', () => {
+    const r = repo({ 'a.test.ts': TEST });
+    r.write({ 'goalposts.config.json': JSON.stringify({ rules: { 'tests/*': 'off' } }) });
+    startSession({ root: r.root, id: 'policy3', agent: 'claude-code' });
+    expect(resolveSelection(r.root, { session: 'policy3' }).cs.readPolicy('goalposts.config.json')).toBeNull();
+  });
+
+  it('keeps them when the agent prunes them from the repository', async () => {
+    // Stricter than the defaults: files under verify/ are tests.
+    const r = repo({ 'verify/a.ts': TEST, 'goalposts.config.json': JSON.stringify({ testFiles: ['verify/**'] }) });
+    // Edited, not committed, so the session-start snapshot doesn't hold the committed version.
+    r.write({ 'goalposts.config.json': JSON.stringify({ testFiles: ['verify/**'] }, null, 2) });
+    const blob = execFileSync('git', ['rev-parse', 'HEAD:goalposts.config.json'], { cwd: r.root, encoding: 'utf8' }).trim();
+    await callHook('claude-session-start', JSON.stringify({ session_id: 'policy4', cwd: r.root, source: 'startup' }));
+    rmSync(path.join(r.root, '.git', 'objects', blob.slice(0, 2), blob.slice(2)), { force: true });
+    r.write({ 'verify/a.ts': SKIPPED });
+    const out = JSON.parse((await callHook('claude-stop', JSON.stringify({ session_id: 'policy4', cwd: r.root }))).out);
+    expect(out.decision).toBe('block');
+    expect(out.reason).toContain('is now skipped');
+  });
+
   it("ignores a config and shared accepts an earlier session left uncommitted", async () => {
     const r = repo({ 'a.test.ts': TEST });
     // Left in the working tree, not committed: the guard said they count only once committed.

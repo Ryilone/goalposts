@@ -27,7 +27,7 @@ export function resolveSelection(root: string, sel: Selection): Resolved {
     return {
       mode: 'session',
       session,
-      cs: buildChangeSet({ root, baseTree: session.baseTree, headTree: head, baseLabel: `session start (${session.startedAt.slice(0, 16).replace('T', ' ')})`, headLabel: 'working tree' }),
+      cs: buildChangeSet({ root, baseTree: session.baseTree, headTree: head, policyTree: session.policyTree, baseLabel: `session start (${session.startedAt.slice(0, 16).replace('T', ' ')})`, headLabel: 'working tree' }),
     };
   }
   const labelFor = (rev: string) => {
