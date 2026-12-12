@@ -1,4 +1,4 @@
-import { anonymousId, checkEdit, checkStop, failureNote, findRoot, parseJson, sessionRoot, startSession, type SessionRef } from './session.js';
+import { anonymousId, checkEdit, checkStop, failureNote, findRoot, freshStart, parseJson, sessionRoot, startSession, type SessionRef } from './session.js';
 
 /**
  * Codex hooks, installed in the trusted project's .codex/hooks.json. Docs:
@@ -44,10 +44,11 @@ function refFor(input: Partial<CodexInput>, fresh = false): SessionRef | null {
 export async function sessionStart(raw: string): Promise<string> {
   const input = parseJson<CodexInput>(raw);
   // Only a new session looks its repository up; /clear starts over in the one recorded.
-  const ref = refFor(input, input.source === 'startup');
+  const fresh = freshStart(input.session_id || anonymousId('codex'), input.source);
+  const ref = refFor(input, fresh);
   if (!ref) return '';
   // Resumed, compacted and forked sessions keep their starting point; /clear starts over.
-  const note = startSession(ref, { restart: input.source === 'clear', fresh: input.source === 'startup' });
+  const note = startSession(ref, { restart: input.source === 'clear', fresh });
   return JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: note } });
 }
 

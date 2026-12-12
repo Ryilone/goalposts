@@ -1,5 +1,5 @@
 import { hasCursorHook, hostRoot, isCursorInput, rootFor } from './cursor.js';
-import { anonymousId, checkEdit, checkStop, failureNote, findRoot, parseJson, sessionRoot, startSession, type SessionRef } from './session.js';
+import { anonymousId, checkEdit, checkStop, failureNote, findRoot, freshStart, parseJson, sessionRoot, startSession, type SessionRef } from './session.js';
 
 /**
  * Claude Code hooks: SessionStart, PostToolUse (Edit|Write|MultiEdit) and Stop, installed in
@@ -38,7 +38,8 @@ function refFor(input: Partial<HookInput>, cursorHook: string, fresh = false): S
   const cursor = isCursorInput(input);
   const project = process.env.CLAUDE_PROJECT_DIR || undefined;
   const hostDir = cursor ? hostRoot(input) : project;
-  const id = input.session_id || input.conversation_id || anonymousId('claude-code');
+  // With no id, one per host: Cursor's own hooks and these, run by Cursor, keep one record.
+  const id = input.session_id || input.conversation_id || anonymousId(cursor ? 'cursor' : 'claude-code');
   // findRoot with nothing given looks in the hook's own folder, so only a folder that is set is passed.
   const find = () => (cursor ? rootFor(input) : (project ? findRoot(project) : null) ?? findRoot(input.cwd));
   const root = sessionRoot('claude-code', id, hostDir, find, { fresh });
@@ -50,10 +51,11 @@ function refFor(input: Partial<HookInput>, cursorHook: string, fresh = false): S
 export async function sessionStart(raw: string): Promise<string> {
   const input = parseJson<HookInput>(raw);
   // Only a new session looks its repository up; /clear starts over in the one recorded.
-  const ref = refFor(input, 'cursor-session-start', input.source === 'startup');
+  const fresh = freshStart(input.session_id || input.conversation_id || anonymousId('claude-code'), input.source);
+  const ref = refFor(input, 'cursor-session-start', fresh);
   if (!ref) return '';
   // Keep the original starting point when a session is resumed or compacted.
-  return startSession(ref, { restart: input.source === 'clear', fresh: input.source === 'startup' });
+  return startSession(ref, { restart: input.source === 'clear', fresh });
 }
 
 export async function stop(raw: string): Promise<string> {

@@ -433,17 +433,78 @@ export interface Session {
   starting?: string;
   /** The record came from an older goalposts with no policyTree, which was pinned from HEAD later; the user has not been told yet. */
   policyLater?: boolean;
+  /**
+   * Which start made the record: a later start (/clear) makes another, and a hook still working
+   * from the earlier one must not write its counts into it. Missing in older records.
+   */
+  generation?: string;
+  /** Notes for the user at the next stop, about how the session is checked. */
+  pending?: string[];
 }
 
 const safeId = (id: string) => id.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 100);
 
+const sessionFile = (root: string, id: string) => path.join(trustedDir(root), 'sessions', `${safeId(id)}.json`);
+
+/** Written whole or not at all: a hook reading the record while another writes it reads one or the other. */
 export function saveSession(root: string, s: Session) {
-  writeJson(path.join(trustedDir(root), 'sessions', `${safeId(s.id)}.json`), s);
+  const file = sessionFile(root, s.id);
+  mkdirSync(path.dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    writeFileSync(temp, `${JSON.stringify(s, null, 2)}\n`);
+    renameSync(temp, file);
+  } finally {
+    rmSync(temp, { force: true });
+  }
 }
 
 export function loadSession(root: string, id: string): Session | null {
-  const file = path.join(trustedDir(root), 'sessions', `${safeId(id)}.json`);
+  const file = sessionFile(root, id);
   return existsSync(file) ? readJson<Session | null>(file, null) : null;
+}
+
+/** As long as any one update holds the lock; one held longer was left by a hook that was killed. */
+const LOCK_STALE_MS = 10_000;
+const LOCK_WAIT_MS = 15_000;
+
+/**
+ * Reads a session's record, changes it and writes it back as one step, under a lock. The hooks of
+ * one session can run at once (Cursor doesn't wait for its start, and a /clear can overlap a stop),
+ * and without it a hook writing the copy it read earlier would undo another's write. `change` gets
+ * the record as it is now and returns it as it should be; returning it unchanged writes nothing.
+ */
+export function updateSession(root: string, id: string, change: (now: Session | null) => Session | null): Session | null {
+  const file = sessionFile(root, id);
+  mkdirSync(path.dirname(file), { recursive: true });
+  const lock = `${file}.lock`;
+  const start = Date.now();
+  let fd: number | undefined;
+  while (fd === undefined) {
+    try {
+      fd = openSync(lock, 'wx', 0o600);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+      const age = Date.now() - (statSync(lock, { throwIfNoEntry: false })?.mtimeMs ?? Date.now());
+      if (age > LOCK_STALE_MS) rmSync(lock, { force: true });
+      else if (Date.now() - start > LOCK_WAIT_MS) throw new Error(`the record of session ${id} stayed locked for ${LOCK_WAIT_MS / 1000} s`);
+      else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+  try {
+    const now = loadSession(root, id);
+    const next = change(now);
+    if (next && next !== now) saveSession(root, next);
+    return next;
+  } finally {
+    closeSync(fd);
+    rmSync(lock, { force: true });
+  }
+}
+
+/** Whether two copies of a record are from the same start. */
+export function sameStart(a: Session, b: Session): boolean {
+  return a.startedAt === b.startedAt && a.generation === b.generation;
 }
 
 /**

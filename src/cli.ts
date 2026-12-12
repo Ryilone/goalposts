@@ -148,7 +148,7 @@ async function checkReport(v: Parsed['values'], root: string): Promise<{ report:
     online: v.online as boolean | undefined,
     accepted: loadAccepted(root, resolved.cs.readPolicy),
   });
-  for (const p of configProblems) process.stderr.write(`${pc.yellow('goalposts:')} ${inert(p)}\n`);
+  for (const p of [...(resolved.notes ?? []), ...configProblems]) process.stderr.write(`${pc.yellow('goalposts:')} ${inert(p)}\n`);
   return { report, blockOn: config.blockOn, mode: resolved.mode, session: resolved.session?.id, files: resolved.cs.files };
 }
 

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { buildChangeSet, singleFileChange } from '../changeset.js';
 import { CONFIG_FILE, loadConfig, Matchers, SHARED_ACCEPT_FILE } from '../config.js';
 import { blocking, runChecks } from '../engine.js';
-import { blobId, entryMode, hashBytes, pinPaths, readBlob, readPolicyBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, spellingIn, UntrustedRepoError, worktreeMode } from '../git.js';
+import { blobId, entryMode, hashBytes, headCommit, pinPaths, readBlob, readPolicyBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, spellingIn, UntrustedRepoError, worktreeMode } from '../git.js';
 import { formatForAgent } from '../output/text.js';
 import { configRules } from '../rules/config.js';
 import { ciRules } from '../rules/ci.js';
@@ -12,7 +12,7 @@ import { guardRules } from '../rules/guard.js';
 import { suppressRules } from '../rules/suppress.js';
 import { testRules } from '../rules/tests.js';
 import { clip } from '../rules/types.js';
-import { acceptedFile, acceptKey, appendHistory, canonicalPath, loadAccepted, loadSession, loadTask, recordedSessionRoot, recordSessionRoot, saveLastReport, saveSession, type Session } from '../store.js';
+import { acceptedFile, acceptKey, appendHistory, canonicalPath, loadAccepted, loadSession, loadTask, recordedSessionRoot, recordSessionRoot, sameStart, saveLastReport, updateSession, type Session } from '../store.js';
 import type { ChangeSet } from '../types.js';
 import { inert } from '../output/inert.js';
 
@@ -103,7 +103,7 @@ export function findRoot(...dirs: Array<string | undefined>): string | null {
  */
 export function sessionRoot(agent: string, id: string, hostDir: string | undefined, find: () => string | null, opts: { fresh?: boolean } = {}): string | null {
   // A new session starts in the repository found now, and startSession records it.
-  const recorded = hostDir && !isAnonymous(id) && !opts.fresh ? recordedSessionRoot(agent, id, hostDir) : null;
+  const recorded = hostDir && !opts.fresh ? recordedSessionRoot(agent, id, hostDir) : null;
   if (!recorded) return find();
   const { root, real } = recorded;
   let now: string;
@@ -158,49 +158,77 @@ export function pinPolicy(root: string, tree: string, hostDir?: string): string 
  * keeps its original starting point. With restart, the starting point is taken again.
  */
 export function startSession(ref: SessionRef, opts: { restart?: boolean; fresh?: boolean } = {}): string {
-  const anonymous = isAnonymous(ref.id);
-  if (ref.hostDir && !anonymous) recordSessionRoot(ref.agent, ref.id, ref.hostDir, ref.root);
-  const existing = loadSession(ref.root, ref.id);
   // A session with no id can't be told from the last one without an id: a new one starts over.
-  if (!existing || opts.restart || (anonymous && opts.fresh)) {
-    // The rules and the last commit first, in a record of their own: Cursor doesn't wait for this
-    // hook, so a commit the agent makes during a slow snapshot must become neither the commit the
-    // session's rules are read from nor, through a record rebuilt from HEAD, where it starts.
-    const head = resolveTree(ref.root, 'HEAD');
-    const token = randomBytes(8).toString('hex');
-    const record: Session = { id: ref.id, baseTree: head, policyTree: pinPolicy(ref.root, head, ref.hostDir), startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: loadAccepted(ref.root).map(acceptKey), starting: token };
-    saveSession(ref.root, record);
-    const baseTree = snapshotWorktree(ref.root, SESSION_SNAPSHOT);
-    // Unless a later start has taken over the record since.
-    const now = loadSession(ref.root, ref.id);
-    if (now?.starting === token) {
-      delete now.starting;
-      saveSession(ref.root, { ...now, baseTree });
-    }
+  const over = opts.restart || (isAnonymous(ref.id) && opts.fresh);
+  if (ref.hostDir) recordSessionRoot(ref.agent, ref.id, ref.hostDir, ref.root);
+  const existing = loadSession(ref.root, ref.id);
+  if (existing && !over) {
+    // Resumed or compacted: it keeps its starting point, and a record from an older goalposts gets
+    // its rules now, before the agent can commit any.
+    if (!existing.policyTree) pinLater(ref, existing);
+    return SESSION_NOTE;
   }
+  // The rules and the last commit first, in a record of their own: Cursor doesn't wait for this
+  // hook, so a commit the agent makes during a slow snapshot must become neither the commit the
+  // session's rules are read from nor, through a record rebuilt from HEAD, where it starts.
+  const head = resolveTree(ref.root, 'HEAD');
+  const commit = headCommit(ref.root);
+  const token = randomBytes(8).toString('hex');
+  const record: Session = { id: ref.id, baseTree: head, policyTree: pinPolicy(ref.root, head, ref.hostDir), startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: loadAccepted(ref.root).map(acceptKey), starting: token, generation: token };
+  // Another start of this session may have made it meanwhile: then that one is the start.
+  const made = updateSession(ref.root, ref.id, (now) => (now && !over ? now : record));
+  if (made?.starting !== token) return SESSION_NOTE;
+  const snapshot = snapshotWorktree(ref.root, SESSION_SNAPSHOT);
+  // A commit or checkout while the snapshot was taken may be in it: the session then starts at the
+  // commit it started on, and files already changed then show as its changes, which is said.
+  const moved = headCommit(ref.root) !== commit;
+  // Unless a later start has taken over the record since.
+  updateSession(ref.root, ref.id, (now) => {
+    if (now?.starting !== token) return now;
+    const { starting: _, ...rest } = now;
+    return moved ? { ...rest, pending: [...(now.pending ?? []), MOVED_NOTE] } : { ...rest, baseTree: snapshot };
+  });
   return SESSION_NOTE;
+}
+
+const MOVED_NOTE =
+  'goalposts: a commit was made, or another branch checked out, while this session was starting, so it is checked against the last commit before that. Files that were already changed when it started show as its changes.';
+const UNFINISHED_NOTE =
+  "goalposts: this session's start hadn't finished recording the working tree, so it was checked against the last commit when it started. Files that were already changed then show as its changes.";
+/** Longer than any host lets a start hook run: a start marked as running this long was stopped. */
+const START_ABANDONED_MS = 10 * 60 * 1000;
+
+/**
+ * A record from before sessions pinned their rules. Those at its start are gone: the last commit's
+ * are taken, never the working tree's in its snapshot, and the user is told (policyLater).
+ */
+export function pinLater(ref: { root: string; id: string; hostDir?: string }, s: Session): Session {
+  const policyTree = pinPolicy(ref.root, resolveTree(ref.root, 'HEAD'), ref.hostDir);
+  return updateSession(ref.root, ref.id, (now) => (now && !now.policyTree && sameStart(now, s) ? { ...now, policyTree, policyLater: true } : now)) ?? s;
 }
 
 /** The id a hook uses for a session its host gave none, one per agent. */
 export const anonymousId = (agent: string) => `(none) ${agent}`;
 export const isAnonymous = (id: string) => id.startsWith('(none) ');
 
+/**
+ * Whether a start begins a session anew: a new one (startup), or, for a session with no id, any
+ * start that doesn't say it goes on with one (resume, compact), since nothing else tells it from
+ * the last session with no id.
+ */
+export function freshStart(id: string, source: string | undefined): boolean {
+  return source === 'startup' || (isAnonymous(id) && source !== 'resume' && source !== 'compact');
+}
+
 export function sessionFor(ref: SessionRef): Session {
   const s = loadSession(ref.root, ref.id);
-  if (s && !s.policyTree) {
-    // A record from before sessions pinned their rules. Those at its start are gone: the last
-    // commit's are taken, never the working tree's in its snapshot, and the user is told.
-    s.policyTree = pinPolicy(ref.root, resolveTree(ref.root, 'HEAD'), ref.hostDir);
-    s.policyLater = true;
-    saveSession(ref.root, s);
-  }
-  if (s) return s;
+  if (s) return s.policyTree ? s : pinLater(ref, s);
   // Hooks installed mid-session, or the session file is gone: fall back to the last commit. With no
   // record of which accepts existed at the start, every local accept is reported, and so is the rebuild.
   const head = resolveTree(ref.root, 'HEAD');
-  const fallback: Session = { id: ref.id, baseTree: head, policyTree: pinPolicy(ref.root, head, ref.hostDir), startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: [], rebuilt: true };
-  saveSession(ref.root, fallback);
-  return fallback;
+  const fallback: Session = { id: ref.id, baseTree: head, policyTree: pinPolicy(ref.root, head, ref.hostDir), startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: [], rebuilt: true, generation: randomBytes(8).toString('hex') };
+  // A start that made one meanwhile wins.
+  return updateSession(ref.root, ref.id, (now) => now ?? fallback) ?? fallback;
 }
 
 /**
@@ -212,10 +240,16 @@ export function sessionFor(ref: SessionRef): Session {
 function newAccepts(root: string, session: Session): string | null {
   const local = loadAccepted(root);
   // By what each accept covers, not its short id, which a second accept can be made to share.
-  const seen = new Set(session.acceptedSeen ?? []);
-  // A record from an older goalposts lists short ids: those accepts were there already.
-  const oldIds = new Set([...seen].filter((k) => /^[0-9a-f]{8}$/.test(k)));
-  const fresh = local.filter((e) => !seen.has(acceptKey(e)) && !oldIds.has(e.id));
+  const short = (k: string) => /^[0-9a-f]{8}$/.test(k);
+  const listed = session.acceptedSeen ?? [];
+  // A record from an older goalposts lists short ids: the accept each names was there already. They
+  // are swapped for what those accepts cover, once, so a later accept that shares one is still new;
+  // a short id two accepts share can't say which was there, and both are reported.
+  const oldIds = new Set(listed.filter(short));
+  const named = new Map<string, number>();
+  for (const e of local) if (oldIds.has(e.id)) named.set(e.id, (named.get(e.id) ?? 0) + 1);
+  const seen = new Set([...listed.filter((k) => !short(k)), ...local.filter((e) => named.get(e.id) === 1).map(acceptKey)]);
+  const fresh = local.filter((e) => !seen.has(acceptKey(e)));
   session.acceptedSeen = [...seen, ...fresh.map(acceptKey)];
   if (!fresh.length) return null;
   const list = inert(fresh.slice(0, 5).map((e) => `${e.id}${e.rule ? ` ${e.rule}` : ''}${e.file ? ` in ${e.file}` : ''} ("${clip(e.reason, 60)}")`).join('; '));
@@ -230,7 +264,8 @@ function newAccepts(root: string, session: Session): string | null {
  */
 export async function checkStop(ref: SessionRef, mode: string): Promise<StopResult> {
   const { root } = ref;
-  const session = sessionFor(ref);
+  const read = sessionFor(ref);
+  const session: Session = { ...read };
   const notes: string[] = [];
   if (session.rebuilt) {
     notes.push('goalposts: there was no record of when this session started, so it was checked against the last commit. Changes committed during the session were not checked.');
@@ -240,10 +275,27 @@ export async function checkStop(ref: SessionRef, mode: string): Promise<StopResu
     notes.push('goalposts: this session started under an older goalposts, which kept no copy of its rules, so they are read from the last commit. Rules committed during the session count.');
     session.policyLater = false;
   }
+  const told = session.pending ?? [];
+  notes.push(...told);
+  // A start that never finished its snapshot: the record keeps the last commit as the start.
+  const abandoned = session.starting !== undefined && Date.now() - Date.parse(session.startedAt) > START_ABANDONED_MS;
+  if (session.starting !== undefined) notes.push(UNFINISHED_NOTE);
   const accepts = newAccepts(root, session);
   if (accepts) notes.push(accepts);
   const done = (block?: { text: string; max: number }): StopResult => {
-    saveSession(root, session);
+    // Into the record as it is now: a start may have swapped its snapshot in since it was read, and
+    // a later start (/clear) made a record of its own, which this check's counts don't belong in.
+    updateSession(root, session.id, (now) => {
+      if (!now || !sameStart(now, read)) return now;
+      // Short ids from an older goalposts were swapped for what they cover (newAccepts).
+      const seen = [...new Set([...(now.acceptedSeen ?? []), ...(session.acceptedSeen ?? [])])].filter((k) => !/^[0-9a-f]{8}$/.test(k));
+      const next: Session = { ...now, blocks: session.blocks, lastBlockedTree: session.lastBlockedTree, acceptedSeen: seen, rebuilt: false, policyLater: false };
+      const left = (now.pending ?? []).filter((n) => !told.includes(n));
+      if (left.length) next.pending = left;
+      else delete next.pending;
+      if (abandoned && now.starting === read.starting) delete next.starting;
+      return next;
+    });
     return { ...(block ? { block: block.text, attempt: session.blocks, max: block.max } : {}), notes, ...(accepts ? { accepts } : {}) };
   };
 
