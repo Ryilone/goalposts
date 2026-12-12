@@ -1,14 +1,27 @@
+import { createHash } from 'node:crypto';
 import type { HistoryEntry } from '../store.js';
 import type { FileChange, Finding, HunkRisk, Report, Severity } from '../types.js';
 import { maxOf } from '../rules/types.js';
+import { inert } from './inert.js';
 
-const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+/**
+ * Text for the page, made inert first as for a terminal: control and bidi characters would reorder
+ * what is shown, and a byte of a name that isn't UTF-8, written as UTF-8, would show as U+FFFD,
+ * like a real U+FFFD in a name beside it.
+ */
+const esc = (s: string) => inert(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
 const SEV_LABEL: Record<Severity, string> = { error: 'Error', warning: 'Warning', info: 'Note' };
 const MAX_HUNK_LINES = 80;
 
+/**
+ * A file's id in the page: readable, and unique by a hash of the path, since a-b.ts and a/b.ts read
+ * the same once cleaned. Hashed as JSON, which keeps a byte that isn't UTF-8 (a lone surrogate) apart
+ * from U+FFFD.
+ */
 function anchor(file: string): string {
-  return `f-${file.replace(/[^A-Za-z0-9]+/g, '-').replace(/^-|-$/g, '')}`;
+  const hash = createHash('sha1').update(JSON.stringify(file)).digest('hex').slice(0, 8);
+  return `f-${file.replace(/[^A-Za-z0-9]+/g, '-').replace(/^-|-$/g, '')}-${hash}`;
 }
 
 /**

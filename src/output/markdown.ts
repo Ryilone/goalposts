@@ -80,7 +80,8 @@ export function formatMarkdown(r: Report): string {
   const verdict = r.verdict === 'fail' ? 'Fail' : r.verdict === 'warn' ? 'Pass with warnings' : 'Pass';
   out.push(`### goalposts: ${verdict}`);
   out.push('');
-  out.push(`${esc(r.base)} → ${esc(r.head)} · ${r.files.length} files changed · ${summaryLine(r)}`);
+  // Labels are clipped too: everything outside the budget below is short, and the reserve covers it.
+  out.push(`${esc(clipped(r.base, 200))} → ${esc(clipped(r.head, 200))} · ${r.files.length} files changed · ${summaryLine(r)}`);
   out.push('');
   const live = r.findings.filter((f) => !f.accepted);
   if (!live.length) {

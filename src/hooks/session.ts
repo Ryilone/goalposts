@@ -1,4 +1,4 @@
-import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { buildChangeSet, singleFileChange } from '../changeset.js';
@@ -381,7 +381,19 @@ export function readRepoFile(root: string, abs: string): { bytes: Buffer; execut
     if (!opened.isFile() || opened.size > MAX_EDITED_BYTES) return undefined;
     const now = statSync(real, { bigint: true });
     if (realpathSync.native(abs) !== real || now.dev !== opened.dev || now.ino !== opened.ino) return undefined;
-    return { bytes: readFileSync(fd), executable: (opened.mode & 0o111n) !== 0n };
+    // No more than the limit, though the file grows after its size above was taken.
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const chunk = Buffer.alloc(Math.min(Math.max(Number(opened.size) + 1, 64 * 1024), MAX_EDITED_BYTES + 1 - total));
+      const got = readSync(fd, chunk, 0, chunk.length, null);
+      if (got === 0) break;
+      chunks.push(chunk.subarray(0, got));
+      total += got;
+      if (total > MAX_EDITED_BYTES) return undefined;
+    }
+    // Executable as git reads it: by the owner's bit only.
+    return { bytes: Buffer.concat(chunks, total), executable: (opened.mode & 0o100n) !== 0n };
   } catch {
     return undefined;
   } finally {

@@ -116,6 +116,14 @@ describe('git runs nothing from the repository', () => {
     const branch = git(r.root, ['symbolic-ref', '-q', 'HEAD']).trim();
     writeFileSync(path.join(r.root, '.git', ...branch.split('/')), `${'1'.repeat(40)}\n`);
     expect(() => resolveTree(r.root, 'HEAD')).toThrow(/HEAD names a commit git can't read/);
+    // Nor a HEAD that points at a tag that isn't there, or straight at a tree.
+    const tagged = repo({ 'a.ts': 'a\n' });
+    writeFileSync(path.join(tagged.root, '.git', 'HEAD'), 'ref: refs/tags/gone\n');
+    expect(() => resolveTree(tagged.root, 'HEAD')).toThrow(/HEAD names a commit git can't read/);
+    const treeHead = repo({ 'a.ts': 'a\n' });
+    const tree = git(treeHead.root, ['rev-parse', 'HEAD^{tree}']).trim();
+    writeFileSync(path.join(treeHead.root, '.git', 'HEAD'), `${tree}\n`);
+    expect(() => resolveTree(treeHead.root, 'HEAD')).toThrow(/HEAD names a commit git can't read/);
   });
 
   posixOnly('runs no git, and lets git run nothing, from a temp folder', () => {
@@ -281,6 +289,23 @@ describe.skipIf(process.platform === 'win32' || PROJECT_IN_TEMP)('a bare program
     expect(findProgram('goalposts', r.root, path.join(o, 'bin'))).toBe(path.join(o, 'bin', 'goalposts'));
     expect(findProgram('goalposts', r.root, `${o}/link/../bin`)).toBeNull();
     expect(outsidePath(`${o}/link/../bin:/usr/bin`, r.root, false)).toBe('/usr/bin');
+  });
+
+  it.skipIf(process.platform === 'win32' || PROJECT_IN_TEMP)('not through a link in a temp folder, wherever it leads, nor in a folder not there yet', () => {
+    const r = repo({ 'a.ts': '1\n' });
+    const outside = outsideTemp();
+    program(outside);
+    // /tmp is a link itself on macOS: as written, the path is in a temp folder; its real path isn't.
+    const temp = mkdtempSync('/tmp/goalposts-path-');
+    onTestFinished(() => rmSync(temp, { recursive: true, force: true }));
+    const link = path.join(temp, 'tools');
+    symlinkSync(outside, link);
+    expect(findProgram('goalposts', r.root, link)).toBeNull();
+    expect(outsidePath(`${link}:/usr/bin`, r.root, false)).toBe('/usr/bin');
+    // Nor a folder not made yet behind a link, broken for now, into a temp folder.
+    const home = outsideTemp();
+    symlinkSync(path.join(temp, 'nothing'), path.join(home, 'broken'));
+    expect(outsidePath(`${path.join(home, 'broken', 'bin')}:/usr/bin`, r.root, false)).toBe('/usr/bin');
   });
 
   it('not in any temp folder, whichever one this process uses', () => {

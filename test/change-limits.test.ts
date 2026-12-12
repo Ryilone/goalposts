@@ -7,6 +7,8 @@ import { callHook } from '../src/hooks/index.js';
 import { filesIn, git, pinPaths, readBlob, readPolicyBlob, resolveTree, stagedTree } from '../src/git.js';
 import { runChecks } from '../src/engine.js';
 import { formatPretty } from '../src/output/text.js';
+import { formatSarif } from '../src/output/sarif.js';
+import { formatHtml } from '../src/output/html.js';
 import { repo, tempDir } from './helpers.js';
 
 /** Every git command line run, to see what was read: spawnSync, passed straight through. */
@@ -227,6 +229,21 @@ describe('rules and base versions too large to read', () => {
     expect(readBlob(r.root, t, 'big.txt')).toEqual({ text: null, binary: true, mode: '100644' });
     expect(read(big)).toBe(false);
   });
+
+  it("is not read when git can't size it in goalposts' store", () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    // A staged tree is written to goalposts' store, and its blobs stay in the repository's: there,
+    // `ls-tree -l` gives their size as BAD.
+    r.write({ 'goalposts.accepted.json': `[]${' '.repeat(3 * 1024 * 1024)}\n`, 'big.txt': `${'x'.repeat(3 * 1024 * 1024)}\n` });
+    git(r.root, ['add', '.']);
+    const staged = stagedTree(r.root);
+    const ids = ['goalposts.accepted.json', 'big.txt'].map((p) => git(r.root, ['rev-parse', `:${p}`]).trim());
+    spawned.argv.length = 0;
+    expect(readPolicyBlob(r.root, staged, 'goalposts.accepted.json')).toBeNull();
+    expect(readBlob(r.root, staged, 'big.txt')).toEqual({ text: null, binary: true, mode: '100644' });
+    pinPaths(r.root, staged, ['goalposts.accepted.json']);
+    expect(ids.some(read)).toBe(false);
+  });
 });
 
 describe('a name that is not UTF-8', () => {
@@ -246,8 +263,28 @@ describe('a name that is not UTF-8', () => {
     const mine = skipped.find((f) => f.file === lookalike)!;
     const again = (await runChecks(cs, { accepted: [{ id: mine.id, digest: mine.digest, reason: 'x', at: '2026-12-12T00:00:00Z' }] })).report.findings.filter((f) => f.rule === 'tests/skipped-test');
     expect(again.map((f) => Boolean(f.accepted)).sort()).toEqual([false, true]);
-    // Shown with the byte that isn't UTF-8 as itself.
+    // Shown with the byte that isn't UTF-8 as itself, in the HTML report too, each under an id of its own.
     expect(formatPretty(report)).toContain('x\\xff.test.ts');
+    const html = formatHtml(report);
+    expect(html).toContain('x\\xff.test.ts');
+    expect(new Set([...html.matchAll(/<details class="hunk" id="([^"]+)"/g)].map((m) => m[1])).size).toBe(2);
+  });
+
+  it('is told apart from an emoji, half of which is in the same range', async () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const { blob, tree } = objects(r.root);
+    const raw = Buffer.from([0x78, 0xff, 0x2e, 0x74, 0x65, 0x73, 0x74, 0x2e, 0x74, 0x73]); // x<FF>.test.ts
+    const emoji = 'x\u{1F4A1}.test.ts';
+    const side = (text: string) => tree([['100644', blob(text), raw], ['100644', blob(text), emoji]]);
+    const cs = buildChangeSet({ root: r.root, baseTree: side(TEST), headTree: side(SKIPPED), baseLabel: 'a', headLabel: 'b' });
+    const { report } = await runChecks(cs);
+    const shown = formatPretty(report);
+    expect(shown).toContain(emoji);
+    expect(shown).toContain('x\\xff.test.ts');
+    // SARIF holds well-formed Unicode only: the byte as U+FFFD, the emoji whole.
+    const uris: string[] = JSON.parse(formatSarif(report)).runs[0].results.map((x: { locations: { physicalLocation: { artifactLocation: { uri: string } } }[] }) => x.locations[0]!.physicalLocation.artifactLocation.uri);
+    expect(uris.sort()).toEqual(['x\uFFFD.test.ts', emoji].sort());
+    expect(/[\ud800-\udfff]/u.test(formatSarif(report).replace(/\\u[0-9a-f]{4}/gi, (e) => JSON.parse(`"${e}"`)))).toBe(false);
   });
 
   it('keeps its own entry in the staged tree', () => {

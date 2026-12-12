@@ -115,7 +115,8 @@ const MAX_PATH_CHARS = 16_000;
  * A path that isn't UTF-8 (see decodeLossless), which no longer names its file when passed back to
  * git as text; or one with U+FFFD in it, kept to its blobs too.
  */
-const lossy = (p: string | undefined) => p !== undefined && /[\uFFFD\uDC80-\uDCFF]/.test(p);
+// With u, a range of lone surrogates doesn't match half of a pair (an emoji's).
+const lossy = (p: string | undefined) => p !== undefined && /[\uFFFD\uDC80-\uDCFF]/u.test(p);
 
 export function buildChangeSet(opts: BuildOptions): ChangeSet {
   const { root, baseTree, headTree } = opts;
@@ -278,7 +279,8 @@ export function singleFileChange(
   limits: Partial<typeof CHANGE_LIMITS> = {},
   modes: { oldMode?: string; newMode?: string } = {},
 ): FileChange | null {
-  if (baseBlob === headBlob) return null;
+  // The same contents under another mode is a change, as in a full check.
+  if (baseBlob === headBlob && (!baseBlob || modes.oldMode === modes.newMode)) return null;
   const limit = limits.diffLines ?? CHANGE_LIMITS.diffLines;
   const counted = (text: string) => {
     if (lineCount(text) > limit) throw overLines(limit);

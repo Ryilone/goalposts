@@ -193,6 +193,31 @@ describe('Claude Code hooks run by Cursor', () => {
     }
   });
 
+  it.skipIf(PROJECT_IN_TEMP || process.platform === 'win32')('do not step aside for a Cursor hooks file whose bytes differ, though its text reads the same', async () => {
+    goalpostsOnPath();
+    try {
+      const r = repo({ 'a.test.ts': TEST });
+      runInit(r.root, { claude: true, cursor: true, command: 'goalposts' });
+      const file = path.join(r.root, '.cursor', 'hooks.json');
+      // A byte that isn't UTF-8, in a string: decoded, it reads as U+FFFD.
+      const text = readFileSync(file, 'utf8').replace('{', '{ "note": "\u0001",');
+      const withByte = (b: Buffer) => Buffer.concat(text.split('\u0001').flatMap((part, i) => (i ? [b, Buffer.from(part)] : [Buffer.from(part)])));
+      writeFileSync(file, withByte(Buffer.from([0xff])));
+      r.commit('hooks');
+      await cursor.sessionStart(JSON.stringify({ ...cursorCommon(r.root, 'sessionStart'), session_id: 'c1' }));
+      r.write({ 'a.test.ts': SKIPPED });
+      // U+FFFD itself, as UTF-8.
+      writeFileSync(file, withByte(Buffer.from('\uFFFD')));
+      expect(JSON.parse(await claude.stop(cursorStop(r.root))).decision).toBe('block');
+      // The bytes committed.
+      writeFileSync(file, withByte(Buffer.from([0xff])));
+      expect(await claude.stop(cursorStop(r.root))).toBe('');
+    } finally {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+    }
+  });
+
   it.skipIf(PROJECT_IN_TEMP || process.platform === 'win32')('step aside for a Cursor hooks file committed in another letter case, where the file system folds it', async (ctx) => {
     goalpostsOnPath();
     try {

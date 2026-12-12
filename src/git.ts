@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { accessSync, closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { accessSync, closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readlinkSync, readSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import picomatch from 'picomatch';
@@ -60,7 +60,7 @@ function fullyQualified(dir: string, win: boolean): boolean {
 }
 
 function inRepository(bounds: string[], dir: string): boolean {
-  const real = canonicalPath(dir);
+  const real = leadsTo(dir);
   // As written first: folding can make a path of its own, as with fullwidth dots, which NFKC turns into `..`.
   const within = (b: string, d: string) => isWithin(b, d) || isWithin(foldCase(b), foldCase(d));
   return bounds.some((b) => within(b, dir) || within(canonicalPath(b), real));
@@ -234,6 +234,35 @@ export function outsidePath(searchPath: string, cwd: string, win: boolean): stri
   return out;
 }
 const outsidePaths = new Map<string, string>();
+
+/**
+ * Where a path leads through the links on it now, though its end isn't there yet: a folder not made
+ * yet, behind a link into a temp folder or a broken link to one, is in the temp folder. As realpath
+ * up to the first part that isn't there, then as written.
+ */
+function leadsTo(p: string): string {
+  const abs = path.resolve(p);
+  let at = path.parse(abs).root;
+  let rest = abs.slice(at.length).split(path.sep).filter(Boolean);
+  for (let links = 0; rest.length; ) {
+    const next = path.join(at, rest[0]!);
+    let link: string | null;
+    try {
+      link = lstatSync(next).isSymbolicLink() ? readlinkSync(next) : null;
+    } catch {
+      return canonicalPath(path.join(at, ...rest));
+    }
+    if (link !== null && links++ < 40) {
+      const target = path.resolve(at, link);
+      at = path.parse(target).root;
+      rest = [...target.slice(at.length).split(path.sep).filter(Boolean), ...rest.slice(1)];
+      continue;
+    }
+    at = next;
+    rest = rest.slice(1);
+  }
+  return canonicalPath(at);
+}
 
 /**
  * The environment every git command gets: PATH without the repository's folders, and no
@@ -415,7 +444,8 @@ const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 /** Resolves any tree-ish (commit, branch, tag, tree id) to a tree id. HEAD in an empty repo resolves to the empty tree. */
 export function resolveTree(root: string, rev: string): string {
-  const out = git(root, ['rev-parse', '--verify', '--quiet', `${rev}^{tree}`], { allowFail: true }).trim();
+  // HEAD as a commit: a HEAD that names a tree, or anything else, is broken, not the last commit.
+  const out = git(root, ['rev-parse', '--verify', '--quiet', rev === 'HEAD' ? 'HEAD^{commit}^{tree}' : `${rev}^{tree}`], { allowFail: true }).trim();
   if (out) return out;
   // An id goalposts wrote to its own store, such as a snapshot.
   if (OBJECT_ID.test(rev)) {
@@ -432,8 +462,9 @@ export function resolveTree(root: string, rev: string): string {
  */
 function unbornHead(root: string): boolean {
   if (git(root, ['rev-parse', '--verify', '--quiet', 'HEAD'], { allowFail: true }).trim()) return false;
+  // Followed to the end of a chain of symbolic refs; only a branch can be unborn.
   const ref = git(root, ['symbolic-ref', '-q', 'HEAD'], { allowFail: true }).trim();
-  if (!ref) return false;
+  if (!ref.startsWith('refs/heads/')) return false;
   // Listed, or warned about as broken: the branch is there.
   const listed = run(root, ['for-each-ref', '--format=%(refname)', ref]);
   return listed.status === 0 && !listed.stdout.split('\n').includes(ref) && !listed.stderr.includes(ref);
@@ -1154,6 +1185,14 @@ export interface BlobRead {
   mode?: string;
 }
 
+/**
+ * A blob's size, from git's listing when it gave one, else asked of each store: a listing in
+ * goalposts' store says `BAD` for a blob only the repository's holds. Null when neither has it.
+ */
+function sizeOf(root: string, id: string, store: Store, listed?: number | null): number | null {
+  return listed ?? blobSizes(root, [id], store).get(id) ?? null;
+}
+
 /** An object's bytes, from goalposts' store first when it has them. */
 function catBlob(root: string, id: string, store: Store): Buffer | null {
   const buf = gitBuffer(root, ['cat-file', 'blob', id], { store });
@@ -1163,8 +1202,10 @@ function catBlob(root: string, id: string, store: Store): Buffer | null {
 
 /** Reads a blob by id. Binary (a NUL byte near the start) and oversized blobs have no text. */
 export function readBlobId(root: string, id: string, store: Store = storeFor(root, id), size?: number): BlobRead {
-  // Known to be too large to read as text: not read at all.
-  if (size !== undefined && size > MAX_FILE_BYTES) return { text: null, binary: true };
+  // Too large to read as text: not read at all.
+  const known = sizeOf(root, id, store, size);
+  if (known === null) return { text: null, binary: false };
+  if (known > MAX_FILE_BYTES) return { text: null, binary: true };
   const buf = catBlob(root, id, store);
   return buf ? decodeBlob(buf) : { text: null, binary: false };
 }
@@ -1197,7 +1238,8 @@ const MAX_LINK_BYTES = 4096;
 export function readLink(root: string, mode: string, id: string, store: Store = storeFor(root, id), size?: number): string {
   if (mode === GITLINK_MODE) return id;
   const tooLong = (n: number) => `(a link target of ${n} bytes, longer than any file system allows)`;
-  if (size !== undefined && size > MAX_LINK_BYTES) return tooLong(size);
+  const known = sizeOf(root, id, store, size);
+  if (known !== null && known > MAX_LINK_BYTES) return tooLong(known);
   const buf = catBlob(root, id, store);
   return buf && buf.length > MAX_LINK_BYTES ? tooLong(buf.length) : (buf?.toString('utf8') ?? '');
 }
@@ -1273,8 +1315,9 @@ export function readPolicyBlob(root: string, tree: string, filePath: string): st
   if (r.status !== 0) throw new GitError(`can't read the rules from ${shortId(id)}: ${r.stderr.trim() || `git exited with ${r.status}`}`);
   const e = parseLong(r.stdout.split('\0')[0] ?? '', filePath);
   if (!e || e.type !== 'blob' || isLinkMode(e.mode)) return null;
-  // Known too large to be text: no text, as readBlobId would say, without reading it.
-  if (e.size !== null && e.size > MAX_FILE_BYTES) return null;
+  // Too large to be text: no text, as readBlobId would say, without reading it.
+  const size = sizeOf(root, e.blob, store, e.size);
+  if (size !== null && size > MAX_FILE_BYTES) return null;
   const buf = catBlob(root, e.blob, store);
   if (!buf) throw new GitError(`can't read ${filePath} (${shortId(e.blob)}) from ${shortId(id)}`);
   return decodeBlob(buf).text;
@@ -1297,7 +1340,9 @@ export function pinPaths(root: string, tree: string, paths: string[]): string {
     if (!e || e.type !== 'blob' || !paths.includes(e.path)) continue;
     // Only what readPolicyBlob would read: a link, or a blob too large to be text, reads as no
     // file there, as it does when left out, so it is neither read nor copied.
-    if (isLinkMode(e.mode) || (e.size !== null && e.size > MAX_FILE_BYTES)) continue;
+    if (isLinkMode(e.mode)) continue;
+    const size = sizeOf(root, e.blob, store, e.size);
+    if (size !== null && size > MAX_FILE_BYTES) continue;
     const bytes = catBlob(root, e.blob, store);
     if (!bytes) throw new GitError(`can't read ${e.path} (${shortId(e.blob)}) from ${shortId(id)}`);
     const copied = git(root, ['hash-object', '-w', '--stdin', '--no-filters'], { store: 'own', input: bytes }).trim();

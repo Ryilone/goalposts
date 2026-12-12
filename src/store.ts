@@ -372,15 +372,19 @@ export function writeUserFile(root: string, file: string, content: string, opts:
 }
 
 /**
- * The temp folders, as real paths: places where any process on the machine, an agent in its
- * sandbox included, can make a link or a program.
+ * The temp folders, as written and as real paths: places where any process on the machine, an
+ * agent in its sandbox included, can make a link or a program. Both, since a path through /tmp is
+ * in a temp folder even when /tmp is a link (to /private/tmp on macOS) and what is under it leads
+ * elsewhere.
  */
 export function tempFolders(): string[] {
   const found = new Set<string>();
   for (const p of [os.tmpdir(), process.env.TMPDIR, process.env.TMP, process.env.TEMP, '/tmp', '/var/tmp']) {
     if (!p) continue;
     try {
-      found.add(realpathSync.native(p));
+      const real = realpathSync.native(p);
+      found.add(real);
+      found.add(path.resolve(p));
     } catch {
       // not on this system
     }

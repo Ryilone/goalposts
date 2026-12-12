@@ -105,5 +105,8 @@ describe('text from the change, shown to a person', () => {
     const md = formatMarkdown({ ...base, findings: many, counts: { error: many.length, warning: 0, info: 0 } });
     expect(Buffer.byteLength(md)).toBeLessThan(1024 * 1024);
     expect(md).toMatch(/\d+ more findings not shown: a summary is limited to 1 MiB/);
+    // Labels as long as anything else.
+    const label = 'b'.repeat(1_100_000);
+    for (const findings of [[], many]) expect(Buffer.byteLength(formatMarkdown({ ...base, base: label, head: label, findings, counts: { error: findings.length, warning: 0, info: 0 } }))).toBeLessThan(1024 * 1024);
   });
 });

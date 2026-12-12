@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { findProgram, readPolicyBlob, spellingIn } from '../git.js';
+import { blobId, findProgram, readPolicyBlob, spellingIn } from '../git.js';
 import { CURSOR_HOOKS, isPinnedCli, parseHookCommand } from '../init.js';
 import { matcherCovers } from '../rules/guard.js';
 import { canonicalPath, loadSession } from '../store.js';
@@ -199,6 +200,15 @@ function asksNoLess(entry: Record<string, unknown>, hook: string): boolean {
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /**
+ * Whether bytes are a blob's, by the id git would give them (SHA-1, or SHA-256 in a repository that
+ * uses it). Not by its text: a byte that isn't UTF-8 decodes as U+FFFD, the same as U+FFFD itself.
+ */
+function sameBlob(id: string | null, bytes: Buffer): boolean {
+  if (!id) return false;
+  return createHash(id.length === 64 ? 'sha256' : 'sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex') === id;
+}
+
+/**
  * Whether Cursor will run goalposts' own hook for this event, so the Claude-format hooks can step
  * aside. The agent can edit and commit files, so the hooks file is read from the last commit when
  * the session started (copied outside the repo), or from HEAD before a session exists; the working copy has to
@@ -221,7 +231,7 @@ export function hasCursorHook(root: string, hook: string, sessionId: string | un
     // A plain file in the repository, byte for byte the same: not a link, a FIFO (which would hang
     // the hook), or more than the edit check reads.
     const working = readRepoFile(root, path.join(root, rel));
-    if (!working || !working.bytes.equals(Buffer.from(trusted, 'utf8'))) return false;
+    if (!working || !sameBlob(blobId(root, rules, spelled!), working.bytes)) return false;
     // Cursor requires a schema version; a document without one may not be read at all.
     const doc = JSON.parse(trusted) as unknown;
     if (!isRecord(doc) || !Number.isInteger(doc.version) || (doc.version as number) < 1 || !isRecord(doc.hooks)) return false;

@@ -1,3 +1,4 @@
+import { chmodSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { postEdit, sessionStart } from '../src/hooks/claude.js';
@@ -6,6 +7,8 @@ import { addAccepted } from '../src/store.js';
 import { only, repo, type Repo } from './helpers.js';
 
 const at = '2026-12-12T00:00:00Z';
+const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
+const SKIPPED = TEST.replace("it('works'", "it.skip('works'");
 const guard = async (r: Repo) => only(await r.check(), 'config/guard-tampered').map((f) => f.message);
 const acceptOf = (f: { id: string; digest?: string }) => ({ id: f.id, digest: f.digest, reason: 'known', at });
 
@@ -112,10 +115,25 @@ describe('the check after each edit', () => {
     const input = (extra: object = {}) => JSON.stringify({ session_id: 'e2', cwd: r.root, ...extra });
     await sessionStart(input({ source: 'startup' }));
     r.write({ 'goalposts.config.json': '{ "blockOn": "error", "ignore": ["x/**"] }\n' });
+    const edit = () => postEdit(input({ tool_name: 'Edit', tool_input: { file_path: path.join(r.root, 'goalposts.config.json') } }));
+    // Reported until accepted, and then no more.
+    expect(await edit()).toContain('Changed goalposts.config.json');
     const [f] = only(await r.check(), 'config/guard-tampered');
     addAccepted(r.root, [{ ...acceptOf(f!), rule: f!.rule, file: f!.file, message: f!.message }], false);
-    const out = await postEdit(input({ tool_name: 'Edit', tool_input: { file_path: path.join(r.root, 'goalposts.config.json') } }));
-    expect(out).toBe('');
+    expect(await edit()).toBe('');
+  });
+
+  it.skipIf(process.platform === 'win32')('sees a change of mode alone, read as git reads it', async () => {
+    const r = repo({ 'goalposts.config.json': '{ "blockOn": "error" }\n' });
+    const input = (extra: object = {}) => JSON.stringify({ session_id: 'e3', cwd: r.root, ...extra });
+    await sessionStart(input({ source: 'startup' }));
+    const file = path.join(r.root, 'goalposts.config.json');
+    const edit = () => postEdit(input({ tool_name: 'Edit', tool_input: { file_path: file } }));
+    chmodSync(file, 0o755);
+    expect(await edit()).toContain('Changed goalposts.config.json');
+    // Executable by its group only: git records 100644, as before.
+    chmodSync(file, 0o654);
+    expect(await edit()).toBe('');
   });
 });
 
@@ -137,6 +155,14 @@ describe('agent files in a folder inside the repository', () => {
 describe('the review map', () => {
   const WORKFLOW = 'name: ci\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n';
 
+  it('gives each file its own place in the HTML report, though two paths read alike once cleaned', async () => {
+    const r = repo({ 'a-b.test.ts': TEST, 'a/b.test.ts': TEST }).write({ 'a-b.test.ts': SKIPPED, 'a/b.test.ts': SKIPPED });
+    const html = formatHtml(await r.check());
+    const ids = [...html.matchAll(/<details class="hunk" id="([^"]+)"/g)].map((m) => m[1]);
+    expect(ids).toHaveLength(2);
+    expect(new Set(ids).size).toBe(2);
+  });
+
   it('keeps a finding reported by the path a file moved from with the file, and links to it', async () => {
     const r = repo({ '.github/workflows/ci.yml': WORKFLOW }).write({ '.github/workflows/ci.yml': null, 'ci-old.yml': WORKFLOW });
     const report = await r.check();
@@ -144,6 +170,7 @@ describe('the review map', () => {
     expect(f.file).toBe('.github/workflows/ci.yml');
     expect(report.reviewMap.find((h) => h.file === 'ci-old.yml')?.findings).toContain(f.digest);
     const html = formatHtml(report);
-    expect(html).toContain('href="#f-ci-old-yml">.github/workflows/ci.yml');
+    const target = /id="(f-ci-old-yml-[0-9a-f]{8})"/.exec(html)?.[1];
+    expect(html).toContain(`href="#${target}">.github/workflows/ci.yml`);
   });
 });

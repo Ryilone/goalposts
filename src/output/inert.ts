@@ -9,7 +9,7 @@
  * (bidi overrides and isolates, line and paragraph separators). A byte of a file name that isn't
  * UTF-8 is shown as \xNN too.
  */
-const UNSAFE = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\udc80-\udcff]/g;
+const UNSAFE = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\udc80-\udcff]/gu;
 
 export function inert(s: string): string {
   return s.replace(UNSAFE, (c) => {
