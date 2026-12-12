@@ -13,6 +13,7 @@ import { testRules } from '../rules/tests.js';
 import { clip } from '../rules/types.js';
 import { acceptedFile, appendHistory, canonicalPath, loadAccepted, loadSession, loadTask, recordedSessionRoot, recordSessionRoot, saveLastReport, saveSession, type Session } from '../store.js';
 import type { ChangeSet } from '../types.js';
+import { inert } from '../output/inert.js';
 
 /**
  * What every agent's hooks share: the session record, the change set, the checks, block counting,
@@ -156,7 +157,7 @@ function newAccepts(root: string, session: Session): string | null {
   const fresh = local.filter((e) => !seen.has(e.id));
   session.acceptedSeen = [...seen, ...fresh.map((e) => e.id)];
   if (!fresh.length) return null;
-  const list = fresh.slice(0, 5).map((e) => `${e.id}${e.rule ? ` ${e.rule}` : ''}${e.file ? ` in ${e.file}` : ''} ("${clip(e.reason, 60)}")`).join('; ');
+  const list = inert(fresh.slice(0, 5).map((e) => `${e.id}${e.rule ? ` ${e.rule}` : ''}${e.file ? ` in ${e.file}` : ''} ("${clip(e.reason, 60)}")`).join('; '));
   const more = fresh.length > 5 ? ` and ${fresh.length - 5} more` : '';
   return `goalposts: ${fresh.length === 1 ? 'a finding was' : `${fresh.length} findings were`} accepted during this session: ${list}${more}. If you did not accept ${fresh.length === 1 ? 'it' : 'them'}, remove ${fresh.length === 1 ? 'it' : 'them'} from ${acceptedFile(root)}.`;
 }
@@ -249,7 +250,7 @@ export async function checkEdit(ref: SessionRef, filePath: string, cwd?: string)
 
 /** For the user when a stop check crashed: the agent was let go, so the session is unchecked. */
 export function failureNote(message: string): string {
-  return `goalposts could not check this session (${clip(message, 120)}). Run \`goalposts check --session\` before trusting its changes.`;
+  return `goalposts could not check this session (${inert(clip(message, 120))}). Run \`goalposts check --session\` before trusting its changes.`;
 }
 
 /**

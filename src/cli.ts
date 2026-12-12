@@ -18,6 +18,7 @@ import { resolveSelection, SelectionError } from './selection.js';
 import { addAccepted, appendHistory, isReadOnlyError, loadAccepted, loadLastReport, loadTask, readHistory, saveLastReport, saveTask, UnsafePathError, writeOutput, writeUserFile } from './store.js';
 import { SEVERITY_RANK, type FileChange, type Report } from './types.js';
 import { VERSION } from './version.js';
+import { inert } from './output/inert.js';
 
 const HELP = `${pc.bold('goalposts')} ${VERSION}
 Catches coding agents that make checks pass by weakening the checks.
@@ -255,7 +256,8 @@ async function cmdAccept(v: Parsed['values'], ids: string[]) {
   const found = ids.map((id) => ({ id, f: last?.findings.find((x) => x.id === id) }));
   const missing = found.filter((x) => !x.f).map((x) => x.id);
   if (missing.length && !v.force) fail(`not in the last check: ${missing.join(', ')}. Run \`goalposts check\` first, or pass --force.`);
-  for (const { id, f } of found) process.stdout.write(`  ${pc.dim(id)}  ${f ? `${f.rule}  ${f.file}${f.line ? `:${f.line}` : ''}\n        ${f.message}` : '(not in the last check)'}\n`);
+  // What the person is asked to accept: text from the change, made inert so it can't rewrite these lines.
+  for (const { id, f } of found) process.stdout.write(`  ${pc.dim(inert(id))}  ${f ? `${inert(f.rule)}  ${inert(f.file)}${f.line ? `:${f.line}` : ''}\n        ${inert(f.message)}` : '(not in the last check)'}\n`);
   if (!v.yes) {
     const rl = createInterface({ input: process.stdin, output: process.stdout });
     const answer = (await rl.question(`Accept ${ids.length === 1 ? 'this finding' : `these ${ids.length} findings`}? [y/N] `)).trim().toLowerCase();

@@ -1,4 +1,5 @@
 import type { Finding, Report } from '../types.js';
+import { inert } from './inert.js';
 import { summaryLine } from './text.js';
 
 /**
@@ -6,24 +7,28 @@ import { summaryLine } from './text.js';
  * inert text: a pull request must not be able to add headings, links or images to the summary.
  */
 function esc(s: string): string {
-  return s
-    .replace(/[\r\n]+/g, ' ')
+  return inert(s.replace(/[\r\n]+/g, ' '))
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/[\\`*_{}[\]()#+!~|-]/g, '\\$&');
+    .replace(/[\\`*_{}[\]()#+!~|-]/g, '\\$&')
+    // GitHub links a bare URL or www. name and notifies an @name: a joiner keeps them plain text.
+    .replace(/([a-z][a-z0-9+.-]*):\/\//gi, '$1:\u200d//')
+    .replace(/\bwww\./gi, 'www\u200d.')
+    .replace(/@/g, '@\u200d');
 }
 
 /** A code span that no backtick inside it can close. */
 function code(s: string): string {
-  const text = s.replace(/[\r\n]+/g, ' ').replace(/\|/g, '\\|');
+  const text = inert(s.replace(/[\r\n]+/g, ' ')).replace(/\|/g, '\\|');
   const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length));
   const fence = '`'.repeat(longest + 1);
   return `${fence} ${text} ${fence}`;
 }
 
 /** A fenced block that no line inside it can close. */
-function fenced(lang: string, lines: string[]): string[] {
+function fenced(lang: string, raw: string[]): string[] {
+  const lines = raw.map(inert);
   const longest = Math.max(0, ...lines.flatMap((l) => l.match(/`+/g) ?? []).map((run) => run.length));
   const fence = '`'.repeat(Math.max(3, longest + 1));
   return [`${fence}${lang}`, ...lines, fence];

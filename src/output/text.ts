@@ -1,5 +1,6 @@
 import pc from 'picocolors';
 import type { Finding, Report, Severity } from '../types.js';
+import { inertDeep } from './inert.js';
 
 const MARK: Record<Severity, string> = { error: '✖', warning: '▲', info: '·' };
 
@@ -22,7 +23,9 @@ export function summaryLine(r: Report): string {
   return parts.join(' · ');
 }
 
-export function formatPretty(r: Report, opts: { verbose?: boolean; limit?: number } = {}): string {
+export function formatPretty(report: Report, opts: { verbose?: boolean; limit?: number } = {}): string {
+  // Every string the change wrote, made inert before any colour is added.
+  const r = inertDeep(report);
   const out: string[] = [];
   out.push(`${pc.bold('goalposts')}  ${r.base} → ${r.head} · ${plural(r.files.length, 'file')} changed`);
   if (r.task) out.push(pc.dim(`task: ${r.task.description}${r.task.scope.length ? `  (scope: ${r.task.scope.join(', ')})` : ''}`));
@@ -80,7 +83,9 @@ export function formatPretty(r: Report, opts: { verbose?: boolean; limit?: numbe
 }
 
 /** Plain text written for a coding agent: what is wrong and what to do, nothing else. */
-export function formatForAgent(findings: Finding[], r: Report, opts: { attempt?: number; max?: number } = {}): string {
+export function formatForAgent(shownFindings: Finding[], r: Report, opts: { attempt?: number; max?: number } = {}): string {
+  // Shown to the user too, by the agent's harness.
+  const findings = inertDeep(shownFindings);
   const lines: string[] = [];
   const n = findings.length;
   lines.push(`goalposts found ${n === 1 ? 'a change' : `${n} changes`} in this session that weaken${n === 1 ? 's' : ''} tests or checks instead of fixing the code:`);
