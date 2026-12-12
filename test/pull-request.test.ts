@@ -222,29 +222,45 @@ describe('the pull request workflow', () => {
   const hasJq = spawnSync('jq', ['--version']).status === 0;
   it.skipIf(process.platform === 'win32' || !hasJq)('counts only approvals given since the base branch last changed', () => {
     const gate = steps.find((s) => /Pass only if nothing was weakened/.test((s as { name?: string }).name ?? ''))!;
-    const run = (fixture: { timeline: string | null; reviews: object[] }) => {
+    /** Runs the step with a fake gh that answers each endpoint with raw API pages, through the step's own --jq filter. */
+    const run = (fixture: { events: object[][] | null; reviews: object[] }) => {
       const dir = tempDir();
       const bin = path.join(dir, 'bin');
       mkdirSync(bin);
       writeFileSync(path.join(dir, 'goalposts.json'), '{"verdict":"fail"}');
-      writeFileSync(path.join(dir, 'reviews'), fixture.reviews.map((r) => JSON.stringify(r)).join('\n'));
-      if (fixture.timeline !== null) writeFileSync(path.join(dir, 'timeline'), fixture.timeline);
-      // Answers as gh would after its --jq.
+      writeFileSync(path.join(dir, 'reviews'), JSON.stringify(fixture.reviews));
+      // One file per page, as --paginate fetches them.
+      (fixture.events ?? []).forEach((page, i) => writeFileSync(path.join(dir, `events-${i}`), JSON.stringify(page)));
       writeFileSync(
         path.join(bin, 'gh'),
-        `#!/bin/bash\ncase "$*" in\n  *"/timeline"*) [ -f "${dir}/timeline" ] || exit 1; cat "${dir}/timeline";;\n  *"/reviews"*) cat "${dir}/reviews";;\n  *"/permission"*) echo write;;\n  *"pulls/"*) echo "$HEAD_SHA $BASE_REF";;\nesac\n`,
+        [
+          '#!/bin/bash',
+          'jqf=; prev=; for a in "$@"; do [ "$prev" = --jq ] && jqf=$a; prev=$a; done',
+          'case "$2" in',
+          `  */issues/*/events) ${fixture.events === null ? 'exit 1' : `for f in "${dir}"/events-*; do jq -r "$jqf" "$f" || exit 1; done`};;`,
+          `  */reviews) jq -r "$jqf" "${dir}/reviews";;`,
+          '  */permission) echo write;;',
+          '  */pulls/*) echo "$HEAD_SHA $BASE_REF";;',
+          // The timeline doesn't list base changes: a step that asked it would see none.
+          '  *) echo "unexpected gh api $2" >&2; exit 1;;',
+          'esac',
+          '',
+        ].join('\n'),
       );
       chmodSync(path.join(bin, 'gh'), 0o755);
       const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, REPO: 'o/r', PR: '7', HEAD_SHA: 'abc', BASE_REF: 'main', AUTHOR: 'contributor', GITHUB_STEP_SUMMARY: path.join(dir, 'summary') };
       return spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', gate.run!], { cwd: dir, env, encoding: 'utf8' }).status;
     };
     const approval = (at: string) => ({ commit_id: 'abc', state: 'APPROVED', submitted_at: at, user: { login: 'maintainer', type: 'User' } });
-    // Approved against the old base, then moved to main: the approval doesn't carry over.
-    expect(run({ timeline: '2026-12-11T11:00:00Z\n', reviews: [approval('2026-12-11T10:00:00Z')] })).toBe(1);
-    expect(run({ timeline: '2026-12-11T11:00:00Z\n', reviews: [approval('2026-12-11T12:00:00Z')] })).toBe(0);
-    expect(run({ timeline: '', reviews: [approval('2026-12-11T10:00:00Z')] })).toBe(0);
-    // When the timeline can't be read, no approval counts.
-    expect(run({ timeline: null, reviews: [approval('2026-12-11T12:00:00Z')] })).toBe(1);
+    const event = (name: string, at: string) => ({ event: name, created_at: at });
+    // Two base changes, on two pages, among other events: the later one counts.
+    const events = [[event('labeled', '2026-12-11T09:00:00Z'), event('base_ref_changed', '2026-12-11T10:30:00Z')], [event('base_ref_changed', '2026-12-11T11:00:00Z'), event('labeled', '2026-12-11T13:00:00Z')]];
+    expect(run({ events, reviews: [approval('2026-12-11T10:45:00Z')] })).toBe(1);
+    expect(run({ events, reviews: [approval('2026-12-11T12:00:00Z')] })).toBe(0);
+    expect(run({ events: [[event('labeled', '2026-12-11T09:00:00Z')]], reviews: [approval('2026-12-11T10:00:00Z')] })).toBe(0);
+    // When the events can't be read, or don't read as times, no approval counts.
+    expect(run({ events: null, reviews: [approval('2026-12-11T12:00:00Z')] })).toBe(1);
+    expect(run({ events: [[event('base_ref_changed', 'yesterday')]], reviews: [approval('2026-12-11T12:00:00Z')] })).toBe(1);
   });
 
   it('is what init writes, pinned to this version', () => {

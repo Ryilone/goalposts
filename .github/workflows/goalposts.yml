@@ -93,8 +93,10 @@ jobs:
             *) echo "::error title=goalposts::goalposts did not produce a result."; exit 1;;
           esac
           # Only reviews given since the base branch last changed: one from before approved the
-          # comparison with another base, whose findings can be far fewer.
-          if ! changed=$(gh api "repos/$REPO/issues/$PR/timeline" --paginate --jq '.[] | select(.event == "base_ref_changed") | .created_at'); then
+          # comparison with another base, whose findings can be far fewer. GitHub lists the change
+          # (base_ref_changed) among the issue events, not in the timeline.
+          if ! changed=$(gh api "repos/$REPO/issues/$PR/events" --paginate --jq '.[] | select(.event == "base_ref_changed") | .created_at') \
+            || printf '%s\n' "$changed" | grep -qvE '^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?$'; then
             echo "::error title=goalposts::Could not read when this pull request's base branch last changed; re-run this check."
             exit 1
           fi
