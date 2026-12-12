@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { findProgram, readPolicyBlob } from '../git.js';
+import { findProgram, readPolicyBlob, spellingIn } from '../git.js';
 import { CURSOR_HOOKS, isPinnedCli, parseHookCommand } from '../init.js';
 import { matcherCovers } from '../rules/guard.js';
 import { canonicalPath, loadSession } from '../store.js';
@@ -215,7 +215,8 @@ export function hasCursorHook(root: string, hook: string, sessionId: string | un
     // From the last commit when the session started: a hooks file left uncommitted then is the agent's as much as any.
     // A record from before policy pins: the last commit's file, never the working tree's in its snapshot.
     const rules = session?.policyTree ?? 'HEAD';
-    const trusted = readPolicyBlob(root, rules, rel);
+    const spelled = spellingIn(root, rules, rel);
+    const trusted = spelled === null ? null : readPolicyBlob(root, rules, spelled);
     if (trusted === null) return false;
     // A plain file in the repository, byte for byte the same: not a link, a FIFO (which would hang
     // the hook), or more than the edit check reads.

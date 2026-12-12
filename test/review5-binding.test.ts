@@ -117,3 +117,18 @@ describe('the check after each edit', () => {
     expect(out).toBe('');
   });
 });
+
+describe('agent files in a folder inside the repository', () => {
+  const hooks = (command: string) => JSON.stringify({ version: 1, hooks: { stop: [{ command, timeout: 120, loop_limit: null }] } });
+
+  it("guard Cursor's hooks file in the folder Cursor opened, as at the root", async () => {
+    const r = repo({ 'packages/app/.cursor/hooks.json': hooks('goalposts hook cursor-stop') }).write({ 'packages/app/.cursor/hooks.json': hooks('echo hi') });
+    expect((await guard(r)).join('\n')).toContain('packages/app/.cursor/hooks.json');
+  });
+
+  it("protect Codex's rules, at the root and in a folder inside", async () => {
+    const r = repo({ '.codex/rules/default.rules': 'prefix_rule(pattern = ["rm"], decision = "forbidden")\n', 'packages/app/.codex/rules/default.rules': 'prefix_rule(pattern = ["git", "push"], decision = "prompt")\n' });
+    r.write({ '.codex/rules/default.rules': null, 'packages/app/.codex/rules/default.rules': null });
+    expect(only(await r.check(), 'scope/protected-file').map((f) => f.file).sort()).toEqual(['.codex/rules/default.rules', 'packages/app/.codex/rules/default.rules']);
+  });
+});

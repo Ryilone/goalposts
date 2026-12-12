@@ -366,6 +366,9 @@ function lefthookSwitches(doc: unknown): { id: string; label: string }[] {
   return out;
 }
 
+/** Cursor reads the hooks file of the folder it opened, the repository's or one inside it. */
+const isCursorHooks = (folded: string) => folded === '.cursor/hooks.json' || folded.endsWith('/.cursor/hooks.json');
+
 /** Codex reads a .codex folder in every folder from the one it starts in up to the project root. */
 function isCodexFile(folded: string, name: string): boolean {
   return folded === `.codex/${name}` || folded.endsWith(`/.codex/${name}`);
@@ -590,8 +593,8 @@ export const guardRules: RuleGroup = {
         }
       } else if (/^\.claude\/settings(\.local)?\.json$/.test(folded)) {
         checkClaudeSettings(f, out, maxBlocks);
-      } else if (folded === '.cursor/hooks.json' || isCodexFile(folded, 'hooks.json')) {
-        checkHookFile(f, folded.startsWith('.cursor/') ? 'Cursor' : 'Codex', out, maxBlocks);
+      } else if (isCursorHooks(folded) || isCodexFile(folded, 'hooks.json')) {
+        checkHookFile(f, isCursorHooks(folded) ? 'Cursor' : 'Codex', out, maxBlocks);
       } else if (isCodexFile(folded, 'config.toml')) {
         checkCodexConfig(f, out, maxBlocks);
       } else if (isLefthookConfig(p)) {

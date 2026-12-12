@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { describe, expect, it, vi } from 'vitest';
 import { buildChangeSet, ChangeTooLargeError, singleFileChange } from '../src/changeset.js';
 import { callHook } from '../src/hooks/index.js';
-import { git, resolveTree } from '../src/git.js';
+import { git, pinPaths, readBlob, readPolicyBlob, resolveTree } from '../src/git.js';
 import { repo } from './helpers.js';
 
 /** Every git command line run, to see what was read: spawnSync, passed straight through. */
@@ -163,5 +163,35 @@ describe('file names that are not UTF-8', () => {
     const changed = cs.files.find((f) => f.path.startsWith('tests/'))!;
     expect(changed.path).toContain('�');
     expect([...changed.addedLines]).toEqual([2]);
+  });
+});
+
+describe('rules and base versions too large to read', () => {
+  const read = (id: string) => spawned.argv.some((a) => a.includes('cat-file') && a.includes(id));
+
+  it('are neither read nor copied when a session pins its rules', () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const { blob, tree } = objects(r.root);
+    const link = blob('x'.repeat(3 * 1024 * 1024));
+    const big = blob(`{ "rules": {} }${' '.repeat(3 * 1024 * 1024)}\n`);
+    const small = blob('{ "blockOn": "warning" }\n');
+    const t = tree([['040000', tree([['120000', link, 'hooks.json']]), '.cursor'], ['100644', big, 'goalposts.accepted.json'], ['100644', small, 'goalposts.config.json']]);
+    spawned.argv.length = 0;
+    const pinned = pinPaths(r.root, t, ['goalposts.config.json', 'goalposts.accepted.json', '.cursor/hooks.json']);
+    expect(read(link) || read(big)).toBe(false);
+    // As readPolicyBlob reads them from the tree itself: no file, or no text.
+    for (const p of ['.cursor/hooks.json', 'goalposts.accepted.json']) expect([readPolicyBlob(r.root, pinned, p), readPolicyBlob(r.root, t, p)]).toEqual([null, null]);
+    expect(read(link) || read(big)).toBe(false);
+    expect(readPolicyBlob(r.root, pinned, 'goalposts.config.json')).toBe('{ "blockOn": "warning" }\n');
+  });
+
+  it('is not read for the base of an edited file', () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const { blob, tree } = objects(r.root);
+    const big = blob(`${'x'.repeat(3 * 1024 * 1024)}\n`);
+    const t = tree([['100644', big, 'big.txt']]);
+    spawned.argv.length = 0;
+    expect(readBlob(r.root, t, 'big.txt')).toEqual({ text: null, binary: true, mode: '100644' });
+    expect(read(big)).toBe(false);
   });
 });

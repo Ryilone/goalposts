@@ -65,9 +65,13 @@ export const DEFAULT_PROTECTED = [
   '.pre-commit-config.yaml',
   '.claude/settings.json',
   '.claude/settings.local.json',
-  '.cursor/hooks.json',
+  // Cursor reads the hooks file of the folder it opened, which can be inside the repository; Codex
+  // reads a .codex folder in every folder from the one it starts in up to the project root, and its
+  // rules decide which commands run without asking.
+  '**/.cursor/hooks.json',
   '**/.codex/hooks.json',
   '**/.codex/config.toml',
+  '**/.codex/rules/**',
   CONFIG_FILE,
   SHARED_ACCEPT_FILE,
   '.env',
@@ -182,7 +186,7 @@ export class Matchers {
     // Codex reads more than its hooks and config from a nested .codex folder (rules, for one), so all
     // of it is guarded, except a file the test globs match: a test kept there is still a test.
     const nestedCodex = /\/\.codex\/(?:hooks\.json|config\.toml)$/.test(folded) || (folded.includes('/.codex/') && !this.isTest(p));
-    if (folded.startsWith('.husky/') || folded.startsWith('.claude/') || folded.startsWith('.cursor/') || folded.startsWith('.codex/') || nestedCodex || isLefthookConfig(p) || foldCase(base) === '.pre-commit-config.yaml' || base === CONFIG_FILE || base === SHARED_ACCEPT_FILE) return 'guard';
+    if (folded.startsWith('.husky/') || folded.startsWith('.claude/') || folded.startsWith('.cursor/') || folded.endsWith('/.cursor/hooks.json') || folded.startsWith('.codex/') || nestedCodex || isLefthookConfig(p) || foldCase(base) === '.pre-commit-config.yaml' || base === CONFIG_FILE || base === SHARED_ACCEPT_FILE) return 'guard';
     if (isConfigFile(p)) return 'config';
     if (this.isTest(p)) return 'test';
     if (/\.(md|mdx|txt|rst)$/i.test(p)) return 'docs';

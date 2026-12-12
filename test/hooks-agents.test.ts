@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import * as claude from '../src/hooks/claude.js';
 import * as codex from '../src/hooks/codex.js';
 import * as cursor from '../src/hooks/cursor.js';
+import { git } from '../src/git.js';
 import { callHook, HOOKS } from '../src/hooks/index.js';
 import { startSession } from '../src/hooks/session.js';
 import { runInit } from '../src/init.js';
@@ -186,6 +187,30 @@ describe('Claude Code hooks run by Cursor', () => {
       rmSync(file);
       execFileSync('mkfifo', [file]);
       expect(JSON.parse(await claude.stop(cursorStop(r.root))).decision).toBe('block');
+    } finally {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it.skipIf(PROJECT_IN_TEMP || process.platform === 'win32')('step aside for a Cursor hooks file committed in another letter case, where the file system folds it', async (ctx) => {
+    goalpostsOnPath();
+    try {
+      const r = repo({ 'a.test.ts': TEST });
+      if (!existsSync(path.join(r.root, '.GIT'))) ctx.skip();
+      runInit(r.root, { claude: true, cursor: true, command: 'goalposts' });
+      r.commit('hooks');
+      // The same file to Cursor here, but another path to git.
+      const text = readFileSync(path.join(r.root, '.cursor', 'hooks.json'));
+      git(r.root, ['rm', '-q', '-r', '--cached', '.cursor']);
+      rmSync(path.join(r.root, '.cursor'), { recursive: true });
+      mkdirSync(path.join(r.root, '.Cursor'));
+      writeFileSync(path.join(r.root, '.Cursor', 'Hooks.json'), text);
+      r.commit('renamed');
+      expect(git(r.root, ['ls-files', '.Cursor']).trim()).toBe('.Cursor/Hooks.json');
+      await cursor.sessionStart(JSON.stringify({ ...cursorCommon(r.root, 'sessionStart'), session_id: 'c1' }));
+      r.write({ 'a.test.ts': SKIPPED });
+      expect(await claude.stop(cursorStop(r.root))).toBe('');
     } finally {
       vi.unstubAllEnvs();
       vi.restoreAllMocks();

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { buildChangeSet, singleFileChange } from '../changeset.js';
 import { CONFIG_FILE, loadConfig, Matchers, SHARED_ACCEPT_FILE } from '../config.js';
 import { blocking, runChecks } from '../engine.js';
-import { blobId, entryMode, hashBytes, pinPaths, readBlob, readPolicyBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, UntrustedRepoError, worktreeMode } from '../git.js';
+import { blobId, entryMode, hashBytes, pinPaths, readBlob, readPolicyBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, spellingIn, UntrustedRepoError, worktreeMode } from '../git.js';
 import { formatForAgent } from '../output/text.js';
 import { configRules } from '../rules/config.js';
 import { ciRules } from '../rules/ci.js';
@@ -129,7 +129,15 @@ export const SESSION_NOTE =
  */
 export function cursorHooksFile(root: string, hostDir: string | undefined): string | null {
   if (!hostDir) return null;
-  const rel = path.relative(canonicalPath(root), canonicalPath(hostDir));
+  // Spelled as on disk, not in canonicalPath's lower case on Windows: the path is looked up in git.
+  const real = (p: string) => {
+    try {
+      return realpathSync.native(path.resolve(p));
+    } catch {
+      return path.resolve(p);
+    }
+  };
+  const rel = path.relative(real(root), real(hostDir));
   if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
   return [...(rel ? rel.split(path.sep) : []), '.cursor', 'hooks.json'].join('/');
 }
@@ -140,8 +148,9 @@ export function cursorHooksFile(root: string, hostDir: string | undefined): stri
  * agent can't prune them.
  */
 export function pinPolicy(root: string, tree: string, hostDir?: string): string {
-  const hooks = cursorHooksFile(root, hostDir);
-  return pinPaths(root, tree, [CONFIG_FILE, SHARED_ACCEPT_FILE, '.cursor/hooks.json', ...(hooks ? [hooks] : [])]);
+  // Cursor's, in the tree's own spelling (see spellingIn).
+  const hooks = [...new Set(['.cursor/hooks.json', cursorHooksFile(root, hostDir)])].flatMap((p) => (p ? [spellingIn(root, tree, p)] : [])).filter((p) => p !== null);
+  return pinPaths(root, tree, [CONFIG_FILE, SHARED_ACCEPT_FILE, ...hooks]);
 }
 
 /**

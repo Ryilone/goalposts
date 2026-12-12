@@ -1121,10 +1121,24 @@ export function readBlobId(root: string, id: string, store: Store = storeFor(roo
   // Known to be too large to read as text: not read at all.
   if (size !== undefined && size > MAX_FILE_BYTES) return { text: null, binary: true };
   const buf = catBlob(root, id, store);
-  if (!buf) return { text: null, binary: false };
+  return buf ? decodeBlob(buf) : { text: null, binary: false };
+}
+
+function decodeBlob(buf: Buffer): BlobRead {
   if (buf.length > MAX_FILE_BYTES) return { text: null, binary: true };
   if (buf.subarray(0, 8000).includes(0)) return { text: null, binary: true };
   return { text: buf.toString('utf8'), binary: false };
+}
+
+/**
+ * An `ls-tree -l` line, if it is for filePath (any path when none is given). The size is null when
+ * git gives none: `-` for a tree or a submodule, `BAD` for an object it can't read, which the read
+ * that follows then reports.
+ */
+function parseLong(line: string, filePath?: string): { mode: string; type: string; blob: string; size: number | null; path: string } | null {
+  const m = /^(\d+) (\w+) ([0-9a-f]+) +(\S+)\t(.*)$/s.exec(line);
+  if (!m || (filePath !== undefined && m[5] !== filePath)) return null;
+  return { mode: m[1]!, type: m[2]!, blob: m[3]!, size: /^\d+$/.test(m[4]!) ? Number(m[4]) : null, path: m[5]! };
 }
 
 /** The raw text of a symlink blob (its target) or a submodule's commit id. */
@@ -1141,6 +1155,24 @@ export function readLink(root: string, mode: string, id: string, store: Store = 
   if (size !== undefined && size > MAX_LINK_BYTES) return tooLong(size);
   const buf = catBlob(root, id, store);
   return buf && buf.length > MAX_LINK_BYTES ? tooLong(buf.length) : (buf?.toString('utf8') ?? '');
+}
+
+/**
+ * A path as a tree spells it. Where the file system folds case, a program asking for
+ * `.cursor/hooks.json` opens `.Cursor/Hooks.json`, which git only finds by that name: each part is
+ * matched in any case, and a part two entries match is refused (null). Elsewhere, the path as given.
+ */
+export function spellingIn(root: string, tree: string, rel: string): string | null {
+  if (!foldsCase(root)) return rel;
+  let at = '';
+  for (const part of rel.split('/')) {
+    const want = foldCase(at ? `${at}/${part}` : part);
+    const found = filesIn(root, tree, at).filter((p) => foldCase(p) === want);
+    if (found.length > 1) return null;
+    if (!found.length) return rel;
+    at = found[0]!;
+  }
+  return at;
 }
 
 /** The paths of the files directly in a folder of a tree-ish ('' for its top), as git stores them. */
@@ -1175,12 +1207,12 @@ export function readBlob(root: string, tree: string, filePath: string): BlobRead
   const id = treeId(root, tree);
   if (!id) return { text: null, binary: false };
   const store = storeFor(root, id);
-  const listed = git(root, ['ls-tree', '-z', '--full-tree', id, '--', filePath], { store, allowFail: true });
-  const m = /^(\d+) (\w+) ([0-9a-f]+)\t(.*)$/s.exec(listed.split('\0')[0] ?? '');
-  if (!m || m[4] !== filePath) return { text: null, binary: false };
-  const [, mode, type, blob] = m;
-  if (type !== 'blob' || isLinkMode(mode)) return { text: null, binary: false, mode };
-  return { ...readBlobId(root, blob!, store), mode };
+  const listed = git(root, ['ls-tree', '-l', '-z', '--full-tree', id, '--', filePath], { store, allowFail: true });
+  const e = parseLong(listed.split('\0')[0] ?? '', filePath);
+  if (!e) return { text: null, binary: false };
+  if (e.type !== 'blob' || isLinkMode(e.mode)) return { text: null, binary: false, mode: e.mode };
+  // By its size first: a blob too large to be text isn't read.
+  return { ...readBlobId(root, e.blob, store, e.size ?? undefined), mode: e.mode };
 }
 
 /**
@@ -1192,14 +1224,15 @@ export function readPolicyBlob(root: string, tree: string, filePath: string): st
   const id = treeId(root, tree);
   if (!id) throw new GitError(`can't read the rules from ${tree}`);
   const store = storeFor(root, id);
-  const r = run(root, ['ls-tree', '-z', '--full-tree', id, '--', filePath], { store });
+  const r = run(root, ['ls-tree', '-l', '-z', '--full-tree', id, '--', filePath], { store });
   if (r.status !== 0) throw new GitError(`can't read the rules from ${shortId(id)}: ${r.stderr.trim() || `git exited with ${r.status}`}`);
-  const m = /^(\d+) (\w+) ([0-9a-f]+)\t(.*)$/s.exec(r.stdout.split('\0')[0] ?? '');
-  if (!m || m[4] !== filePath) return null;
-  const [, mode, type, blob] = m;
-  if (type !== 'blob' || isLinkMode(mode)) return null;
-  if (!catBlob(root, blob!, store)) throw new GitError(`can't read ${filePath} (${shortId(blob!)}) from ${shortId(id)}`);
-  return readBlobId(root, blob!, store).text;
+  const e = parseLong(r.stdout.split('\0')[0] ?? '', filePath);
+  if (!e || e.type !== 'blob' || isLinkMode(e.mode)) return null;
+  // Known too large to be text: no text, as readBlobId would say, without reading it.
+  if (e.size !== null && e.size > MAX_FILE_BYTES) return null;
+  const buf = catBlob(root, e.blob, store);
+  if (!buf) throw new GitError(`can't read ${filePath} (${shortId(e.blob)}) from ${shortId(id)}`);
+  return decodeBlob(buf).text;
 }
 
 /**
@@ -1211,17 +1244,20 @@ export function pinPaths(root: string, tree: string, paths: string[]): string {
   const id = treeId(root, tree);
   if (!id) throw new GitError(`can't read ${tree}`);
   const store = storeFor(root, id);
-  const r = run(root, ['ls-tree', '-z', '--full-tree', id, '--', ...paths], { store });
+  const r = run(root, ['ls-tree', '-l', '-z', '--full-tree', id, '--', ...paths], { store });
   if (r.status !== 0) throw new GitError(`can't read ${shortId(id)}: ${r.stderr.trim() || `git exited with ${r.status}`}`);
   const entries: { mode: string; id: string; path: string }[] = [];
   for (const line of r.stdout.split('\0')) {
-    const m = /^(\d+) blob ([0-9a-f]+)\t(.*)$/s.exec(line);
-    if (!m || !paths.includes(m[3]!)) continue;
-    const bytes = catBlob(root, m[2]!, store);
-    if (!bytes) throw new GitError(`can't read ${m[3]} (${shortId(m[2]!)}) from ${shortId(id)}`);
+    const e = parseLong(line);
+    if (!e || e.type !== 'blob' || !paths.includes(e.path)) continue;
+    // Only what readPolicyBlob would read: a link, or a blob too large to be text, reads as no
+    // file there, as it does when left out, so it is neither read nor copied.
+    if (isLinkMode(e.mode) || (e.size !== null && e.size > MAX_FILE_BYTES)) continue;
+    const bytes = catBlob(root, e.blob, store);
+    if (!bytes) throw new GitError(`can't read ${e.path} (${shortId(e.blob)}) from ${shortId(id)}`);
     const copied = git(root, ['hash-object', '-w', '--stdin', '--no-filters'], { store: 'own', input: bytes }).trim();
-    if (copied !== m[2]) throw new GitError(`copying ${m[3]} gave ${shortId(copied)}, not ${shortId(m[2]!)}`);
-    entries.push({ mode: m[1]!, id: m[2]!, path: m[3]! });
+    if (copied !== e.blob) throw new GitError(`copying ${e.path} gave ${shortId(copied)}, not ${shortId(e.blob)}`);
+    entries.push({ mode: e.mode, id: e.blob, path: e.path });
   }
   const index = path.join(shadowGit(root).dir, `policy-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
   try {
