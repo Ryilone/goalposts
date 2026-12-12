@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
-import { buildChangeSet, ChangeTooLargeError } from '../src/changeset.js';
+import { buildChangeSet, ChangeTooLargeError, singleFileChange } from '../src/changeset.js';
 import { callHook } from '../src/hooks/index.js';
 import { git, resolveTree } from '../src/git.js';
 import { repo } from './helpers.js';
@@ -17,7 +17,7 @@ describe('a change too large to check', () => {
     const build = (limits: object) => buildChangeSet({ root: r.root, baseTree: base, headTree: head, baseLabel: 'a', headLabel: 'b', limits });
     expect(() => build({ diffLines: 1000 })).toThrow(ChangeTooLargeError);
     expect(() => build({ diffLines: 1000 })).toThrow(/more than 1,000 lines changed/);
-    // Text is counted from the blobs' sizes, before any of it is read.
+    // Text is counted as it is read, and reading stops at the limit.
     expect(() => build({ textBytes: 1000 })).toThrow(/1 files with 0 MiB of text/);
     expect(build({}).files.map((f) => f.path)).toEqual(['pad.txt']);
   });
@@ -33,7 +33,95 @@ describe('a change too large to check', () => {
   }, 60_000);
 });
 
+/** Raw git objects, for trees a working copy can't hold: any bytes as a name, a link to anything. */
+function objects(root: string) {
+  const blob = (text: string | Buffer) => spawnSync('git', ['hash-object', '-w', '--stdin'], { cwd: root, input: text, encoding: 'utf8' }).stdout.trim();
+  const tree = (entries: Array<[mode: string, id: string, name: string | Buffer]>) =>
+    spawnSync('git', ['mktree', '-z'], {
+      cwd: root,
+      input: Buffer.concat(entries.flatMap(([mode, id, name]) => [Buffer.from(`${mode} ${mode === '040000' ? 'tree' : 'blob'} ${id}\t`), Buffer.from(name), Buffer.from([0])])),
+      encoding: 'utf8',
+    }).stdout.trim();
+  return { blob, tree };
+}
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 0]);
+const lines = (n: number, prefix = 'line') => Array.from({ length: n }, (_, i) => `${prefix} ${i}`).join('\n') + '\n';
+
+describe('the limits, counted for every line and byte a change holds', () => {
+  const build = (root: string, baseTree: string, headTree: string, limits: object = {}) => buildChangeSet({ root, baseTree, headTree, baseLabel: 'a', headLabel: 'b', limits });
+
+  it("doesn't count binary files as text", () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const { blob, tree } = objects(r.root);
+    const base = tree([['100644', blob('a\n'), 'a.ts']]);
+    // Each small enough to be read, but binary once it is: no text to hold.
+    const pngs = Array.from({ length: 5 }, (_, i): [string, string, string] => ['100644', blob(Buffer.concat([PNG, Buffer.from(`${i}`.repeat(400))])), `img${i}.png`]);
+    const head = tree([['100644', blob('a\n'), 'a.ts'], ...pngs]);
+    expect(build(r.root, base, head, { textBytes: 1000 }).files).toHaveLength(5);
+    expect(() => build(r.root, base, tree([['100644', blob(lines(200)), 'a.ts']]), { textBytes: 1000 })).toThrow(/MiB of text/);
+  });
+
+  it('counts the lines of a file that replaced a link, and of a whole file read by its blob', () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const { blob, tree } = objects(r.root);
+    const base = tree([['120000', blob('target'), 'conf']]);
+    // A link turned file: all of the file is new, and never came from a patch.
+    expect(() => build(r.root, base, tree([['100644', blob(lines(2000)), 'conf']]), { diffLines: 1000 })).toThrow(/more than 1,000 lines changed/);
+  });
+
+  it("reads no link target longer than a file system allows", () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const { blob, tree } = objects(r.root);
+    const base = tree([['100644', blob('a\n'), 'a.ts']]);
+    const huge = 'x'.repeat(3 * 1024 * 1024);
+    const cs = build(r.root, base, tree([['100644', blob('a\n'), 'a.ts'], ['120000', blob(huge), 'link']]));
+    expect(cs.files.find((f) => f.path === 'link')?.linkTarget).toBe(`(a link target of ${huge.length} bytes, longer than any file system allows)`);
+  });
+
+  it('leaves a binary file out of the patch when a text file of its folder\'s name was deleted', () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const { blob, tree } = objects(r.root);
+    const base = tree([['100644', blob('one\ntwo\n'), 'assets']]);
+    // `assets` as a path selects assets/large.bin too, and --text would print all of it.
+    const big = Buffer.concat([PNG, Buffer.from('\n'.repeat(5000))]);
+    const head = tree([['040000', tree([['100644', blob(big), 'large.bin']]), 'assets'], ['100644', blob(PNG), 'logo.png']]);
+    const cs = build(r.root, base, head, { diffLines: 1000 });
+    expect(cs.files.find((f) => f.path === 'assets')?.deletions).toBe(2);
+    expect(cs.files.find((f) => f.path === 'assets/large.bin')?.hunks).toEqual([]);
+  });
+});
+
+describe('one edited file, for the post-edit check', () => {
+  it('gets no lines from a side too large or binary to read, and counts the rest', () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const { blob } = objects(r.root);
+    const small = blob('one\n');
+    // After the edit the file is too large to read (after is null): its patch would be all of it.
+    expect(singleFileChange(r.root, 'a.txt', small, blob(lines(5000)), 'one\n', null)?.hunks).toEqual([]);
+    expect(() => singleFileChange(r.root, 'a.txt', small, blob(lines(2000)), 'one\n', lines(2000), { diffLines: 1000 })).toThrow(/more than 1,000 lines changed/);
+    expect(() => singleFileChange(r.root, 'a.txt', null, blob(lines(2000)), null, lines(2000), { diffLines: 1000 })).toThrow(ChangeTooLargeError);
+  });
+});
+
 describe('file names that are not UTF-8', () => {
+  it('each get their own lines when one reads the same as a real name', () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const { blob, tree } = objects(r.root);
+    const invalid = Buffer.concat([Buffer.from('x'), Buffer.from([0xff]), Buffer.from('.ts')]);
+    const real = 'x\uFFFD.ts';
+    const text = lines(12);
+    const base = tree([['100644', blob(text), invalid], ['100644', blob(text), real], ['100644', blob(PNG), 'logo.png']]);
+    // A suppression at the top of the one, a line at the end of the other, and a binary file so each is asked for by path.
+    const head = tree([
+      ['100644', blob(`// eslint-disable\n${text}`), invalid],
+      ['100644', blob(text.replace('line 11', 'line eleven')), real],
+      ['100644', blob(Buffer.concat([PNG, Buffer.from('2')])), 'logo.png'],
+    ]);
+    const cs = buildChangeSet({ root: r.root, baseTree: base, headTree: head, baseLabel: 'a', headLabel: 'b' });
+    const added = cs.files.filter((f) => f.path === real).map((f) => [...f.addedLines]).sort();
+    expect(added).toEqual([[1], [12]]);
+  });
+
   it("still get their lines when a path's section can't be found by name", async () => {
     const r = repo({ 'a.ts': 'a\n' });
     const blob = (text: string | Buffer) => spawnSync('git', ['hash-object', '-w', '--stdin'], { cwd: r.root, input: text, encoding: 'utf8' }).stdout.trim();

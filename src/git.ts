@@ -278,6 +278,15 @@ export function git(cwd: string, args: string[], opts: GitOptions = {}): string 
   return r.stdout;
 }
 
+/** Runs git with its input or output on an open file, for data too large to hold in memory. */
+function runWithFile(cwd: string, args: string[], opts: GitOptions, fd: { stdin?: number; stdout?: number }): { status: number | null; stderr: string } {
+  const { argv, env } = spawnArgs(cwd, args, opts);
+  const r = spawnSync(gitPath(cwd), argv, { cwd, env, input: opts.input, stdio: [fd.stdin ?? 'pipe', fd.stdout ?? 'pipe', 'pipe'], encoding: 'utf8', maxBuffer: MAX_BUFFER, timeout: GIT_TIMEOUT_MS, killSignal: 'SIGKILL' });
+  if ((r.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') throw new GitError(`git ${args.join(' ')} took longer than ${GIT_TIMEOUT_MS / 1000} s`);
+  if (r.error) throw new GitError(`could not run git: ${r.error.message}`);
+  return { status: r.status, stderr: r.stderr ?? '' };
+}
+
 function gitBuffer(cwd: string, args: string[], opts: GitOptions = {}): Buffer | null {
   const { argv, env } = spawnArgs(cwd, args, opts);
   const r = spawnSync(gitPath(cwd), argv, { cwd, env, input: opts.input, maxBuffer: MAX_BUFFER, timeout: GIT_TIMEOUT_MS, killSignal: 'SIGKILL' });
@@ -639,11 +648,30 @@ function ownMissing(root: string, ids: string[]): string[] {
 function importObjects(root: string, ids: string[]): void {
   const missing = ownMissing(root, ids);
   if (!missing.length) return;
-  const pack = gitBuffer(root, ['pack-objects', '--stdout', '-q'], { store: 'shared', input: missing.map((id) => `${id}\n`).join('') });
-  if (!pack) throw new GitError(`can't read ${missing.length} object${missing.length === 1 ? '' : 's'} from the repository, such as ${missing[0]}`);
-  const r = run(root, ['unpack-objects', '-q'], { store: 'own', input: pack });
-  wroteObjects();
-  if (r.status !== 0) throw new GitError(`git unpack-objects failed: ${r.stderr.trim()}`);
+  // Through a file, never held in memory: a changed file can be larger than any buffer, and is
+  // copied before anything knows its size (a staged 600 MiB file, say).
+  const file = path.join(shadowGit(root).dir, `import-${process.pid}-${randomBytes(6).toString('hex')}.pack`);
+  try {
+    const out = openSync(file, 'wx', 0o600);
+    let packed: number | null;
+    try {
+      packed = runWithFile(root, ['pack-objects', '--stdout', '-q'], { store: 'shared', input: missing.map((id) => `${id}\n`).join('') }, { stdout: out }).status;
+    } finally {
+      closeSync(out);
+    }
+    if (packed !== 0) throw new GitError(`can't read ${missing.length} object${missing.length === 1 ? '' : 's'} from the repository, such as ${missing[0]}`);
+    const input = openSync(file, 'r');
+    let r: { status: number | null; stderr: string };
+    try {
+      r = runWithFile(root, ['unpack-objects', '-q'], { store: 'own' }, { stdin: input });
+    } finally {
+      closeSync(input);
+    }
+    wroteObjects();
+    if (r.status !== 0) throw new GitError(`git unpack-objects failed: ${r.stderr.trim()}`);
+  } finally {
+    rmSync(file, { force: true });
+  }
   const still = ownMissing(root, missing);
   if (still.length) {
     throw new GitError(
@@ -1055,9 +1083,19 @@ export function readBlobId(root: string, id: string, store: Store = storeFor(roo
 }
 
 /** The raw text of a symlink blob (its target) or a submodule's commit id. */
-export function readLink(root: string, mode: string, id: string, store: Store = storeFor(root, id)): string {
+/** The longest link target a file system makes (PATH_MAX on Linux; macOS allows 1024 bytes). */
+const MAX_LINK_BYTES = 4096;
+
+/**
+ * A link's target, or a submodule's commit. git stores a link's target as a blob of any size, which no
+ * checkout can make into a link: one longer than any file system allows is named by its size, unread.
+ */
+export function readLink(root: string, mode: string, id: string, store: Store = storeFor(root, id), size?: number): string {
   if (mode === GITLINK_MODE) return id;
-  return catBlob(root, id, store)?.toString('utf8') ?? '';
+  const tooLong = (n: number) => `(a link target of ${n} bytes, longer than any file system allows)`;
+  if (size !== undefined && size > MAX_LINK_BYTES) return tooLong(size);
+  const buf = catBlob(root, id, store);
+  return buf && buf.length > MAX_LINK_BYTES ? tooLong(buf.length) : (buf?.toString('utf8') ?? '');
 }
 
 /** The paths of the files directly in a folder of a tree-ish ('' for its top), as git stores them. */
