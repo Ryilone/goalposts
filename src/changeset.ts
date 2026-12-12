@@ -108,6 +108,9 @@ function lineCount(text: string): number {
 
 const overLines = (limit: number) => tooLarge(`more than ${limit.toLocaleString('en-US')} lines changed`);
 
+/** The most characters of paths named in one git command, well within Windows' 32,767 for the whole line. */
+const MAX_PATH_CHARS = 16_000;
+
 /**
  * A path git wrote with U+FFFD in it: a name that isn't UTF-8 comes back that way, so it no longer
  * names its file, and two names can come back the same (x<FF>.ts and a real x\uFFFD.ts).
@@ -118,8 +121,8 @@ export function buildChangeSet(opts: BuildOptions): ChangeSet {
   const { root, baseTree, headTree } = opts;
   // With a snapshot on either side, everything is read from goalposts' store (see comparable).
   const store = comparable(root, baseTree, headTree);
-  let entries = diffRaw(root, baseTree, headTree, store);
-  if (opts.only) entries = entries.filter((e) => opts.only!(e.path) || (e.oldPath !== undefined && opts.only!(e.oldPath)));
+  const all = diffRaw(root, baseTree, headTree, store);
+  const entries = opts.only ? all.filter((e) => opts.only!(e.path) || (e.oldPath !== undefined && opts.only!(e.oldPath))) : all;
   const limits = { ...CHANGE_LIMITS, ...opts.limits };
 
   // Every side's size, links' included (git stores a link's target as a blob of any size), from
@@ -154,12 +157,13 @@ export function buildChangeSet(opts: BuildOptions): ChangeSet {
   // A path also selects what lies under it: a file that became a folder (or one that did) would
   // bring every changed file inside into the patch, binary ones too (--text). Those, and names
   // git couldn't give as they are, are diffed by their blobs instead.
+  // Folders from the whole change, not just the files asked for: a file left out still lies under
+  // a path that names its folder.
   const folders = new Set<string>();
-  for (const e of entries) for (const p of pathsOf(e)) for (let i = p.indexOf('/'); i > 0; i = p.indexOf('/', i + 1)) folders.add(p.slice(0, i));
+  for (const e of all) for (const p of pathsOf(e)) for (let i = p.indexOf('/'); i > 0; i = p.indexOf('/', i + 1)) folders.add(p.slice(0, i));
   const byBlob = entries.map((e, i) => textual[i]! && pathsOf(e).some((p) => folders.has(p) || lossy(p)));
   const patched = entries.filter((_, i) => textual[i] && !byBlob[i]);
   const everything = patched.length === entries.length && !opts.only;
-  const patch = patched.length ? diffPatch(root, baseTree, headTree, everything ? undefined : patched.flatMap(pathsOf), store) : '';
   let diffLines = 0;
   /** Every patch section or whole text, counted before its lines become objects. */
   const charge = (text: string): string => {
@@ -167,9 +171,30 @@ export function buildChangeSet(opts: BuildOptions): ChangeSet {
     if (diffLines > limits.diffLines) throw overLines(limits.diffLines);
     return text;
   };
-  charge(patch);
-  const sections = patch ? splitPatch(patch) : [];
-  const aligned = sections.length === patched.length;
+  // Each file's section of the patch, where the patch has one section per file in the same order.
+  // Named paths go in batches whose command line every system allows (Windows: 32,767
+  // characters), with both paths of a rename in the same one.
+  const sectionOf = new Map<RawChange, string>();
+  const patchFor = (batch: RawChange[], paths?: string[]) => {
+    const sections = splitPatch(charge(diffPatch(root, baseTree, headTree, paths, store)));
+    if (sections.length === batch.length) batch.forEach((e, j) => sectionOf.set(e, sections[j]!));
+  };
+  if (everything && patched.length) patchFor(patched);
+  else if (patched.length) {
+    let batch: RawChange[] = [];
+    let chars = 0;
+    for (const e of patched) {
+      const n = pathsOf(e).reduce((sum, p) => sum + p.length + 3, 0);
+      if (batch.length && chars + n > MAX_PATH_CHARS) {
+        patchFor(batch, batch.flatMap(pathsOf));
+        batch = [];
+        chars = 0;
+      }
+      batch.push(e);
+      chars += n;
+    }
+    patchFor(batch, batch.flatMap(pathsOf));
+  }
   /** The file's lines from its blobs, or all of its text as added or deleted. */
   const fromBlobs = (e: RawChange, status: FileStatus, before: BlobRead, after: BlobRead): Hunk[] => {
     if (e.oldId && e.newId && status !== 'added' && status !== 'deleted') return parseHunks(charge(diffBlobs(root, e.oldId, e.newId)));
@@ -189,7 +214,6 @@ export function buildChangeSet(opts: BuildOptions): ChangeSet {
     return headCache.get(p) ?? null;
   };
 
-  let k = 0;
   const files: FileChange[] = entries.map((e, i) => {
     const { status, before, after } = sides[i]!;
     if (status !== 'added') baseCache.set(e.oldPath ?? e.path, before.text);
@@ -198,8 +222,7 @@ export function buildChangeSet(opts: BuildOptions): ChangeSet {
     if (byBlob[i]) {
       hunks = fromBlobs(e, status, before, after);
     } else if (textual[i]) {
-      let section = aligned ? sections[k] : undefined;
-      k++;
+      let section = sectionOf.get(e);
       if (section !== undefined && !isSectionFor(section, e)) section = undefined;
       // This file's patch alone, whose section must still be this file's. Counted again: a section
       // missing from the whole patch may not have been in its count.

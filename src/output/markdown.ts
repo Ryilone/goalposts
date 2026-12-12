@@ -34,6 +34,18 @@ function longestRun(s: string): number {
 
 /** Evidence lines shown per side, in a summary GitHub caps at 1 MiB. */
 const EVIDENCE_LINES = 40;
+/** Characters kept of one evidence line, a message or a location. */
+const MAX_LINE = 500;
+/**
+ * Bytes of the whole summary: GitHub skips a step summary over 1 MiB rather than cut it. Findings
+ * and evidence go in while they fit, with room kept for the lines that close the summary.
+ */
+const MAX_BYTES = 1000 * 1024;
+const RESERVE = 16 * 1024;
+
+function clipped(s: string, max = MAX_LINE): string {
+  return s.length > max ? `${s.slice(0, max)} … (${(s.length - max).toLocaleString('en-US')} more characters)` : s;
+}
 
 /** A code span that no backtick inside it can close. */
 function code(s: string): string {
@@ -56,6 +68,15 @@ function where(f: Finding): string {
 /** For a GitHub step summary or a PR comment. */
 export function formatMarkdown(r: Report): string {
   const out: string[] = [];
+  let used = 0;
+  /** Adds the lines if they fit within the budget (less what is kept back), counting them. */
+  const fits = (lines: string[], keep = RESERVE): boolean => {
+    const n = lines.reduce((sum, l) => sum + Buffer.byteLength(l) + 1, 0);
+    if (used + n > MAX_BYTES - keep) return false;
+    used += n;
+    for (const l of lines) out.push(l);
+    return true;
+  };
   const verdict = r.verdict === 'fail' ? 'Fail' : r.verdict === 'warn' ? 'Pass with warnings' : 'Pass';
   out.push(`### goalposts: ${verdict}`);
   out.push('');
@@ -66,35 +87,37 @@ export function formatMarkdown(r: Report): string {
     out.push('No weakened tests or checks found.');
     return out.join('\n');
   }
-  out.push('| | Rule | Where | What happened |');
-  out.push('| --- | --- | --- | --- |');
+  used = out.reduce((sum, l) => sum + Buffer.byteLength(l) + 1, 0);
+  fits(['| | Rule | Where | What happened |', '| --- | --- | --- | --- |']);
+  let rows = 0;
   for (const f of live) {
     const mark = f.severity === 'error' ? 'Error' : f.severity === 'warning' ? 'Warning' : 'Note';
-    out.push(`| ${mark} | ${code(f.rule)} | ${code(where(f))} | ${esc(f.message)} |`);
+    if (!fits([`| ${mark} | ${code(clipped(f.rule, 100))} | ${code(clipped(where(f)))} | ${esc(clipped(f.message, 2 * MAX_LINE))} |`])) break;
+    rows++;
   }
-  const withEvidence = live.filter((f) => f.evidence?.before || f.evidence?.after);
-  if (withEvidence.length) {
-    out.push('');
-    out.push('<details><summary>Before and after</summary>');
-    out.push('');
+  const withEvidence = live.slice(0, rows).filter((f) => f.evidence?.before || f.evidence?.after);
+  if (withEvidence.length && fits(['', '<details><summary>Before and after</summary>', ''])) {
     for (const f of withEvidence.slice(0, 30)) {
-      out.push(`**${esc(where(f))}** · ${code(f.rule)} · id ${code(f.id)}`);
       const side = (text: string | undefined, mark: string) => {
         const all = text?.split('\n') ?? [];
-        const shown = all.slice(0, EVIDENCE_LINES).map((l) => `${mark} ${l}`);
+        const shown = all.slice(0, EVIDENCE_LINES).map((l) => `${mark} ${clipped(l)}`);
         return all.length > EVIDENCE_LINES ? shown.concat(`${mark} … ${all.length - EVIDENCE_LINES} more lines`) : shown;
       };
-      // One line at a time: spread into push, a long evidence block overflows the call stack.
-      for (const line of fenced('diff', side(f.evidence?.before, '-').concat(side(f.evidence?.after, '+')))) out.push(line);
+      const block = [`**${esc(clipped(where(f)))}** · ${code(f.rule)} · id ${code(f.id)}`, ...fenced('diff', side(f.evidence?.before, '-').concat(side(f.evidence?.after, '+')))];
+      if (!fits(block)) break;
     }
     out.push('</details>');
+  }
+  if (rows < live.length) {
+    out.push('');
+    out.push(`${live.length - rows} more ${live.length - rows === 1 ? 'finding' : 'findings'} not shown: a summary is limited to 1 MiB. Run \`goalposts check\` for all of them.`);
   }
   const top = r.reviewMap.filter((h) => h.score > 0).slice(0, 8);
   if (top.length) {
     out.push('');
     out.push('**Read first**');
     out.push('');
-    top.forEach((h, i) => out.push(`${i + 1}. ${code(h.hunkIndex >= 0 ? `${h.file}:${h.newStart || h.oldStart}` : h.file)}${h.reasons.length ? ` — ${esc(h.reasons.join(', '))}` : ''}`));
+    top.forEach((h, i) => out.push(`${i + 1}. ${code(clipped(h.hunkIndex >= 0 ? `${h.file}:${h.newStart || h.oldStart}` : h.file))}${h.reasons.length ? ` — ${esc(clipped(h.reasons.join(', ')))}` : ''}`));
   }
   return out.join('\n');
 }

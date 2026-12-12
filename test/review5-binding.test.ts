@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { postEdit, sessionStart } from '../src/hooks/claude.js';
+import { formatHtml } from '../src/output/html.js';
 import { addAccepted } from '../src/store.js';
 import { only, repo, type Repo } from './helpers.js';
 
@@ -130,5 +131,19 @@ describe('agent files in a folder inside the repository', () => {
     const r = repo({ '.codex/rules/default.rules': 'prefix_rule(pattern = ["rm"], decision = "forbidden")\n', 'packages/app/.codex/rules/default.rules': 'prefix_rule(pattern = ["git", "push"], decision = "prompt")\n' });
     r.write({ '.codex/rules/default.rules': null, 'packages/app/.codex/rules/default.rules': null });
     expect(only(await r.check(), 'scope/protected-file').map((f) => f.file).sort()).toEqual(['.codex/rules/default.rules', 'packages/app/.codex/rules/default.rules']);
+  });
+});
+
+describe('the review map', () => {
+  const WORKFLOW = 'name: ci\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n';
+
+  it('keeps a finding reported by the path a file moved from with the file, and links to it', async () => {
+    const r = repo({ '.github/workflows/ci.yml': WORKFLOW }).write({ '.github/workflows/ci.yml': null, 'ci-old.yml': WORKFLOW });
+    const report = await r.check();
+    const f = only(report, 'config/ci-weakened')[0]!;
+    expect(f.file).toBe('.github/workflows/ci.yml');
+    expect(report.reviewMap.find((h) => h.file === 'ci-old.yml')?.findings).toContain(f.digest);
+    const html = formatHtml(report);
+    expect(html).toContain('href="#f-ci-old-yml">.github/workflows/ci.yml');
   });
 });

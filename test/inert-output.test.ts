@@ -93,4 +93,17 @@ describe('text from the change, shown to a person', () => {
     expect(md).toContain('+ … 199960 more lines');
     expect(md.length).toBeLessThan(10_000);
   });
+
+  it('keeps a pull request summary under the 1 MiB GitHub shows, saying what it left out', () => {
+    // One check script of 1.2 MiB removed, as package.json allows.
+    const one = formatMarkdown(reportOf({ message: `Removed ${'x'.repeat(1_200_000)}`, evidence: { before: `"test": "${'y'.repeat(1_200_000)}"`, after: '' } }));
+    expect(Buffer.byteLength(one)).toBeLessThan(20_000);
+    expect(one).toContain('more characters');
+    // Many findings, each of them short.
+    const base = reportOf({});
+    const many = Array.from({ length: 20_000 }, (_, i) => ({ ...base.findings[0]!, id: String(i).padStart(8, '0'), file: `src/${'d'.repeat(60)}/${i}.ts`, message: `Removed the check ${'z'.repeat(100)} ${i}` }));
+    const md = formatMarkdown({ ...base, findings: many, counts: { error: many.length, warning: 0, info: 0 } });
+    expect(Buffer.byteLength(md)).toBeLessThan(1024 * 1024);
+    expect(md).toMatch(/\d+ more findings not shown: a summary is limited to 1 MiB/);
+  });
 });

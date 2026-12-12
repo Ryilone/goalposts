@@ -1,9 +1,11 @@
 import { spawnSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { buildChangeSet, ChangeTooLargeError, singleFileChange } from '../src/changeset.js';
 import { callHook } from '../src/hooks/index.js';
 import { git, pinPaths, readBlob, readPolicyBlob, resolveTree } from '../src/git.js';
-import { repo } from './helpers.js';
+import { repo, tempDir } from './helpers.js';
 
 /** Every git command line run, to see what was read: spawnSync, passed straight through. */
 const spawned = vi.hoisted(() => ({ argv: [] as string[][] }));
@@ -109,6 +111,34 @@ describe('the limits, counted for every line and byte a change holds', () => {
     const cs = build(r.root, base, head, { diffLines: 1000 });
     expect(cs.files.find((f) => f.path === 'assets')?.deletions).toBe(2);
     expect(cs.files.find((f) => f.path === 'assets/large.bin')?.hunks).toEqual([]);
+    // Asked for `assets` alone: the folder it became is still known, from the files left out.
+    const only = buildChangeSet({ root: r.root, baseTree: base, headTree: head, baseLabel: 'a', headLabel: 'b', limits: { diffLines: 1000 }, only: (p) => p === 'assets' });
+    expect(only.files.map((f) => [f.path, f.deletions])).toEqual([['assets', 2]]);
+  });
+
+  it('names paths in batches, each a command line any system allows', () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const { blob, tree } = objects(r.root);
+    // 400 text files whose paths come to 40,000 characters, and one whose name git can't give as it is.
+    const names = Array.from({ length: 400 }, (_, i) => `${String(i).padStart(4, '0')}-${'x'.repeat(55)}.txt`);
+    const dir = 'd'.repeat(40);
+    const files = (text: string) => {
+      const scratch = tempDir();
+      const paths = names.map((n) => {
+        const at = path.join(scratch, n);
+        writeFileSync(at, `${text}${n}\n`);
+        return at;
+      });
+      // One process for every blob.
+      const ids = spawnSync('git', ['hash-object', '-w', '--stdin-paths'], { cwd: r.root, input: `${paths.join('\n')}\n`, encoding: 'utf8' }).stdout.trim().split('\n');
+      return tree([['040000', tree(names.map((n, i) => ['100644', ids[i]!, n])), dir], ['100644', blob(`${text}\n`), Buffer.from([0x78, 0xff, 0x2e, 0x74, 0x78, 0x74])]]);
+    };
+    spawned.argv.length = 0;
+    const cs = build(r.root, files('a '), files('b '));
+    expect(cs.files).toHaveLength(401);
+    expect(cs.files.every((f) => f.additions === 1 && f.deletions === 1)).toBe(true);
+    const longest = Math.max(...spawned.argv.filter((a) => a.includes('diff-tree')).map((a) => a.join(' ').length));
+    expect(longest).toBeLessThan(32_000);
   });
 });
 

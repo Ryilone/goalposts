@@ -11,6 +11,16 @@ function anchor(file: string): string {
   return `f-${file.replace(/[^A-Za-z0-9]+/g, '-').replace(/^-|-$/g, '')}`;
 }
 
+/**
+ * Where a finding's file is shown: under its own path, or, for a file reported by the path it was
+ * moved from, under the path it moved to.
+ */
+function placeOf(r: Report): (file: string) => string {
+  const shown = new Set(r.files.map((f) => f.path));
+  const moved = new Map(r.files.filter((f) => f.oldPath !== undefined).map((f) => [f.oldPath!, f.path]));
+  return (file) => (shown.has(file) ? file : (moved.get(file) ?? file));
+}
+
 function where(f: Finding): string {
   if (f.line === undefined) return f.file;
   return f.side === 'old' ? `${f.file}, was line ${f.line}` : `${f.file}:${f.line}`;
@@ -44,13 +54,13 @@ function evidence(f: Finding): string {
   return `<div class="evidence">${lines.join('')}</div>`;
 }
 
-function findingCard(f: Finding): string {
+function findingCard(f: Finding, place: (file: string) => string): string {
   const accepted = f.accepted ? `<p class="accepted">Accepted ${esc(when(f.accepted.at))}: ${esc(f.accepted.reason)}</p>` : '';
   return `<article class="finding sev-${f.severity}${f.accepted ? ' is-accepted' : ''}" data-sev="${f.accepted ? 'accepted' : f.severity}" id="finding-${f.digest ?? f.id}">
   <div class="f-head">
     <span class="sev-dot" aria-hidden="true"></span><span class="sev-label">${SEV_LABEL[f.severity]}</span>
     <span class="rule">${esc(f.rule)}</span>
-    <a class="loc" href="#${anchor(f.file)}">${esc(where(f))}</a>
+    <a class="loc" href="#${anchor(place(f.file))}">${esc(where(f))}</a>
     <button class="id" type="button" data-copy="goalposts accept ${f.id} --reason &quot;&quot;" title="Copy the accept command">${f.id}</button>
   </div>
   <p class="msg">${esc(f.message)}</p>
@@ -62,10 +72,10 @@ function findingCard(f: Finding): string {
 }
 
 /** Files changed outside the task scope read better as one card than as one card each. */
-function scopeCard(fs: Finding[], scope: string[]): string {
+function scopeCard(fs: Finding[], scope: string[], place: (file: string) => string): string {
   const sev = fs[0]!.severity;
   const rows = fs
-    .map((f) => `<li id="finding-${f.digest ?? f.id}"><a class="loc" href="#${anchor(f.file)}">${esc(f.file)}</a><button class="id" type="button" data-copy="goalposts accept ${f.id} --reason &quot;&quot;" title="Copy the accept command">${f.id}</button></li>`)
+    .map((f) => `<li id="finding-${f.digest ?? f.id}"><a class="loc" href="#${anchor(place(f.file))}">${esc(f.file)}</a><button class="id" type="button" data-copy="goalposts accept ${f.id} --reason &quot;&quot;" title="Copy the accept command">${f.id}</button></li>`)
     .join('');
   return `<article class="finding sev-${sev}" data-sev="${sev}">
   <div class="f-head">
@@ -164,12 +174,13 @@ function headline(r: Report): string {
   return 'No tests or checks were weakened';
 }
 
-function sidebar(r: Report): string {
+function sidebar(r: Report, place: (file: string) => string): string {
   const sevByFile = new Map<string, Severity>();
   for (const f of r.findings) {
     if (f.accepted) continue;
-    const cur = sevByFile.get(f.file);
-    if (!cur || (f.severity === 'error') || (f.severity === 'warning' && cur === 'info')) sevByFile.set(f.file, f.severity);
+    const at = place(f.file);
+    const cur = sevByFile.get(at);
+    if (!cur || (f.severity === 'error') || (f.severity === 'warning' && cur === 'info')) sevByFile.set(at, f.severity);
   }
   const rows = [...r.files]
     .sort((a, b) => {
@@ -193,6 +204,7 @@ function sidebar(r: Report): string {
 
 export function formatHtml(r: Report, history: HistoryEntry[] = [], files: FileChange[] = []): string {
   const live = r.findings.filter((f) => !f.accepted);
+  const place = placeOf(r);
   const adds = r.files.reduce((s, f) => s + f.additions, 0);
   const dels = r.files.reduce((s, f) => s + f.deletions, 0);
   const verdictText = r.verdict === 'fail' ? 'Fails' : r.verdict === 'warn' ? 'Passes with warnings' : 'Passes';
@@ -205,12 +217,12 @@ export function formatHtml(r: Report, history: HistoryEntry[] = [], files: FileC
   const cards: string[] = [];
   for (const f of live) {
     if (grouped && f.rule === 'scope/outside-task') {
-      if (f === outside[0]) cards.push(scopeCard(outside, r.scope));
+      if (f === outside[0]) cards.push(scopeCard(outside, r.scope, place));
       continue;
     }
-    cards.push(findingCard(f));
+    cards.push(findingCard(f, place));
   }
-  for (const f of r.findings.filter((x) => x.accepted)) cards.push(findingCard(f));
+  for (const f of r.findings.filter((x) => x.accepted)) cards.push(findingCard(f, place));
 
   return `<!doctype html>
 <html lang="en">
@@ -223,7 +235,7 @@ export function formatHtml(r: Report, history: HistoryEntry[] = [], files: FileC
 </head>
 <body>
 <div class="shell">
-${sidebar(r)}
+${sidebar(r, place)}
 <main class="main">
   <header class="top">
     <span class="range"><span>${esc(r.base)}</span><span class="arrow" aria-hidden="true">→</span><span>${esc(r.head)}</span></span>
