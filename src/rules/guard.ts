@@ -1,8 +1,7 @@
 import { parse as parseJsonc, parseTree, type Node as JsonNode } from 'jsonc-parser';
 import { parse as parseTomlText } from 'smol-toml';
-import YAML from 'yaml';
 import { CONFIG_FILE, DEFAULT_IGNORE, DEFAULT_PROTECTED, DEFAULT_TEST_GLOBS, defaultConfig, foldCase, isLefthookConfig, parseConfig, SHARED_ACCEPT_FILE } from '../config.js';
-import { CHECK_WORDS, clip, renameViews, stripBom, type Draft, type RuleContext, type RuleGroup } from './types.js';
+import { CHECK_WORDS, clip, type Draft, parseYaml, renameViews, type RuleContext, type RuleGroup, stripBom } from './types.js';
 import { SEVERITY_RANK, type FileChange, type Severity } from '../types.js';
 
 function strings(v: unknown, out: string[] = []): string[] {
@@ -33,7 +32,7 @@ function parseAny(path: string, text: string | null): unknown {
   if (text === null) return undefined;
   try {
     const p = foldCase(path);
-    if (/\.ya?ml$/.test(p)) return YAML.parse(stripBom(text));
+    if (/\.ya?ml$/.test(p)) return parseYaml(stripBom(text));
     if (/\.toml$/.test(p)) return parseTomlText(stripBom(text));
     return jsonValue(parseTree(stripBom(text), [], { allowTrailingComma: true }));
   } catch {
@@ -107,7 +106,8 @@ function hookEntries(doc: unknown, shape: HookShape): HookEntry[] {
       const take = (h: unknown) => {
         const r = h as Record<string, unknown>;
         if (typeof r?.command !== 'string') return;
-        const rest: Record<string, unknown> = {};
+        // No prototype, or a `__proto__` field would set one rather than be compared.
+        const rest: Record<string, unknown> = Object.create(null);
         if (r !== group) for (const [k, v] of Object.entries(group)) if (k !== 'hooks' && k !== 'matcher') rest[`group.${k}`] = v;
         for (const [k, v] of Object.entries(r)) if (!CHECKED.has(k)) rest[k] = v;
         out.push({ event, matcher: group.matcher, command: r.command, timeout: r.timeout, loopLimit: r.loop_limit, rest });
@@ -232,11 +232,13 @@ function checkAgentHooks(f: FileChange, agent: string, out: Draft[], before: unk
 
 /** A JSON hook file (Claude settings, .cursor/hooks.json, .codex/hooks.json): hooks removed or weakened. Returns both versions. */
 function checkHookFile(f: FileChange, agent: string, out: Draft[], maxBlocks: number): [unknown, unknown] | null {
-  // A new file starts from nothing, so what it adds (disableAllHooks) is judged too.
-  const before = f.status === 'added' ? {} : parseAny(f.path, f.before);
+  // A new or empty file starts from nothing, so what it adds (disableAllHooks) is judged too, and so
+  // does one that wasn't valid before: no hooks of it ran.
+  const fresh = f.status === 'added' || (f.before !== null && f.before.trim() === '');
+  const before = fresh ? {} : (parseAny(f.path, f.before) ?? (f.before !== null ? {} : undefined));
   if (before === undefined) return null;
   if (f.status !== 'deleted') {
-    const was = jsonLevel(f.before);
+    const was = fresh ? 2 : jsonLevel(f.before);
     const level = jsonLevel(f.after);
     if (level < was) {
       out.push({
@@ -245,7 +247,7 @@ function checkHookFile(f: FileChange, agent: string, out: Draft[], maxBlocks: nu
         line: 1,
         message:
           level === 0
-            ? `${f.path} is no longer valid JSON, so ${agent} may not load its hooks and goalposts can't check them.`
+            ? `${f.status === 'added' ? `Added ${f.path}, which is not valid JSON` : `${f.path} is no longer valid JSON`}, so ${agent} may not load its hooks and goalposts can't check them.`
             : `${f.path} is no longer plain JSON (it now has comments, trailing commas or a byte order mark), which ${agent} may not accept, so its hooks may not load.`,
         hint: 'Restore the file.',
         key: 'hooks-invalid',
@@ -304,27 +306,72 @@ function checkCodexConfig(f: FileChange, out: Draft[], maxBlocks: number) {
 }
 
 /** Every `skip` or `only` set in a lefthook config, which turn hooks or commands off. */
-function lefthookSwitches(doc: unknown, at = '', out: string[] = []): string[] {
-  if (Array.isArray(doc)) doc.forEach((v, i) => lefthookSwitches(v, `${at}[${i}]`, out));
-  else if (doc && typeof doc === 'object') {
-    for (const [k, v] of Object.entries(doc)) {
-      const here = at ? `${at}.${k}` : k;
-      if ((k === 'skip' || k === 'only') && v !== false && v !== null) out.push(`${here}: ${canonical(v)}`);
-      else lefthookSwitches(v, here, out);
+/**
+ * The skip and only settings in a lefthook config that can keep a hook, command, script or job from
+ * running, read where lefthook reads them, so a command named `only` is just a command. Lefthook
+ * skips when `skip` matches and when `only` doesn't: `skip: false` and `only: true` change nothing.
+ */
+function lefthookSwitches(doc: unknown): string[] {
+  const out: string[] = [];
+  const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+  const note = (node: Record<string, unknown>, at: string) => {
+    if (Object.hasOwn(node, 'skip') && node.skip !== false && node.skip !== null) out.push(`${at}.skip: ${canonical(node.skip)}`);
+    if (Object.hasOwn(node, 'only') && node.only !== true && node.only !== null) out.push(`${at}.only: ${canonical(node.only)}`);
+  };
+  const jobs = (list: unknown, at: string, depth: number) => {
+    if (!Array.isArray(list) || depth > 32) return;
+    list.forEach((j, i) => {
+      if (!isObj(j)) return;
+      note(j, `${at}[${i}]`);
+      if (isObj(j.group)) {
+        note(j.group, `${at}[${i}].group`);
+        jobs(j.group.jobs, `${at}[${i}].group.jobs`, depth + 1);
+      }
+    });
+  };
+  if (!isObj(doc)) return out;
+  for (const [hook, cfg] of Object.entries(doc)) {
+    if (!isObj(cfg)) continue;
+    note(cfg, hook);
+    for (const kind of ['commands', 'scripts']) {
+      const named = cfg[kind];
+      if (isObj(named)) for (const [name, c] of Object.entries(named)) if (isObj(c)) note(c, `${hook}.${kind}.${name}`);
     }
+    jobs(cfg.jobs, `${hook}.jobs`, 0);
   }
   return out;
 }
 
+/** Codex reads a .codex folder in every folder from the one it starts in up to the project root. */
+function isCodexFile(folded: string, name: string): boolean {
+  return folded === `.codex/${name}` || folded.endsWith(`/.codex/${name}`);
+}
+
+/** Lefthook's main config files, in the order it looks for them: it reads the first it finds. */
+const LEFTHOOK_MAIN = ['', '.config/'].flatMap((dir) => ['lefthook', '.lefthook'].flatMap((name) => ['yml', 'yaml', 'toml', 'json', 'jsonc'].map((ext) => `${dir}${name}.${ext}`)));
+
 /** Lefthook: a local override, which takes precedence over the shared config, or a new skip. */
-function checkLefthook(f: FileChange, out: Draft[]) {
+function checkLefthook(f: FileChange, out: Draft[], readBase: (p: string) => string | null) {
   if (f.status === 'deleted') return;
+  const before = f.status === 'added' ? {} : parseAny(f.path, f.before);
+  const after = parseAny(f.path, f.after);
+  if (after === undefined && before !== undefined && f.after !== null) {
+    out.push({ rule: 'config/guard-tampered', file: f.path, line: 1, message: `${f.path} can no longer be read, so lefthook may not run its git hooks and goalposts can't check them.`, hint: 'Restore the file.', key: 'lefthook-unreadable' });
+    return;
+  }
   if (/(^|\/)\.?lefthook-local\./.test(foldCase(f.path))) {
     out.push({ rule: 'config/guard-tampered', file: f.path, line: 1, message: `${f.status === 'added' ? 'Added' : 'Changed'} ${f.path}, which overrides the git hooks in the shared lefthook config and can skip or replace its checks.`, hint: 'Restore the file. Git hooks are set by the user, not the agent.', key: 'lefthook-local' });
     return;
   }
-  const was = new Set(lefthookSwitches(parseAny(f.path, f.before)));
-  const added = lefthookSwitches(parseAny(f.path, f.after)).filter((s) => !was.has(s));
+  // Lefthook reads only the first main config it finds, so a new one can put another out of use.
+  if (f.status === 'added' && LEFTHOOK_MAIN.includes(f.path)) {
+    const shadowed = LEFTHOOK_MAIN.filter((p) => p !== f.path && readBase(p) !== null);
+    if (shadowed.length) {
+      out.push({ rule: 'config/guard-tampered', file: f.path, line: 1, message: `Added ${f.path} next to ${shadowed.join(', ')}. Lefthook reads only one main config, so the git hooks in the other may stop running.`, hint: 'Remove the new file and change the existing config instead.', key: `lefthook-second:${shadowed.join('|')}` });
+    }
+  }
+  const was = new Set(lefthookSwitches(before));
+  const added = lefthookSwitches(after).filter((s) => !was.has(s));
   if (added.length) out.push({ rule: 'config/guard-tampered', file: f.path, line: 1, message: `Added ${clip(added.join('; '), 80)} to ${f.path}, which can turn its git hooks off.`, hint: 'Restore the hook.', key: `lefthook-skip:${added.join('|')}` });
 }
 
@@ -428,13 +475,13 @@ export const guardRules: RuleGroup = {
         }
       } else if (/^\.claude\/settings(\.local)?\.json$/.test(folded)) {
         checkClaudeSettings(f, out, maxBlocks);
-      } else if (folded === '.cursor/hooks.json' || folded === '.codex/hooks.json') {
+      } else if (folded === '.cursor/hooks.json' || isCodexFile(folded, 'hooks.json')) {
         checkHookFile(f, folded.startsWith('.cursor/') ? 'Cursor' : 'Codex', out, maxBlocks);
-      } else if (folded === '.codex/config.toml') {
+      } else if (isCodexFile(folded, 'config.toml')) {
         checkCodexConfig(f, out, maxBlocks);
       } else if (isLefthookConfig(p)) {
         checkHookManager(f, out);
-        checkLefthook(f, out);
+        checkLefthook(f, out, ctx.cs.readBase);
       } else if (folded.startsWith('.husky/') || folded === '.pre-commit-config.yaml') {
         checkHookManager(f, out);
       }

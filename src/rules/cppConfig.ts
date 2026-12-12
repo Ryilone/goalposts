@@ -1,7 +1,7 @@
 import YAML from 'yaml';
 import type { FileChange } from '../types.js';
 import type { ConfigReader } from './langConfig.js';
-import { clip, nowLink, renameViews, stripBom, unreadableDraft, type Draft, type RuleContext } from './types.js';
+import { assertAcyclic, clip, type Draft, nowLink, renameViews, type RuleContext, stripBom, unreadableDraft } from './types.js';
 
 /**
  * C and C++ tool config: `.clang-tidy` checks turned off or no longer errors, and CMake files that
@@ -34,6 +34,7 @@ function parseTidy(text: string | null): Obj | null | 'broken' {
     const list = Array.isArray(docs) ? docs : [docs];
     if (list.some((d) => d.errors.length)) return 'broken';
     const values = list.map((d) => d.toJS() as unknown).filter((v) => v !== null && v !== undefined);
+    for (const v of values) assertAcyclic(v, new Set(), 0);
     if (!values.length) return {};
     return values.every(isObj) ? Object.assign({}, ...values) : 'broken';
   } catch {

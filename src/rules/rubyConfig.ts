@@ -1,8 +1,7 @@
-import YAML from 'yaml';
 import { readEndSource } from '../lang/endSource.js';
 import type { FileChange } from '../types.js';
 import type { ConfigReader } from './langConfig.js';
-import { clip, nowLink, renameViews, stripBom, unreadableDraft, type Draft, type RuleContext } from './types.js';
+import { clip, type Draft, nowLink, parseYaml as readYaml, renameViews, type RuleContext, stripBom, unreadableDraft } from './types.js';
 
 /**
  * Ruby tool configs: RuboCop (`.rubocop.yml` and its todo file), SimpleCov thresholds and filters
@@ -25,7 +24,7 @@ function parseYaml(text: string | null): Obj | null | 'broken' | 'erb' {
   if (text === null) return null;
   if (text.includes('<%')) return 'erb';
   try {
-    const v = YAML.parse(stripBom(text), { logLevel: 'error' }) as unknown;
+    const v = readYaml(stripBom(text), { logLevel: 'error' }) as unknown;
     return v === null || v === undefined ? {} : isObj(v) ? v : 'broken';
   } catch {
     return 'broken';

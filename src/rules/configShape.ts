@@ -1,8 +1,7 @@
 import ts from 'typescript';
 import { parse as parseJsonc } from 'jsonc-parser';
-import YAML from 'yaml';
 import { parseSource } from '../testModel.js';
-import { stripBom } from './types.js';
+import { parseYaml, stripBom } from './types.js';
 
 export type Leaf = string | number | boolean | null;
 
@@ -72,7 +71,7 @@ export function shapeFromJson(text: string): Shape {
 
 export function shapeFromYaml(text: string): Shape {
   try {
-    return shapeFromObject(YAML.parse(stripBom(text)));
+    return shapeFromObject(parseYaml(stripBom(text)));
   } catch {
     return emptyShape(false);
   }

@@ -1,7 +1,6 @@
-import YAML from 'yaml';
 import type { FileChange } from '../types.js';
 import type { ConfigReader } from './langConfig.js';
-import { clip, nowLink, renameViews, stripBom, unreadableDraft, type Draft, type RuleContext } from './types.js';
+import { clip, type Draft, nowLink, parseYaml, renameViews, type RuleContext, stripBom, unreadableDraft } from './types.js';
 
 /**
  * Dart and Flutter tool configs: `analysis_options.yaml` (lint presets, rules, analyzer error
@@ -21,7 +20,7 @@ const base = (p: string) => p.split('/').pop() ?? p;
 function parse(text: string | null): Obj | null | 'broken' {
   if (text === null) return null;
   try {
-    const v = YAML.parse(stripBom(text)) as unknown;
+    const v = parseYaml(stripBom(text)) as unknown;
     return v === null || v === undefined ? {} : isObj(v) ? v : 'broken';
   } catch {
     return 'broken';

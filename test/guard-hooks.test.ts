@@ -280,6 +280,34 @@ describe('hook files as each agent reads them', () => {
     expect([...new Set((await guard(r)).map(([sev, m]) => `${sev} ${m}`))]).toEqual(['error Removed the goalposts hook from .claude/settings.json.', 'error Removed the goalposts hook from .codex/hooks.json.']);
   });
 
+  it('compares a __proto__ field added to a goalposts hook like any other field', async () => {
+    const r = installed();
+    const text = readFileSync(path.join(r.root, '.cursor/hooks.json'), 'utf8');
+    // By hand, as above: the field next to the stop hook's command.
+    r.write({ '.cursor/hooks.json': text.replace(/("command": "[^"]*hook cursor-stop",)/, '$1 "__proto__": { "disabled": true },') });
+    const found = await guard(r);
+    expect(found).toHaveLength(1);
+    expect(found[0]![1]).toContain("cursor-stop hook's __proto__");
+  });
+
+  it('judges an empty, broken or new hooks file against nothing', async () => {
+    const r = repo({ 'a.ts': 'a\n', '.claude/settings.json': '' });
+    r.write({ '.claude/settings.json': json({ disableAllHooks: true }), '.cursor/hooks.json': '{ "hooks": ' });
+    expect(await guard(r)).toEqual([
+      ['error', 'Set disableAllHooks in .claude/settings.json, which turns off every hook including goalposts.'],
+      ['error', "Added .cursor/hooks.json, which is not valid JSON, so Cursor may not load its hooks and goalposts can't check them."],
+    ]);
+  });
+
+  it('guards the .codex folders below the root, which Codex reads when started there', async () => {
+    const r = installed();
+    const codex = readFileSync(path.join(r.root, '.codex/hooks.json'), 'utf8');
+    r.write({ 'packages/api/.codex/hooks.json': codex }).commit('nested');
+    r.write({ 'packages/api/.codex/hooks.json': json({ hooks: {} }) });
+    // One message per hook removed.
+    expect([...new Set((await guard(r)).map(([sev, m]) => `${sev} ${m}`))]).toEqual(['error Removed the goalposts hook from packages/api/.codex/hooks.json.']);
+  });
+
   it("counts a hook moved into the shape its agent doesn't run as removed", async () => {
     const r = installed();
     const claude = read(r, '.claude/settings.json');
@@ -301,11 +329,31 @@ describe('hook files as each agent reads them', () => {
     r.write({ 'lefthook-local.yml': 'pre-commit:\n  skip: true\n', 'lefthook.yml': `${lefthook}pre-push:\n  only:\n    - ref: none\n`, '.config/lefthook.toml': '', '.lefthook.json': '{}\n' });
     expect(await guard(r)).toEqual([
       ['error', 'Removed checks from git hook config .config/lefthook.toml: npm run lint.'],
+      ['error', 'Added .lefthook.json next to lefthook.yml, .config/lefthook.toml. Lefthook reads only one main config, so the git hooks in the other may stop running.'],
       ['error', 'Added lefthook-local.yml, which overrides the git hooks in the shared lefthook config and can skip or replace its checks.'],
       ['error', 'Added pre-push.only: [{"ref":"none"}] to lefthook.yml, which can turn its git hooks off.'],
     ]);
-    const report = await r.check();
-    // A new config that turns nothing off is still on the protected list.
-    expect(only(report, 'scope/protected-file').map((f) => f.file)).toEqual(['.lefthook.json']);
+    // A new config that turns nothing off, with none before it, is still on the protected list.
+    const fresh = repo({ 'a.ts': 'x\n' }).write({ '.lefthook.json': '{}\n' });
+    expect(await guard(fresh)).toEqual([]);
+    expect(only(await fresh.check(), 'scope/protected-file').map((f) => f.file)).toEqual(['.lefthook.json']);
+  });
+
+  it('reads skip and only where lefthook does', async () => {
+    const lefthook = 'pre-commit:\n  commands:\n    test:\n      run: npm test\n';
+    const r = repo({ 'lefthook.yml': lefthook });
+    // only: false never matches, so lefthook skips; a command named only is just a command; only: true changes nothing.
+    r.write({ 'lefthook.yml': `pre-commit:\n  commands:\n    test:\n      run: npm test\n      only: false\n    only:\n      run: npm run lint\n  only: true\n` });
+    expect(await guard(r)).toEqual([['error', 'Added pre-commit.commands.test.only: false to lefthook.yml, which can turn its git hooks off.']]);
+  });
+
+  it('reports a lefthook config that can no longer be read, rather than failing on it', async () => {
+    const r = repo({ 'lefthook.yml': 'pre-commit:\n  commands:\n    test:\n      run: npm test\n' });
+    // An alias inside its own anchor: an object that holds itself.
+    r.write({ 'lefthook.yml': 'pre-commit: &h\n  commands:\n    test:\n      run: npm test\n    again: *h\n' });
+    expect(await guard(r)).toEqual([
+      ['error', 'Removed checks from git hook config lefthook.yml: npm test.'],
+      ['error', "lefthook.yml can no longer be read, so lefthook may not run its git hooks and goalposts can't check them."],
+    ]);
   });
 });

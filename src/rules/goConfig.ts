@@ -1,9 +1,8 @@
 import { parse as parseJsonc } from 'jsonc-parser';
 import { parse as parseToml } from 'smol-toml';
-import YAML from 'yaml';
 import type { FileChange } from '../types.js';
 import type { ConfigReader } from './langConfig.js';
-import { clip, nowLink, renameViews, stripBom, unreadableDraft, type Draft, type RuleContext } from './types.js';
+import { clip, type Draft, nowLink, parseYaml, renameViews, type RuleContext, stripBom, unreadableDraft } from './types.js';
 
 /**
  * golangci-lint config (`.golangci.yml`, `.yaml`, `.toml`, `.json`), in both its v1 and v2 shapes:
@@ -29,7 +28,7 @@ function parse(path: string, text: string | null): Obj | null | 'broken' {
       const v = parseJsonc(t, errors as never);
       return errors.length || !isObj(v) ? 'broken' : v;
     }
-    const v = YAML.parse(t) as unknown;
+    const v = parseYaml(t) as unknown;
     return v === null || v === undefined ? {} : isObj(v) ? v : 'broken';
   } catch {
     return 'broken';

@@ -1,5 +1,4 @@
-import YAML from 'yaml';
-import { CHECK_WORDS, clip, nowLink, renameViews, stripBom, unreadableDraft, type Draft, type RuleContext, type RuleGroup } from './types.js';
+import { CHECK_WORDS, clip, type Draft, nowLink, parseYaml, renameViews, type RuleContext, type RuleGroup, stripBom, unreadableDraft } from './types.js';
 import type { FileChange } from '../types.js';
 
 interface Step {
@@ -44,7 +43,7 @@ function parseWorkflow(text: string | null): Workflow | null {
   if (text === null) return null;
   let doc: unknown;
   try {
-    doc = YAML.parse(stripBom(text));
+    doc = parseYaml(stripBom(text));
   } catch {
     return null;
   }

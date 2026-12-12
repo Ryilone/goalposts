@@ -1,5 +1,6 @@
 import type { Config, Matchers } from '../config.js';
 import { isLinkMode, type ChangeSet, type FileChange, type Finding, type RuleMeta, type Severity } from '../types.js';
+import YAML from 'yaml';
 
 export interface RuleContext {
   cs: ChangeSet;
@@ -21,6 +22,26 @@ export interface Rule {
 export interface RuleGroup {
   rules: RuleMeta[];
   run(ctx: RuleContext): Draft[] | Promise<Draft[]>;
+}
+
+/**
+ * YAML.parse for the readers here, which all walk what it returns. An alias inside its own anchor
+ * (`a: &x {b: *x}`) makes an object that holds itself, which a walk would follow until the stack
+ * runs out and the whole check fails; such a document is thrown as unreadable instead.
+ */
+export function parseYaml(text: string, options?: YAML.ParseOptions & YAML.DocumentOptions & YAML.SchemaOptions & YAML.ToJSOptions): unknown {
+  const v: unknown = YAML.parse(text, options);
+  assertAcyclic(v, new Set(), 0);
+  return v;
+}
+
+/** Throws when a value holds itself, or nests deeper than any config would. */
+export function assertAcyclic(v: unknown, open: Set<object>, depth: number): void {
+  if (!v || typeof v !== 'object') return;
+  if (open.has(v) || depth > 256) throw new Error('the document refers to itself');
+  open.add(v);
+  for (const x of Array.isArray(v) ? v : Object.values(v)) assertAcyclic(x, open, depth + 1);
+  open.delete(v);
 }
 
 /** Drops a leading byte order mark. tsc, npm, ESLint and Node accept one, but jsonc-parser does not. */

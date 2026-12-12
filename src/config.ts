@@ -65,8 +65,8 @@ export const DEFAULT_PROTECTED = [
   '.claude/settings.json',
   '.claude/settings.local.json',
   '.cursor/hooks.json',
-  '.codex/hooks.json',
-  '.codex/config.toml',
+  '**/.codex/hooks.json',
+  '**/.codex/config.toml',
   CONFIG_FILE,
   SHARED_ACCEPT_FILE,
   '.env',
@@ -169,7 +169,7 @@ export class Matchers {
     if (/\.snap$/.test(p) || p.includes('/__snapshots__/')) return 'snapshot';
     if (p.startsWith('.github/workflows/') || p === '.gitlab-ci.yml' || p.startsWith('.circleci/')) return 'ci';
     const folded = foldCase(p);
-    if (folded.startsWith('.husky/') || folded.startsWith('.claude/') || folded.startsWith('.cursor/') || folded.startsWith('.codex/') || isLefthookConfig(p) || foldCase(base) === '.pre-commit-config.yaml' || base === CONFIG_FILE || base === SHARED_ACCEPT_FILE) return 'guard';
+    if (folded.startsWith('.husky/') || folded.startsWith('.claude/') || folded.startsWith('.cursor/') || folded.startsWith('.codex/') || folded.includes('/.codex/') || isLefthookConfig(p) || foldCase(base) === '.pre-commit-config.yaml' || base === CONFIG_FILE || base === SHARED_ACCEPT_FILE) return 'guard';
     if (isConfigFile(p)) return 'config';
     if (this.isTest(p)) return 'test';
     if (/\.(md|mdx|txt|rst)$/i.test(p)) return 'docs';
