@@ -1,0 +1,119 @@
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { postEdit, sessionStart } from '../src/hooks/claude.js';
+import { addAccepted } from '../src/store.js';
+import { only, repo, type Repo } from './helpers.js';
+
+const at = '2026-12-12T00:00:00Z';
+const guard = async (r: Repo) => only(await r.check(), 'config/guard-tampered').map((f) => f.message);
+const acceptOf = (f: { id: string; digest?: string }) => ({ id: f.id, digest: f.digest, reason: 'known', at });
+
+describe('an accept covers the finding it was made for, and no other', () => {
+  it('of a deleted config: not deleting another version of it later', async () => {
+    const r = repo({ '.eslintrc.json': '{ "rules": { "no-console": "warn" } }\n' }).write({ '.eslintrc.json': null });
+    const first = only(await r.check(), 'config/lint-weakened')[0]!;
+    // Restored much stricter, committed, then deleted again.
+    r.write({ '.eslintrc.json': '{ "rules": { "no-console": "error", "eqeqeq": "error" } }\n' }).commit('stricter');
+    r.write({ '.eslintrc.json': null });
+    const again = only(await r.check({ accepted: [acceptOf(first)] }), 'config/lint-weakened')[0]!;
+    expect(again).toBeDefined();
+    expect(again.accepted).toBeUndefined();
+  });
+
+  it('of an unreadable config: not the same file unreadable again later', async () => {
+    const BOM = '﻿[pytest]\naddopts = -q\n';
+    const r = repo({ 'a.py': '1\n' }).write({ 'pytest.ini': BOM });
+    const added = only(await r.check(), 'config/unreadable')[0]!;
+    expect(added).toBeDefined();
+    r.write({ 'pytest.ini': '[pytest]\naddopts = -q\n' }).commit('readable');
+    r.write({ 'pytest.ini': BOM.replace('-q', '-q -x') });
+    const again = only(await r.check({ accepted: [acceptOf(added)] }), 'config/unreadable')[0]!;
+    expect(again.accepted).toBeUndefined();
+  });
+
+  it('of a protected file moved away: not a move to somewhere else', async () => {
+    const moved = async (to: string) => {
+      const r = repo({ '.env': 'TOKEN=1\n' }).write({ '.env': null, [to]: 'TOKEN=1\n' });
+      return only(await r.check(), 'scope/protected-file')[0]!;
+    };
+    const a = await moved('private/backup');
+    const b = await moved('public/backup');
+    expect(a.digest).not.toBe(b.digest);
+  });
+});
+
+describe('the shared accepts file', () => {
+  it('counts entries a repair puts in effect as added', async () => {
+    const entry = { id: 'deadbeef', reason: 'x', at };
+    // A trailing comma: goalposts loads none of it.
+    const r = repo({ 'goalposts.accepted.json': `[${JSON.stringify(entry)},]\n` }).write({ 'goalposts.accepted.json': `[${JSON.stringify(entry)}]\n` });
+    expect((await guard(r)).map((m) => m.slice(0, 63))).toContain('Added an accepted finding to goalposts.accepted.json: deadbeef.');
+  });
+});
+
+describe('a new goalposts config', () => {
+  it("is flagged when it can't be read at all", async () => {
+    const r = repo({ 'a.ts': '1\n' }).write({ 'goalposts.config.json': '{ "rules": {} }\u0000\n' });
+    expect((await guard(r)).join('\n')).toContain("can't be read (binary or over 2 MB)");
+  });
+});
+
+describe('lefthook', () => {
+  const tests = 'pre-commit:\n  commands:\n    test:\n      run: npm test\n';
+
+  it('takes a main config renamed to another main config name as the same file', async () => {
+    const r = repo({ 'lefthook.yml': tests }).write({ 'lefthook.yml': null, 'lefthook.yaml': tests });
+    expect(await guard(r)).toEqual([]);
+    // In another format, too.
+    const toml = repo({ 'lefthook.yml': tests }).write({ 'lefthook.yml': null, 'lefthook.toml': '[pre-commit.commands.test]\nrun = "npm test"\n' });
+    expect(await guard(toml)).toEqual([]);
+    // But a rename that drops the tests still says so.
+    const dropped = repo({ 'lefthook.yml': tests }).write({ 'lefthook.yml': null, 'lefthook.yaml': 'pre-commit:\n  commands: {}\n' });
+    expect((await guard(dropped)).join('\n')).toContain('npm test');
+  });
+
+  it('tells jobs apart by their folder, so a skip moved between two of them is new', async () => {
+    const jobs = (skipA: boolean) => `pre-commit:\n  jobs:\n    - run: npm test\n      root: packages/a\n${skipA ? '      skip: true\n' : ''}    - run: npm test\n      root: packages/b\n${skipA ? '' : '      skip: true\n'}`;
+    const r = repo({ 'lefthook.yml': jobs(true) }).write({ 'lefthook.yml': jobs(false) });
+    expect((await guard(r)).join('\n')).toContain('skip: true');
+  });
+
+  it("reads JSON as lefthook's loader does: no byte order mark, and a map", async () => {
+    const json = '{ "pre-commit": { "commands": { "test": { "run": "npm test" } } } }\n';
+    const bom = repo({ 'lefthook.json': json }).write({ 'lefthook.json': `﻿${json}` });
+    expect((await guard(bom)).join('\n')).toContain('can no longer be read');
+    const list = repo({ 'lefthook.json': json }).write({ 'lefthook.json': '[]\n' });
+    expect((await guard(list)).join('\n')).toContain('can no longer be read');
+  });
+
+  it('binds an accept of two configs side by side to what each holds', async () => {
+    const r = repo({ 'lefthook.yml': tests }).write({ '.lefthook.toml': '[pre-commit.commands.lint]\nrun = "npm run lint"\n' });
+    const [first] = only(await r.check(), 'config/guard-tampered').filter((f) => f.message.includes('lefthook configs now'));
+    expect(first).toBeDefined();
+    r.write({ '.lefthook.toml': '[pre-commit.commands.other]\nrun = "echo hi"\n' });
+    const [again] = only(await r.check({ accepted: [acceptOf(first!)] }), 'config/guard-tampered').filter((f) => f.message.includes('lefthook configs now'));
+    expect(again!.accepted).toBeUndefined();
+  });
+});
+
+describe('the check after each edit', () => {
+  it('says when an edit adds a second lefthook config', async () => {
+    const r = repo({ 'lefthook.toml': '[pre-commit.commands.test]\nrun = "npm test"\n' });
+    const input = (extra: object = {}) => JSON.stringify({ session_id: 'e1', cwd: r.root, ...extra });
+    await sessionStart(input({ source: 'startup' }));
+    r.write({ 'lefthook.yml': 'pre-commit:\n  commands: {}\n' });
+    const out = await postEdit(input({ tool_name: 'Write', tool_input: { file_path: path.join(r.root, 'lefthook.yml') } }));
+    expect(out).toContain('lefthook configs now');
+  });
+
+  it('gives a finding the digest a full check gives it, modes and all', async () => {
+    const r = repo({ 'goalposts.config.json': '{ "blockOn": "error" }\n' });
+    const input = (extra: object = {}) => JSON.stringify({ session_id: 'e2', cwd: r.root, ...extra });
+    await sessionStart(input({ source: 'startup' }));
+    r.write({ 'goalposts.config.json': '{ "blockOn": "error", "ignore": ["x/**"] }\n' });
+    const [f] = only(await r.check(), 'config/guard-tampered');
+    addAccepted(r.root, [{ ...acceptOf(f!), rule: f!.rule, file: f!.file, message: f!.message }], false);
+    const out = await postEdit(input({ tool_name: 'Edit', tool_input: { file_path: path.join(r.root, 'goalposts.config.json') } }));
+    expect(out).toBe('');
+  });
+});

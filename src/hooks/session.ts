@@ -4,7 +4,7 @@ import path from 'node:path';
 import { buildChangeSet, singleFileChange } from '../changeset.js';
 import { CONFIG_FILE, loadConfig, Matchers, SHARED_ACCEPT_FILE } from '../config.js';
 import { blocking, runChecks } from '../engine.js';
-import { blobId, hashBytes, pinPaths, readBlob, readPolicyBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, UntrustedRepoError } from '../git.js';
+import { blobId, entryMode, hashBytes, pinPaths, readBlob, readPolicyBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, UntrustedRepoError, worktreeMode } from '../git.js';
 import { formatForAgent } from '../output/text.js';
 import { configRules } from '../rules/config.js';
 import { ciRules } from '../rules/ci.js';
@@ -283,13 +283,16 @@ export async function checkEdit(ref: SessionRef, filePath: string, cwd?: string)
   if (rel === null) return null;
   const session = sessionFor(ref);
   const baseTree = session.baseTree;
-  const bytes = readEdited(root, abs);
-  if (bytes === undefined) return null;
+  const edited = readEdited(root, abs);
+  if (edited === undefined) return null;
+  const bytes = edited?.bytes ?? null;
   const baseBlob = blobId(root, baseTree, rel);
   const headBlob = bytes ? hashBytes(root, rel, bytes) : null;
   const before = baseBlob ? readBlob(root, baseTree, rel).text : null;
   const after = bytes && bytes.length <= MAX_TEXT_BYTES && !bytes.subarray(0, 8000).includes(0) ? bytes.toString('utf8') : null;
-  const change = singleFileChange(root, rel, baseBlob, headBlob, before, after);
+  const oldMode = baseBlob ? (entryMode(root, baseTree, rel) ?? undefined) : undefined;
+  const newMode = edited ? worktreeMode(root, edited.executable, oldMode ?? null) : undefined;
+  const change = singleFileChange(root, rel, baseBlob, headBlob, before, after, {}, { oldMode, newMode });
   if (!change) return null;
   const readBase = (p: string) => readBlob(root, baseTree, p).text;
   // The rules come from the last commit when the session started, as for the stop check.
@@ -340,7 +343,7 @@ const MAX_EDITED_BYTES = 64 * 1024 * 1024;
  * Null when it isn't there (deleted); undefined when it isn't a plain file in the repository, or is
  * too big to read, and the edit isn't checked here (the Stop check still sees it).
  */
-function readEdited(root: string, abs: string): Buffer | null | undefined {
+function readEdited(root: string, abs: string): { bytes: Buffer; executable: boolean } | null | undefined {
   // An edit made through a link is left to the stop check, which judges links: read here, the
   // target would be checked under the link's name.
   // Gone, or a folder on the way is now a file (ENOTDIR): the file was deleted.
@@ -369,7 +372,7 @@ function readEdited(root: string, abs: string): Buffer | null | undefined {
     if (!opened.isFile() || opened.size > MAX_EDITED_BYTES) return undefined;
     const now = statSync(real, { bigint: true });
     if (realpathSync.native(abs) !== real || now.dev !== opened.dev || now.ino !== opened.ino) return undefined;
-    return readFileSync(fd);
+    return { bytes: readFileSync(fd), executable: (opened.mode & 0o111n) !== 0n };
   } catch {
     return undefined;
   } finally {

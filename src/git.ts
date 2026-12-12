@@ -1068,6 +1068,25 @@ export function blobId(root: string, tree: string, filePath: string): string | n
   return out || null;
 }
 
+/** A path's mode in a tree ('100644', '100755', '120000', '160000'), or null when it isn't there. */
+export function entryMode(root: string, tree: string, filePath: string): string | null {
+  const id = treeId(root, tree);
+  if (!id) return null;
+  const out = git(root, ['ls-tree', '-z', '--full-tree', id, '--', filePath], { store: storeFor(root, id), allowFail: true });
+  const entry = out.split('\0').find((l) => l.endsWith(`\t${filePath}`));
+  return entry ? entry.split(' ')[0]! : null;
+}
+
+/**
+ * The mode a snapshot records for a regular file: from its executable bit, unless git doesn't track
+ * that bit here (core.filemode false, or Windows), where the mode it had is kept, and a new file's is 100644.
+ */
+export function worktreeMode(root: string, executable: boolean, was: string | null): string {
+  const tracked = process.platform !== 'win32' && !shadowGit(root).settings.some((x) => /^core\.filemode=(?:false|no|off|0)$/i.test(x));
+  if (!tracked) return was === '100755' ? '100755' : '100644';
+  return executable ? '100755' : '100644';
+}
+
 /** Writes a file's contents, read by the caller, to goalposts' store as a snapshot would record it at rel. */
 export function hashBytes(root: string, rel: string, bytes: Buffer): string {
   const id = git(root, ['hash-object', '-w', '--stdin', `--path=${rel}`], { store: 'own', input: bytes }).trim();

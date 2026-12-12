@@ -245,7 +245,16 @@ export function buildChangeSet(opts: BuildOptions): ChangeSet {
 }
 
 /** A one-file change between two blobs, for the per-edit hook. */
-export function singleFileChange(root: string, filePath: string, baseBlob: string | null, headBlob: string | null, before: string | null, after: string | null, limits: Partial<typeof CHANGE_LIMITS> = {}): FileChange | null {
+export function singleFileChange(
+  root: string,
+  filePath: string,
+  baseBlob: string | null,
+  headBlob: string | null,
+  before: string | null,
+  after: string | null,
+  limits: Partial<typeof CHANGE_LIMITS> = {},
+  modes: { oldMode?: string; newMode?: string } = {},
+): FileChange | null {
   if (baseBlob === headBlob) return null;
   const limit = limits.diffLines ?? CHANGE_LIMITS.diffLines;
   const counted = (text: string) => {
@@ -263,5 +272,8 @@ export function singleFileChange(root: string, filePath: string, baseBlob: strin
     hunks = allDeleted(counted(before));
   }
   const status: FileStatus = !baseBlob ? 'added' : !headBlob ? 'deleted' : 'modified';
-  return { path: filePath, status, before, after, binary: false, ...(baseBlob ? { oldBlob: baseBlob } : {}), ...(headBlob ? { newBlob: headBlob } : {}), hunks, ...lineSets(hunks) };
+  // With the modes a full check records, so a finding's digest is the same in both.
+  const oldMode = baseBlob ? modes.oldMode : undefined;
+  const newMode = headBlob ? modes.newMode : undefined;
+  return { path: filePath, status, before, after, binary: false, ...(oldMode ? { oldMode } : {}), ...(newMode ? { newMode } : {}), ...(baseBlob ? { oldBlob: baseBlob } : {}), ...(headBlob ? { newBlob: headBlob } : {}), hunks, ...lineSets(hunks) };
 }

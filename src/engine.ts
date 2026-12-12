@@ -77,8 +77,10 @@ const BOUND_TO_CONTENT = new Set([
   'tests/deleted-test-file',
   'tests/snapshot-rewritten',
   'integrity/replaced-by-link',
+  'config/unreadable',
 ]);
-const boundToContent = (d: Draft) => BOUND_TO_CONTENT.has(d.rule) || d.wholeFile === true;
+/** Also every finding on a deleted file: an accept of one deletion must not cover deleting another version. */
+const boundToContent = (d: Draft, f: FileChange | undefined) => BOUND_TO_CONTENT.has(d.rule) || d.wholeFile === true || f?.status === 'deleted';
 
 /**
  * Both sides of a change, by mode and blob id where known, else by their text: the same contents
@@ -89,6 +91,11 @@ function contentOf(f: FileChange | undefined): string {
   const side = (mode: string | undefined, blob: string | undefined, text: string | null, link: string | undefined) =>
     `${mode ?? ''}:${blob ?? (text !== null || link !== undefined ? createHash('sha1').update(`${text ?? ''}\0${link ?? ''}`).digest('hex') : '-')}`;
   return `${side(f.oldMode, f.oldBlob, f.before, f.oldLinkTarget)}>${side(f.newMode, f.newBlob, f.after, f.linkTarget)}`;
+}
+
+/** What a content-bound finding is bound to: the change's kind, both its paths (where a file moved to, too) and both versions. */
+function bindingOf(f: FileChange | undefined): string {
+  return f ? `${f.status}\0${f.oldPath ?? ''}\0${f.path}\0${contentOf(f)}` : '';
 }
 
 /** Every file of a change by its versions on both sides. */
@@ -160,8 +167,9 @@ export async function runChecks(cs: ChangeSet, opts: CheckOptions = {}): Promise
     const sev = severityFor(cfg, d.rule, d.severity);
     if (sev === 'off') continue;
     const key = d.key ?? d.message.replace(/\d+/g, '#');
-    const bound = boundToContent({ ...d, wholeFile });
-    const digest = findingDigest(d.rule, d.file, key, bound ? contentOf(byPath.get(d.file)) : '');
+    const change = byPath.get(d.file);
+    const bound = boundToContent({ ...d, wholeFile }, change);
+    const digest = findingDigest(d.rule, d.file, key, bound ? bindingOf(change) : '');
     if (seen.has(digest)) continue;
     seen.add(digest);
     const finding: Finding = { ...d, severity: sev, id: digest.slice(0, 8), digest };
@@ -181,7 +189,7 @@ export async function runChecks(cs: ChangeSet, opts: CheckOptions = {}): Promise
       const sev = severityFor(cfg, 'scope/protected-file', undefined);
       if (sev === 'off') continue;
       const file = movedAway ? f.oldPath! : f.path;
-      const digest = findingDigest('scope/protected-file', file, file, contentOf(f));
+      const digest = findingDigest('scope/protected-file', file, file, bindingOf(f));
       const finding: Finding = {
         rule: 'scope/protected-file',
         severity: sev,
