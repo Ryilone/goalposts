@@ -408,11 +408,11 @@ describe("a snapshot is never read through the repository's object store", () =>
   const blobIdOf = (text: string) => createHash('sha1').update(`blob ${Buffer.byteLength(text)}\0${text}`).digest('hex');
 
   /** A git on PATH that logs every command run with the repository's store as an alternate, with its input. A shell script, so not on Windows. */
-  function loggingGit(r: Repo) {
+  function loggingGit() {
     const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
-    const bin = path.join(r.root, '.git', 'logging-git');
+    // Outside the repository: a git in it is never run.
+    const bin = tempDir();
     const log = path.join(bin, 'log');
-    mkdirSync(bin);
     writeFileSync(
       path.join(bin, 'git'),
       `#!/bin/sh\nif [ -n "$GIT_ALTERNATE_OBJECT_DIRECTORIES" ]; then\n  printf '%s\\n' "$*" >> '${log}'\n  tee -a '${log}' | '${realGit}' "$@"\n  exit $?\nfi\nexec '${realGit}' "$@"\n`,
@@ -435,9 +435,11 @@ describe("a snapshot is never read through the repository's object store", () =>
   posixOnly('compares the working tree with a commit in its own store', () => {
     const r = repo({ ...SOURCE, 'src/add.test.ts': TEST }).write({ 'src/add.test.ts': SKIPPED });
     const snapshot = snapshotWorktree(r.root);
-    const logging = loggingGit(r);
+    const logging = loggingGit();
     const { cs } = logging.run(() => resolveSelection(r.root, {}));
     expect(cs.files.map((f) => f.path)).toEqual(['src/add.test.ts']);
+    // The logging git ran, with the repository's store as an alternate, and was never handed the snapshot.
+    expect(logging.shared()).not.toBe('');
     expect(logging.shared()).not.toContain(snapshot);
     expect(logging.shared()).not.toContain(blobIdOf(SKIPPED));
   });
@@ -450,10 +452,12 @@ describe("a snapshot is never read through the repository's object store", () =>
     git(r.root, ['switch', '-q', 'feature']);
     r.write({ 'src/add.test.ts': SKIPPED });
     const snapshot = snapshotWorktree(r.root);
-    const logging = loggingGit(r);
+    const logging = loggingGit();
     const { cs } = logging.run(() => resolveSelection(r.root, { base: 'main' }));
     expect(cs.headLabel).toBe('working tree merged into main');
     expect(cs.files.map((f) => f.path)).toEqual(['src/add.test.ts']);
+    // The logging git ran, with the repository's store as an alternate, and was never handed the snapshot.
+    expect(logging.shared()).not.toBe('');
     expect(logging.shared()).not.toContain(snapshot);
     expect(logging.shared()).not.toContain(blobIdOf(SKIPPED));
   });
@@ -708,5 +712,93 @@ describe('snapshots hold what is on disk', () => {
     // Windows separates entries with ;, may quote them, and needs a drive or share: \\tools is on
     // whichever drive the process is on, which may not be the one checked.
     expect(outsidePath('C:\\Git\\cmd;"D:\\x";\\\\server\\bin;\\tools;tools', '/repo', true)).toBe('C:\\Git\\cmd;"D:\\x";\\\\server\\bin');
+    // `///tools` is no share: joined, it is `\\tools` on the current drive again.
+    expect(outsidePath('///tools;\\\\\\tools;\\\\server\\share', '/repo', true)).toBe('\\\\server\\share');
+  });
+
+  it('reads ignored config files whose names have capitals', () => {
+    const r = repo({ ...SOURCE, '.gitignore': 'Cargo.toml\n' });
+    r.write({ 'Cargo.toml': '[package]\nname = "x"\n' });
+    expect(readBlob(r.root, snapshotWorktree(r.root, SESSION_SNAPSHOT), 'Cargo.toml').text).toContain('[package]');
+  });
+
+  posixOnly('takes a folder in the repository as inside, whatever folding makes of its name', () => {
+    const r = repo({ 'a.ts': 'x\n' });
+    // Fullwidth dots: NFKC turns `．．` into `..`, which would put the folder outside.
+    const odd = path.join(r.root, '\uff0e\uff0e', 'bin');
+    mkdirSync(odd, { recursive: true });
+    expect(outsidePath(`/usr/bin:${odd}`, r.root, false)).toBe('/usr/bin');
+  });
+
+  posixOnly('takes the repository around a linked working folder as inside', () => {
+    const outer = tempDir();
+    const r = repo({ 'packages/ui/a.ts': 'x\n' });
+    mkdirSync(path.join(r.root, 'tools'));
+    symlinkSync(path.join(r.root, 'packages', 'ui'), path.join(outer, 'ui'));
+    expect(outsidePath(`/usr/bin:${path.join(r.root, 'tools')}`, path.join(outer, 'ui'), false)).toBe('/usr/bin');
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('or stops with an error for a file in a folder it cannot look into', () => {
+    const r = repo({ 'tests/a.test.ts': TEST, ...SOURCE });
+    snapshotWorktree(r.root);
+    r.write({ 'tests/a.test.ts': SKIPPED });
+    const dir = path.join(r.root, 'tests');
+    chmodSync(dir, 0);
+    try {
+      // git add -u says "Permission denied", exits 0 and keeps the entry from before the edit.
+      expect(() => snapshotWorktree(r.root)).toThrow(/tests\/a\.test\.ts/);
+    } finally {
+      chmodSync(dir, 0o755);
+    }
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('or for an untracked file from the last snapshot it cannot read', () => {
+    const r = repo({ ...SOURCE });
+    r.write({ 'b.test.ts': TEST });
+    snapshotWorktree(r.root, SESSION_SNAPSHOT);
+    const file = path.join(r.root, 'b.test.ts');
+    chmodSync(file, 0);
+    try {
+      // Added with errors ignored, as a new file is, it would read as deleted.
+      expect(() => snapshotWorktree(r.root, SESSION_SNAPSHOT)).toThrow(/b\.test\.ts/);
+    } finally {
+      chmodSync(file, 0o644);
+    }
+  });
+
+  posixOnly('takes a folder replaced by a link as the link, not as the files it leads to', () => {
+    const r = repo({ 'tests/a.test.ts': TEST, ...SOURCE });
+    const elsewhere = tempDir();
+    writeFileSync(path.join(elsewhere, 'a.test.ts'), TEST);
+    rmSync(path.join(r.root, 'tests'), { recursive: true });
+    symlinkSync(elsewhere, path.join(r.root, 'tests'));
+    // A first snapshot, with nothing cached: the tracked path is past a link, which git won't add.
+    const tree = snapshotWorktree(r.root);
+    expect(git(r.root, ['ls-tree', tree, 'tests'], { store: 'own' })).toMatch(/^120000 /);
+  });
+
+  posixOnly('reads attributes it copies without blocking, and writes its own copy whatever their mode', () => {
+    const r = repo({ 'a.test.ts': TEST, ...SOURCE });
+    const attrs = path.join(r.root, '.git', 'info', 'attributes');
+    writeFileSync(attrs, '*.md -diff\n');
+    chmodSync(attrs, 0o444);
+    r.write({ 'a.test.ts': SKIPPED });
+    expect(readBlob(r.root, snapshotWorktree(r.root), 'a.test.ts').text).toBe(SKIPPED);
+    // A FIFO with nothing writing to it would hold a plain copy forever.
+    rmSync(attrs, { force: true });
+    expect(spawnSync('mkfifo', [attrs]).status).toBe(0);
+    r.write({ '.gitattributes': '*.ts ident\n', 'a.test.ts': TEST.replace("it('adds', () => { ", "it('adds', () => { /*$Id: */ return; /*$*/ ") });
+    expect(readBlob(r.root, snapshotWorktree(r.root), 'a.test.ts').text).toContain('return;');
+  });
+
+  it("keeps its own attributes when the repository's are near git's size limit", () => {
+    const r = repo({ 'a.test.ts': TEST, ...SOURCE });
+    // Git drops an attributes file of 100 MiB or more whole; goalposts' line appended would push it over.
+    const limit = 100 * 1024 * 1024;
+    const line = '*.md -diff\n';
+    writeFileSync(path.join(r.root, '.git', 'info', 'attributes'), line.repeat(Math.floor((limit - 8) / line.length)));
+    const weakened = TEST.replace("it('adds', () => { ", "it('adds', () => { /*$Id: */ return; /*$*/ ");
+    r.write({ '.gitattributes': '*.ts ident\n', 'a.test.ts': weakened });
+    expect(readBlob(r.root, snapshotWorktree(r.root), 'a.test.ts').text).toBe(weakened);
   });
 });

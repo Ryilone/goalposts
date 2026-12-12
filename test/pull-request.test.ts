@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import YAML from 'yaml';
 import { runChecks } from '../src/engine.js';
 import { git } from '../src/git.js';
@@ -122,6 +122,26 @@ describe('--base and history that hides a removal', () => {
     const { cs } = resolveSelection(r.root, { base: 'main', head: 'HEAD' });
     expect(cs.baseLabel).not.toMatch(/branched at/);
     expect(rules((await runChecks(cs)).report)).toContain('tests/deleted-test-file');
+  });
+
+  it("never runs a user's merge driver named text in place of git's own", () => {
+    const r = repo({ 'a.txt': '1\n' });
+    git(r.root, ['switch', '-q', '-c', 'feature']);
+    r.write({ 'a.txt': 'feature\n' }).commit();
+    git(r.root, ['switch', '-q', 'main']);
+    r.write({ 'a.txt': 'main\n' }).commit();
+    git(r.root, ['switch', '-q', 'feature']);
+    const marker = path.join(tempDir(), 'driver-ran');
+    const global = path.join(tempDir(), 'gitconfig');
+    // merge=text asks for a driver by name, and git looks among the user's drivers first.
+    writeFileSync(global, `[merge "text"]\n\tdriver = touch '${marker.replace(/\\/g, '/')}'; true\n`);
+    vi.stubEnv('GIT_CONFIG_GLOBAL', global);
+    try {
+      expect(resolveSelection(r.root, { base: 'main', head: 'HEAD' }).cs.baseLabel).toMatch(/branched at/);
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("never runs a merge driver from the repository's config", () => {

@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { accessSync, appendFileSync, constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync, statSync, utimesSync } from 'node:fs';
+import { accessSync, closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import picomatch from 'picomatch';
@@ -56,12 +56,14 @@ const gitExes = new Map<string, string>();
  */
 /** A folder that names its drive or share on Windows: `\\tools` is "absolute" to Node but means the current drive, which can differ between the check and the spawn. */
 function fullyQualified(dir: string, win: boolean): boolean {
-  return win ? /^(?:[A-Za-z]:[\\/]|[\\/]{2})/.test(dir) : path.isAbsolute(dir);
+  return win ? /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/]+[^\\/]+)/.test(dir) : path.isAbsolute(dir);
 }
 
 function inRepository(bounds: string[], dir: string): boolean {
   const real = canonicalPath(dir);
-  return bounds.some((b) => isWithin(foldCase(b), foldCase(dir)) || isWithin(foldCase(canonicalPath(b)), foldCase(real)));
+  // As written first: folding can make a path of its own, as with fullwidth dots, which NFKC turns into `..`.
+  const within = (b: string, d: string) => isWithin(b, d) || isWithin(foldCase(b), foldCase(d));
+  return bounds.some((b) => within(b, dir) || within(canonicalPath(b), real));
 }
 
 /**
@@ -72,8 +74,11 @@ function inRepository(bounds: string[], dir: string): boolean {
 function boundsFor(cwd: string): string[] {
   const out = [cwd];
   const home = path.resolve(os.homedir());
-  for (let d = path.resolve(cwd); d !== home && path.dirname(d) !== d; d = path.dirname(d)) {
-    if (lstatSync(path.join(d, '.git'), { throwIfNoEntry: false })) out.push(d);
+  // Up from cwd as written and from where its links lead: /projects/ui can be /repo/packages/ui.
+  for (const start of new Set([path.resolve(cwd), canonicalPath(cwd)])) {
+    for (let d = start; d !== home && path.dirname(d) !== d; d = path.dirname(d)) {
+      if (lstatSync(path.join(d, '.git'), { throwIfNoEntry: false })) out.push(d);
+    }
   }
   return out;
 }
@@ -214,10 +219,20 @@ export function outsidePath(searchPath: string, cwd: string, win: boolean): stri
 }
 const outsidePaths = new Map<string, string>();
 
-function spawnArgs(cwd: string, args: string[], opts: GitOptions) {
+/**
+ * The environment every git command gets: PATH without the repository's folders, and no
+ * GIT_EXEC_PATH, which git searches ahead of PATH for its helpers.
+ */
+function gitEnv(cwd: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, ...SAFE_ENV };
+  for (const k of Object.keys(env)) if (k.toUpperCase() === 'GIT_EXEC_PATH') delete env[k];
   const pathKey = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
   env[pathKey] = outsidePath(env[pathKey] ?? '', cwd, process.platform === 'win32');
+  return env;
+}
+
+function spawnArgs(cwd: string, args: string[], opts: GitOptions) {
+  const env = gitEnv(cwd);
   const pre = [...HARDENING];
   if (opts.store) {
     const s = shadowGit(cwd);
@@ -449,7 +464,7 @@ function shadowGit(root: string): Shadow {
   if (known && known.dir === dir && existsSync(path.join(dir, 'HEAD'))) return known;
   const [format, objects] = git(root, ['rev-parse', '--show-object-format', '--git-path', 'objects']).split('\n').map((l) => l.trim());
   if (!existsSync(path.join(dir, 'HEAD'))) {
-    const env: NodeJS.ProcessEnv = { ...process.env, ...SAFE_ENV };
+    const env = gitEnv(root);
     for (const k of REDIRECTS) delete env[k];
     const args = [...HARDENING, 'init', '--bare', '--quiet', '--template=', ...(format && format !== 'sha1' ? [`--object-format=${format}`] : []), dir];
     const r = spawnSync(gitPath(root), args, { env, encoding: 'utf8', timeout: GIT_TIMEOUT_MS, killSignal: 'SIGKILL' });
@@ -492,15 +507,63 @@ function refreshShadow(root: string, s: Shadow): void {
   const from = git(root, ['rev-parse', ...COPIED.flatMap((p) => ['--git-path', p])]).split('\n').map((l) => l.trim());
   COPIED.forEach((name, i) => {
     const to = path.join(s.dir, name);
-    try {
-      mkdirSync(path.dirname(to), { recursive: true });
-      copyFileSync(path.resolve(root, from[i]!), to);
-    } catch {
-      rmSync(to, { force: true });
-    }
+    mkdirSync(path.dirname(to), { recursive: true });
+    const bytes = readMetadata(path.resolve(root, from[i]!));
+    // Git drops an attributes file of 100 MiB or more whole, goalposts' own line with it; a larger
+    // one of the repository's is left out instead.
+    if (name === 'info/attributes') replaceFile(to, Buffer.concat([bytes ?? Buffer.alloc(0), Buffer.from(OWN_ATTRIBUTES)]));
+    else if (bytes) replaceFile(to, bytes);
+    else rmSync(to, { force: true });
   });
-  mkdirSync(path.join(s.dir, 'info'), { recursive: true });
-  appendFileSync(path.join(s.dir, 'info', 'attributes'), OWN_ATTRIBUTES);
+}
+
+/** Above this, a file copied from the repository's git folder is left out. */
+const MAX_METADATA_BYTES = 32 * 1024 * 1024;
+
+/**
+ * A metadata file of the repository's, or null when it is missing, not a regular file or too
+ * large. Opened without blocking, so a FIFO there can't hold the hook before git's time limit applies.
+ */
+function readMetadata(file: string): Buffer | null {
+  let fd: number;
+  try {
+    fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+  } catch {
+    return null;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_METADATA_BYTES) return null;
+    const buf = Buffer.alloc(st.size);
+    let n = 0;
+    while (n < buf.length) {
+      const got = readSync(fd, buf, n, buf.length - n, n);
+      if (!got) break;
+      n += got;
+    }
+    return buf.subarray(0, n);
+  } catch {
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Puts a whole file in goalposts' git folder at once: another hook for the same repository may be
+ * reading it, and a copy half written, or one without goalposts' own attributes yet, would let the
+ * repository's .gitattributes through. Written fresh, so it is goalposts' to change whatever the
+ * mode of the file it came from.
+ */
+function replaceFile(to: string, bytes: Buffer): void {
+  const tmp = `${to}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    writeFileSync(tmp, bytes, { flag: 'wx', mode: 0o600 });
+    renameSync(tmp, to);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
 }
 
 /**
@@ -509,7 +572,8 @@ function refreshShadow(root: string, s: Shadow): void {
  * (`ident`, `working-tree-encoding`), or make a merge conflict, or run a driver, where git's own
  * text merge wouldn't (`merge`). Line endings (`text`, `eol`) are still converted as git would.
  */
-const OWN_ATTRIBUTES = '\n* -ident -working-tree-encoding merge=text\n';
+// `merge` set, not merge=text: a driver of that name in the user's config would win over git's own.
+const OWN_ATTRIBUTES = '\n* -ident -working-tree-encoding merge\n';
 
 const ownObjects = new Set<string>();
 const notOwnObjects = new Set<string>();
@@ -636,13 +700,14 @@ export interface SnapshotOptions {
 /** What the agent hooks pass for the session start and Stop snapshots. */
 export const SESSION_SNAPSHOT: SnapshotOptions = { session: true };
 
-const isProtectedByDefault = picomatch(DEFAULT_PROTECTED, { dot: true });
+const isProtectedByDefault = picomatch([...DEFAULT_PROTECTED, ...DEFAULT_PROTECTED.map(foldCase)], { dot: true });
 
 /** Ignored files a test, lint or type-check tool reads anyway. */
 export function readEvenIfIgnored(p: string): boolean {
-  // Folded, as the tools open them: an ignored `.claude/Settings.local.json` is the settings file on macOS.
+  // As written, and folded as the tools may open them: an ignored `.claude/Settings.local.json` is
+  // the settings file on macOS, and `Cargo.toml` is only that as written.
   const f = foldCase(p);
-  return /(^|\/)conftest\.py$/.test(f) || isConfigFile(f) || isProtectedByDefault(f);
+  return /(^|\/)conftest\.py$/.test(f) || isConfigFile(p) || isConfigFile(f) || isProtectedByDefault(p) || isProtectedByDefault(f);
 }
 
 interface IndexEntry {
@@ -667,13 +732,54 @@ function listIndex(root: string, opts: GitOptions): IndexEntry[] | null {
 }
 
 /** 'file' for anything but a folder (symlinks included), 'dir', or null when nothing is there. */
-const onDisk = (root: string, p: string): 'file' | 'dir' | null => {
-  try {
-    return lstatSync(path.join(root, p)).isDirectory() ? 'dir' : 'file';
-  } catch {
-    return null;
+const GONE = new Set(['ENOENT', 'ENOTDIR']);
+
+/**
+ * What is at a path in the working tree, as git sees it: null when nothing is, 'beyond-link' when a
+ * folder on the way is a symbolic link, which git doesn't follow, so the path counts as gone. Any
+ * other error is thrown: git skips a file it can't look at and keeps its old entry, so `chmod 000`
+ * on the folder of an edited test would leave the edit out. `folders` caches the folders on the way.
+ */
+function onDisk(root: string, p: string, folders = new Map<string, 'dir' | 'link' | null>()): 'file' | 'dir' | 'beyond-link' | null {
+  const parts = p.split('/');
+  for (let i = 1; i < parts.length; i++) {
+    const dir = parts.slice(0, i).join('/');
+    let kind = folders.get(dir);
+    if (kind === undefined) {
+      const st = lstatOrNull(root, dir);
+      kind = !st ? null : st.isSymbolicLink() ? 'link' : st.isDirectory() ? 'dir' : null;
+      folders.set(dir, kind);
+    }
+    if (kind === null) return null;
+    if (kind === 'link') return 'beyond-link';
   }
-};
+  const st = lstatOrNull(root, p);
+  return !st ? null : st.isDirectory() ? 'dir' : 'file';
+}
+
+function lstatOrNull(root: string, p: string) {
+  try {
+    return lstatSync(path.join(root, p));
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code ?? '';
+    if (GONE.has(code)) return null;
+    throw new GitError(`can't read ${p} in the working tree (${code || (e as Error).message})`);
+  }
+}
+
+/** Throws unless a file in the working tree can be opened for reading. */
+function assertReadable(root: string, p: string): void {
+  let fd: number;
+  try {
+    fd = openSync(path.join(root, p), fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0));
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code ?? '';
+    // Gone since, or a link, which git reads as one and never through.
+    if (GONE.has(code) || code === 'ELOOP') return;
+    throw new GitError(`can't read ${p} in the working tree (${code || (e as Error).message})`);
+  }
+  closeSync(fd);
+}
 
 const nul = (paths: string[]) => paths.map((p) => `${p}\0`).join('');
 
@@ -729,7 +835,8 @@ export function snapshotWorktree(root: string, opts: SnapshotOptions = {}): stri
     // A sparse checkout leaves files outside its patterns off the disk, marked skip-worktree in the
     // repository's index. Outside a session those entries are taken from there, or they would read
     // as deleted from HEAD; the repository's index is the agent's to edit, so a session leaves them out.
-    const away = !opts.session && s.sparseCheckout ? tracked.filter((e) => e.stage === '0' && e.tag.toUpperCase() === 'S' && !onDisk(root, e.path)) : [];
+    const folders = new Map<string, 'dir' | 'link' | null>();
+    const away = !opts.session && s.sparseCheckout ? tracked.filter((e) => e.stage === '0' && e.tag.toUpperCase() === 'S' && !onDisk(root, e.path, folders)) : [];
     if (away.length) {
       git(root, ['update-index', '-z', '--index-info'], { ...at, input: away.map((e) => `${e.mode} ${e.id}\t${e.path}\0`).join('') });
       git(root, ['update-index', '-z', '--skip-worktree', '--stdin'], { ...at, input: nul(away.map((e) => e.path)) });
@@ -739,7 +846,15 @@ export function snapshotWorktree(root: string, opts: SnapshotOptions = {}): stri
     // path that is now a folder is left to `add -A`, which skips the ignored files inside it.
     // A file goalposts' index holds, or the repository tracks, that git can't read is an error: left
     // out, it would keep its old entry and read as unchanged (`chmod 000` on an edited test).
-    const toForce = [...trackedPaths].filter((p) => !ownPaths.has(p) && onDisk(root, p) === 'file');
+    // Every path either index holds is looked at first, since `add -u` passes over one it can't
+    // look at. A file only goalposts' index held, untracked at the last snapshot, is added below
+    // with errors ignored, as new files are, so that one has to open as well, or it would read as deleted.
+    const toForce: string[] = [];
+    for (const p of trackedPaths) {
+      const kind = onDisk(root, p, folders);
+      if (!ownPaths.has(p) && kind === 'file') toForce.push(p);
+    }
+    for (const p of untracked) if (onDisk(root, p, folders) === 'file') assertReadable(root, p);
     git(root, ['add', '-u'], at);
     if (toForce.length) git(root, ['add', '--force', '--pathspec-from-file=-', '--pathspec-file-nul'], { ...at, input: toForce.join('\0') });
     // New files: one git can't read is left out, as a file not there yet.
