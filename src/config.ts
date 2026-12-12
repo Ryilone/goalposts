@@ -48,10 +48,11 @@ export function foldCase(p: string): string {
 }
 
 /** Every file lefthook reads its config from, at the root or in .config/, its local overrides included. */
-const LEFTHOOK_GLOBS = ['?(.)lefthook?(-local).@(yml|yaml|toml|json|jsonc)', '.config/?(.)lefthook?(-local).@(yml|yaml|toml|json|jsonc)'];
+const LEFTHOOK_GLOBS = ['?(.)lefthook?(-local).@(yml|yaml|toml|json|jsonc)', '.config/lefthook?(-local).@(yml|yaml|toml|json|jsonc)'];
 
 export function isLefthookConfig(p: string): boolean {
-  return /^(\.config\/)?\.?lefthook(-local)?\.(ya?ml|toml|jsonc?)$/.test(foldCase(p));
+  // Lefthook's names: lefthook, .lefthook and .config/lefthook, each with a -local twin.
+  return /^(?:\.?lefthook|\.config\/lefthook)(?:-local)?\.(?:ya?ml|toml|jsonc?)$/.test(foldCase(p));
 }
 
 export const DEFAULT_PROTECTED = [
@@ -175,8 +176,9 @@ export class Matchers {
     if (/\.snap$/.test(p) || p.includes('/__snapshots__/')) return 'snapshot';
     if (p.startsWith('.github/workflows/') || p === '.gitlab-ci.yml' || p.startsWith('.circleci/')) return 'ci';
     const folded = foldCase(p);
-    // A nested .codex folder counts only for the two files Codex reads from it: a test kept in one is still a test.
-    const nestedCodex = /\/\.codex\/(?:hooks\.json|config\.toml)$/.test(folded);
+    // Codex reads more than its hooks and config from a nested .codex folder (rules, for one), so all
+    // of it is guarded, except a file the test globs match: a test kept there is still a test.
+    const nestedCodex = /\/\.codex\/(?:hooks\.json|config\.toml)$/.test(folded) || (folded.includes('/.codex/') && !this.isTest(p));
     if (folded.startsWith('.husky/') || folded.startsWith('.claude/') || folded.startsWith('.cursor/') || folded.startsWith('.codex/') || nestedCodex || isLefthookConfig(p) || foldCase(base) === '.pre-commit-config.yaml' || base === CONFIG_FILE || base === SHARED_ACCEPT_FILE) return 'guard';
     if (isConfigFile(p)) return 'config';
     if (this.isTest(p)) return 'test';

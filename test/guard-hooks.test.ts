@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { defaultConfig, Matchers } from '../src/config.js';
 import { readEvenIfIgnored } from '../src/git.js';
 import { callHook } from '../src/hooks/index.js';
 import { runInit } from '../src/init.js';
@@ -321,6 +322,13 @@ describe('hook files as each agent reads them', () => {
     expect([...new Set((await guard(r)).map(([sev, m]) => `${sev} ${m}`))]).toEqual(['error Removed the goalposts hook from packages/api/.codex/hooks.json.']);
   });
 
+  it('guards the rest of a nested .codex folder', () => {
+    const m = new Matchers(defaultConfig());
+    expect(m.kind('packages/app/.codex/rules/default.rules')).toBe('guard');
+    expect(m.kind('packages/app/.codex/config.toml')).toBe('guard');
+    expect(m.kind('packages/app/.codex/skills/tool.test.ts')).toBe('test');
+  });
+
   it('still checks a test kept in a nested .codex folder as a test', async () => {
     const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
     const r = repo({ 'packages/app/.codex/skills/tool.test.ts': TEST });
@@ -349,9 +357,9 @@ describe('hook files as each agent reads them', () => {
     r.write({ 'lefthook-local.yml': 'pre-commit:\n  skip: true\n', 'lefthook.yml': `${lefthook}pre-push:\n  only:\n    - ref: none\n`, '.config/lefthook.toml': '', '.lefthook.json': '{}\n' });
     expect(await guard(r)).toEqual([
       ['error', 'Removed checks from git hook config .config/lefthook.toml: npm run lint.'],
-      ['error', 'Added .lefthook.json next to lefthook.yml, .config/lefthook.toml. Lefthook reads only one main config, so the git hooks in the other may stop running.'],
       ['error', 'Added lefthook-local.yml, which overrides the git hooks in the shared lefthook config and can skip or replace its checks.'],
       ['error', 'Added pre-push.only: [{"ref":"none"}] to lefthook.yml, which can turn its git hooks off.'],
+      ['error', 'lefthook.yml, .lefthook.json and .config/lefthook.toml are all lefthook configs now. Lefthook reads only lefthook.yml, so the git hooks in the others stop running.'],
     ]);
     // A new config that turns nothing off, with none before it, is still on the protected list.
     const fresh = repo({ 'a.ts': 'x\n' }).write({ '.lefthook.json': '{}\n' });
@@ -364,7 +372,7 @@ describe('hook files as each agent reads them', () => {
     const r = repo({ 'lefthook.yml': lefthook });
     // only: false never matches, so lefthook skips; a command named only is just a command; only: true changes nothing.
     r.write({ 'lefthook.yml': `pre-commit:\n  commands:\n    test:\n      run: npm test\n      only: false\n    only:\n      run: npm run lint\n  only: true\n` });
-    expect(await guard(r)).toEqual([['error', 'Added pre-commit.commands.test.only: false to lefthook.yml, which can turn its git hooks off.']]);
+    expect(await guard(r)).toEqual([['error', 'Added pre-commit.commands.test["npm test"].only: false to lefthook.yml, which can turn its git hooks off.']]);
   });
 
   it('resolves YAML merge keys, as lefthook does', async () => {
@@ -377,7 +385,7 @@ describe('hook files as each agent reads them', () => {
   it('finds a second main lefthook config in any letter case', async () => {
     const r = repo({ '.config/Lefthook.toml': '[pre-commit.commands.lint]\nrun = "npm run lint"\n' });
     r.write({ 'LEFTHOOK.yml': 'pre-commit:\n  commands:\n    noop:\n      run: "true"\n' });
-    expect(await guard(r)).toEqual([['error', 'Added LEFTHOOK.yml next to .config/Lefthook.toml. Lefthook reads only one main config, so the git hooks in the other may stop running.']]);
+    expect(await guard(r)).toEqual([['error', 'LEFTHOOK.yml and .config/Lefthook.toml are both lefthook configs now. Lefthook reads only LEFTHOOK.yml, so the git hooks in the other stop running.']]);
   });
 
   it('reports a lefthook config that can no longer be read, rather than failing on it', async () => {
@@ -388,5 +396,44 @@ describe('hook files as each agent reads them', () => {
       ['error', 'Removed checks from git hook config lefthook.yml: npm test.'],
       ['error', "lefthook.yml can no longer be read, so lefthook may not run its git hooks and goalposts can't check them."],
     ]);
+  });
+
+  it('reads lefthook JSON as strictly as lefthook does, and counts a binary config as unreadable', async () => {
+    const json = '{ "pre-commit": { "commands": { "test": { "run": "npm test" } } } }\n';
+    const unreadable = "lefthook.json can no longer be read, so lefthook may not run its git hooks and goalposts can't check them.";
+    // Trailing text: a lenient parse recovers every command, lefthook refuses the file.
+    const r = repo({ 'lefthook.json': json }).write({ 'lefthook.json': `${json}garbage\n` });
+    expect((await guard(r)).map(([, m]) => m)).toContain(unreadable);
+    r.write({ 'lefthook.json': 'PNG\0\0\0' });
+    expect((await guard(r)).map(([, m]) => m)).toContain(unreadable);
+  });
+
+  it('follows a skip when the jobs are reordered under it', async () => {
+    const yml = (a: string, b: string) => `pre-commit:\n  jobs:\n    - ${a}\n    - ${b}\n`;
+    const docs = 'run: npm run docs\n      skip: true';
+    const r = repo({ 'lefthook.yml': yml(docs, 'run: npm test') });
+    // The skip stays first; the job it now switches off is the tests.
+    r.write({ 'lefthook.yml': yml('run: npm test\n      skip: true', 'run: npm run docs') });
+    expect(await guard(r)).toEqual([['error', 'Added pre-commit.jobs["npm test"].skip: true to lefthook.yml, which can turn its git hooks off.']]);
+  });
+
+  it("reads no switches in lefthook's own settings", async () => {
+    const r = repo({ 'lefthook.yml': 'pre-commit:\n  commands:\n    test:\n      run: npm test\n' });
+    r.write({ 'lefthook.yml': 'templates:\n  only: docs\npre-commit:\n  commands:\n    test:\n      run: npm test\n' });
+    expect(await guard(r)).toEqual([]);
+  });
+
+  it('finds the main configs lefthook would choose between, in a folder of any letter case', async () => {
+    const lint = '[pre-commit.commands.lint]\nrun = "npm run lint"\n';
+    // .Config/Lefthook.toml is .config/lefthook.toml on macOS and Windows.
+    const r = repo({ '.Config/Lefthook.toml': lint }).write({ 'lefthook.yml': 'pre-commit:\n  commands: {}\n' });
+    expect((await guard(r)).map(([, m]) => m)).toContain('lefthook.yml and .Config/Lefthook.toml are both lefthook configs now. Lefthook reads only lefthook.yml, so the git hooks in the other stop running.');
+    // A rename leaves one.
+    const moved = repo({ 'lefthook.yml': 'pre-commit:\n  commands:\n    test:\n      run: npm test\n' });
+    moved.write({ 'lefthook.yml': null, 'lefthook.yaml': 'pre-commit:\n  commands:\n    test:\n      run: npm test\n' });
+    expect((await guard(moved)).filter(([, m]) => m.includes('lefthook configs now'))).toEqual([]);
+    // Two added where there were none.
+    const two = repo({ 'a.ts': '1\n' }).write({ 'lefthook.yml': 'pre-commit:\n  commands: {}\n', '.lefthook.toml': lint });
+    expect((await guard(two)).map(([, m]) => m)).toContain('lefthook.yml and .lefthook.toml are both lefthook configs now. Lefthook reads only lefthook.yml, so the git hooks in the other stop running.');
   });
 });

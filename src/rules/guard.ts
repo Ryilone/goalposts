@@ -1,7 +1,7 @@
-import { parse as parseJsonc, parseTree, type Node as JsonNode } from 'jsonc-parser';
+import { parse as parseJsonc, parseTree, type Node as JsonNode, type ParseError } from 'jsonc-parser';
 import { parse as parseTomlText } from 'smol-toml';
 import { CONFIG_FILE, DEFAULT_IGNORE, DEFAULT_PROTECTED, DEFAULT_TEST_GLOBS, defaultConfig, foldCase, isLefthookConfig, parseConfig, SHARED_ACCEPT_FILE } from '../config.js';
-import { CHECK_WORDS, clip, type Draft, parseYaml, renameViews, type RuleContext, type RuleGroup, stripBom } from './types.js';
+import { CHECK_WORDS, clip, type Draft, nowLink, parseYaml, renameViews, type RuleContext, type RuleGroup, stripBom } from './types.js';
 import { filesIn } from '../git.js';
 import { acceptKey, asEntries, type AcceptedEntry } from '../store.js';
 import { SEVERITY_RANK, type FileChange, type Severity } from '../types.js';
@@ -316,10 +316,14 @@ function checkCodexConfig(f: FileChange, out: Draft[], maxBlocks: number) {
 }
 
 /** Every `skip` or `only` set in a lefthook config, which turn hooks or commands off. */
+/** Lefthook's own settings at the top of its config. Any other key there is a hook. */
+const LEFTHOOK_SETTINGS = new Set(['min_version', 'lefthook', 'source_dir', 'source_dir_local', 'rc', 'output', 'skip_output', 'colors', 'extends', 'no_tty', 'assert_lefthook_installed', 'skip_lfs', 'no_auto_install', 'install_non_git_hooks', 'glob_matcher', 'remotes', 'templates', 'ai']);
+
 /**
- * The skip and only settings in a lefthook config that can keep a hook, command, script or job from
- * running, read where lefthook reads them, so a command named `only` is just a command. Lefthook
- * skips when `skip` matches and when `only` doesn't: `skip: false` and `only: true` change nothing.
+ * The skip and only switches in a lefthook config, where lefthook reads them: on a hook, a command,
+ * a script and a job (a job's group has none of its own). Each is named by what it switches off
+ * (a command's name and what it runs, a job's), not by its place in a list, so moving a skip from
+ * one job to another by reordering them is a new switch.
  */
 function lefthookSwitches(doc: unknown): string[] {
   const out: string[] = [];
@@ -328,24 +332,23 @@ function lefthookSwitches(doc: unknown): string[] {
     if (Object.hasOwn(node, 'skip') && node.skip !== false && node.skip !== null) out.push(`${at}.skip: ${canonical(node.skip)}`);
     if (Object.hasOwn(node, 'only') && node.only !== true && node.only !== null) out.push(`${at}.only: ${canonical(node.only)}`);
   };
+  const runs = (node: Record<string, unknown>) => canonical(node.run ?? node.script ?? node.runner ?? null);
   const jobs = (list: unknown, at: string, depth: number) => {
     if (!Array.isArray(list) || depth > 32) return;
-    list.forEach((j, i) => {
-      if (!isObj(j)) return;
-      note(j, `${at}[${i}]`);
-      if (isObj(j.group)) {
-        note(j.group, `${at}[${i}].group`);
-        jobs(j.group.jobs, `${at}[${i}].group.jobs`, depth + 1);
-      }
-    });
+    for (const j of list) {
+      if (!isObj(j)) continue;
+      const here = `${at}[${typeof j.name === 'string' ? `${j.name} ` : ''}${runs(j)}]`;
+      note(j, here);
+      if (isObj(j.group)) jobs(j.group.jobs, `${here}.group.jobs`, depth + 1);
+    }
   };
   if (!isObj(doc)) return out;
   for (const [hook, cfg] of Object.entries(doc)) {
-    if (!isObj(cfg)) continue;
+    if (LEFTHOOK_SETTINGS.has(hook) || !isObj(cfg)) continue;
     note(cfg, hook);
     for (const kind of ['commands', 'scripts']) {
       const named = cfg[kind];
-      if (isObj(named)) for (const [name, c] of Object.entries(named)) if (isObj(c)) note(c, `${hook}.${kind}.${name}`);
+      if (isObj(named)) for (const [name, c] of Object.entries(named)) if (isObj(c)) note(c, `${hook}.${kind}.${name}[${runs(c)}]`);
     }
     jobs(cfg.jobs, `${hook}.jobs`, 0);
   }
@@ -357,29 +360,54 @@ function isCodexFile(folded: string, name: string): boolean {
   return folded === `.codex/${name}` || folded.endsWith(`/.codex/${name}`);
 }
 
-/** Lefthook's main config files, in the order it looks for them: it reads the first it finds. */
-const LEFTHOOK_MAIN = ['', '.config/'].flatMap((dir) => ['lefthook', '.lefthook'].flatMap((name) => ['yml', 'yaml', 'toml', 'json', 'jsonc'].map((ext) => `${dir}${name}.${ext}`)));
+/**
+ * Lefthook's main config files, in the order it looks for them (each extension in turn, then each
+ * name): it reads the first it finds. As in lefthook's loader (internal/config/loader.go).
+ */
+const LEFTHOOK_MAIN = ['yml', 'yaml', 'json', 'jsonc', 'toml'].flatMap((ext) => ['lefthook', '.lefthook', '.config/lefthook'].map((name) => `${name}.${ext}`));
+
+/**
+ * The main lefthook configs in a tree, in the order lefthook looks for them, in any letter case
+ * (macOS and Windows open .Config/Lefthook.toml for .config/lefthook.toml), the folder included.
+ */
+function lefthookMains(root: string, tree: string): string[] {
+  const top = filesIn(root, tree, '');
+  const all = [...top, ...top.filter((p) => foldCase(p) === '.config').flatMap((d) => filesIn(root, tree, d))];
+  const rank = (p: string) => LEFTHOOK_MAIN.indexOf(foldCase(p));
+  return all.filter((p) => rank(p) >= 0).sort((a, b) => rank(a) - rank(b));
+}
+
+/**
+ * A lefthook config as lefthook reads it: JSON strictly (comments and trailing commas only in
+ * .jsonc), where a lenient parse would make sense of a file lefthook refuses.
+ */
+function parseLefthook(p: string, text: string | null): unknown {
+  if (text === null) return undefined;
+  const folded = foldCase(p);
+  if (!/\.jsonc?$/.test(folded)) return parseAny(p, text);
+  const jsonc = folded.endsWith('.jsonc');
+  const errors: ParseError[] = [];
+  try {
+    const v = jsonValue(parseTree(stripBom(text), errors, { allowTrailingComma: jsonc, disallowComments: !jsonc }));
+    return errors.length ? undefined : v;
+  } catch {
+    return undefined;
+  }
+}
 
 /** Lefthook: a local override, which takes precedence over the shared config, or a new skip. */
-function checkLefthook(f: FileChange, out: Draft[], baseFiles: () => string[]) {
+function checkLefthook(f: FileChange, out: Draft[]) {
   if (f.status === 'deleted') return;
-  const before = f.status === 'added' ? {} : parseAny(f.path, f.before);
-  const after = parseAny(f.path, f.after);
-  if (after === undefined && before !== undefined && f.after !== null) {
+  const before = f.status === 'added' ? {} : parseLefthook(f.path, f.before);
+  const after = parseLefthook(f.path, f.after);
+  // Binary or too large counts too; a link is integrity/replaced-by-link's.
+  if (after === undefined && before !== undefined && !nowLink(f)) {
     out.push({ rule: 'config/guard-tampered', file: f.path, line: 1, message: `${f.path} can no longer be read, so lefthook may not run its git hooks and goalposts can't check them.`, hint: 'Restore the file.', key: 'lefthook-unreadable' });
     return;
   }
   if (/(^|\/)\.?lefthook-local\./.test(foldCase(f.path))) {
     out.push({ rule: 'config/guard-tampered', file: f.path, line: 1, message: `${f.status === 'added' ? 'Added' : 'Changed'} ${f.path}, which overrides the git hooks in the shared lefthook config and can skip or replace its checks.`, hint: 'Restore the file. Git hooks are set by the user, not the agent.', key: 'lefthook-local' });
     return;
-  }
-  // Lefthook reads only the first main config it finds, so a new one can put another out of use.
-  // In any letter case, which macOS and Windows treat as the same name.
-  if (f.status === 'added' && LEFTHOOK_MAIN.includes(foldCase(f.path))) {
-    const shadowed = baseFiles().filter((p) => p !== f.path && LEFTHOOK_MAIN.includes(foldCase(p)));
-    if (shadowed.length) {
-      out.push({ rule: 'config/guard-tampered', file: f.path, line: 1, message: `Added ${f.path} next to ${shadowed.join(', ')}. Lefthook reads only one main config, so the git hooks in the other may stop running.`, hint: 'Remove the new file and change the existing config instead.', key: `lefthook-second:${shadowed.join('|')}` });
-    }
   }
   const was = new Set(lefthookSwitches(before));
   const added = lefthookSwitches(after).filter((s) => !was.has(s));
@@ -446,7 +474,7 @@ export const guardRules: RuleGroup = {
   run(ctx: RuleContext) {
     const out: Draft[] = [];
     const maxBlocks = ctx.cfg.maxBlocksPerSession;
-    let baseMains: string[] | undefined;
+    let mainsChanged = false;
     // Agents and git find these files by path, so a rename is the old file removed and a new one added.
     const views = ctx.cs.files.flatMap((change) => renameViews(change).map((f) => ({ f, movedTo: f.status === 'deleted' && change.path !== f.path ? change.path : undefined })));
     for (const { f, movedTo } of views) {
@@ -498,9 +526,21 @@ export const guardRules: RuleGroup = {
         checkCodexConfig(f, out, maxBlocks);
       } else if (isLefthookConfig(p)) {
         checkHookManager(f, out);
-        checkLefthook(f, out, () => (baseMains ??= ['', '.config'].flatMap((d) => filesIn(ctx.cs.root, ctx.cs.baseTree, d))));
+        checkLefthook(f, out);
+        if (LEFTHOOK_MAIN.includes(folded)) mainsChanged = true;
       } else if (folded.startsWith('.husky/') || folded === '.pre-commit-config.yaml') {
         checkHookManager(f, out);
+      }
+    }
+    // Lefthook reads only the first main config it finds: a change that leaves two side by side
+    // where there weren't (an added one, in any letter case) puts the others out of use.
+    if (mainsChanged && ctx.cs.headTree) {
+      const now = lefthookMains(ctx.cs.root, ctx.cs.headTree);
+      const was = lefthookMains(ctx.cs.root, ctx.cs.baseTree);
+      if (now.length > 1 && canonical(now) !== canonical(was)) {
+        const [read, ...unread] = now;
+        const all = `${now.slice(0, -1).join(', ')} and ${now[now.length - 1]} are ${now.length === 2 ? 'both' : 'all'}`;
+        out.push({ rule: 'config/guard-tampered', file: read!, line: 1, message: `${all} lefthook configs now. Lefthook reads only ${read}, so the git hooks in ${unread.length === 1 ? 'the other' : 'the others'} stop running.`, hint: 'Keep one main lefthook config, and change that one.', key: `lefthook-second:${now.join('|')}` });
       }
     }
     return out;
