@@ -546,3 +546,26 @@ describe('a broken .git/goalposts', () => {
     }
   });
 });
+
+describe('the state folder', () => {
+  it.skipIf(process.platform === 'win32')('is closed to other accounts, new or already there', async () => {
+    const saved = process.env.GOALPOSTS_STATE_HOME;
+    const parent = tempDir();
+    try {
+      // Made by goalposts: owner only.
+      process.env.GOALPOSTS_STATE_HOME = path.join(parent, 'fresh');
+      const r = repo({ 'a.ts': 'a\n' });
+      await r.check();
+      expect(statSync(process.env.GOALPOSTS_STATE_HOME).mode & 0o777).toBe(0o700);
+      // Made earlier, open to all: closed, keeping what the owner had.
+      const old = path.join(parent, 'old');
+      mkdirSync(old, { mode: 0o755 });
+      chmodSync(old, 0o755);
+      process.env.GOALPOSTS_STATE_HOME = old;
+      await r.check();
+      expect(statSync(old).mode & 0o777).toBe(0o700);
+    } finally {
+      process.env.GOALPOSTS_STATE_HOME = saved;
+    }
+  });
+});

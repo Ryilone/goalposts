@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { appendFileSync, closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync, type BigIntStats } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync, type BigIntStats } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SHARED_ACCEPT_FILE } from './config.js';
@@ -39,10 +39,35 @@ export function stateHome(): string {
  * hooks run outside the sandbox and can. Without the sandbox this is only out of the way, not out
  * of reach.
  */
+let privateHome: string | undefined;
+
+/**
+ * The state folder, made if it is missing and closed to everyone but its owner. It holds snapshots of
+ * whole working trees, ignored .env files included, in a git store whose objects git makes readable
+ * by anyone who can reach them, so the folder above them is what keeps other accounts out. Only the
+ * group and other bits are cleared: a folder the owner can't write stays that way.
+ */
+export function privateStateHome(): string {
+  const home = stateHome();
+  if (privateHome === home) return home;
+  try {
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') {
+      const st = lstatSync(home);
+      if (st.isDirectory() && st.mode & 0o077 && st.uid === process.getuid?.()) chmodSync(home, st.mode & 0o700);
+    }
+    privateHome = home;
+  } catch (e) {
+    // A sandboxed shell can't write here. Reading still works, and a write says why it failed.
+    if (!isReadOnlyError(e)) throw e;
+  }
+  return home;
+}
+
 export function trustedDir(root: string): string {
   // Keyed on the working copy's real path, not on anything inside .git that the agent could redirect.
   const key = canonicalPath(root);
-  const dir = path.join(stateHome(), createHash('sha1').update(key).digest('hex').slice(0, 16));
+  const dir = path.join(privateStateHome(), createHash('sha1').update(key).digest('hex').slice(0, 16));
   try {
     mkdirSync(dir, { recursive: true });
     const label = path.join(dir, 'repository.txt');
@@ -388,7 +413,7 @@ export function loadSession(root: string, id: string): Session | null {
  */
 function sessionRootFile(agent: string, id: string, hostDir: string): string {
   const key = createHash('sha1').update(`${agent}\0${id}\0${path.resolve(hostDir)}`).digest('hex').slice(0, 24);
-  return path.join(stateHome(), 'session-roots', `${key}.json`);
+  return path.join(privateStateHome(), 'session-roots', `${key}.json`);
 }
 
 export function recordSessionRoot(agent: string, id: string, hostDir: string, root: string): void {

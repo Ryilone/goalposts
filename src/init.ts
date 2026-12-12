@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { CONFIG_FILE } from './config.js';
 import { hooksFolder } from './git.js';
-import { isWithin, stateHome, writeInside } from './store.js';
+import { isWithin, privateStateHome, stateHome, writeInside } from './store.js';
 import { VERSION } from './version.js';
 
 export interface InitOptions {
@@ -198,7 +198,7 @@ export function pinRuntime(packageRoot: string = runningPackage(), repoRoot?: st
   const version = String(pkg.version);
   if (!VERSION_NAME.test(version)) throw new Error(`unexpected version "${version}" in ${path.join(src, 'package.json')}`);
   if (!existsSync(path.join(src, 'dist', 'cli.js'))) throw new Error(`there is no dist/cli.js in ${src} to pin. Build goalposts first (npm run build), or pass --command.`);
-  const runtime = path.join(stateHome(), 'runtime');
+  const runtime = path.join(privateStateHome(), 'runtime');
   const dir = path.join(runtime, version);
   const cliIn = (d: string) => path.join(d, ...RUNTIME_CLI);
   if (existsSync(cliIn(dir))) return { cli: cliIn(dir), dir, created: false };
