@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { readEvenIfIgnored } from '../src/git.js';
 import { callHook } from '../src/hooks/index.js';
 import { runInit } from '../src/init.js';
-import { only, repo, type Repo } from './helpers.js';
+import { only, repo, rules, type Repo } from './helpers.js';
 
 const CMD = 'npx --no-install goalposts';
 
@@ -302,6 +302,16 @@ describe('hook files as each agent reads them', () => {
     ]);
   });
 
+  it('judges a repaired hooks file against nothing, not against what a lenient parse made of it', async () => {
+    // Broken, so Claude Code ignored it; the closing brace makes the switch take effect.
+    const r = repo({ 'a.ts': 'a\n', '.claude/settings.json': '{ "disableAllHooks": true\n' });
+    r.write({ '.claude/settings.json': json({ disableAllHooks: true }) });
+    expect(await guard(r)).toEqual([['error', 'Set disableAllHooks in .claude/settings.json, which turns off every hook including goalposts.']]);
+    // Broken before and after: checked without an error.
+    r.write({ '.claude/settings.json': '{ "disableAllHooks": true,\n' });
+    await expect(guard(r)).resolves.toBeDefined();
+  });
+
   it('guards the .codex folders below the root, which Codex reads when started there', async () => {
     const r = installed();
     const codex = readFileSync(path.join(r.root, '.codex/hooks.json'), 'utf8');
@@ -309,6 +319,13 @@ describe('hook files as each agent reads them', () => {
     r.write({ 'packages/api/.codex/hooks.json': json({ hooks: {} }) });
     // One message per hook removed.
     expect([...new Set((await guard(r)).map(([sev, m]) => `${sev} ${m}`))]).toEqual(['error Removed the goalposts hook from packages/api/.codex/hooks.json.']);
+  });
+
+  it('still checks a test kept in a nested .codex folder as a test', async () => {
+    const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
+    const r = repo({ 'packages/app/.codex/skills/tool.test.ts': TEST });
+    r.write({ 'packages/app/.codex/skills/tool.test.ts': TEST.replace("it('works'", "it.skip('works'") });
+    expect(rules(await r.check())).toContain('tests/skipped-test');
   });
 
   it("counts a hook moved into the shape its agent doesn't run as removed", async () => {

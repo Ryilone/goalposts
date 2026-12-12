@@ -49,6 +49,13 @@ describe("diffs ignore the repository's attributes", () => {
     expect(rules((await runChecks(cs)).report)).toContain('suppress/type-check');
   });
 
+  it("isn't turned back on by a macro the repository names after an attribute goalposts sets", () => {
+    // Setting merge would expand this macro, putting ident (and a filter) back on every file.
+    const r = repo({ '.gitattributes': '[attr]merge ident filter=lfs\n', 'a.txt': '1\n' });
+    r.write({ 'a.txt': '$Id: the agent wrote this $\n' });
+    expect(readBlob(r.root, snapshotWorktree(r.root, SESSION_SNAPSHOT), 'a.txt').text).toBe('$Id: the agent wrote this $\n');
+  });
+
   it('still takes a file with NUL bytes as binary', () => {
     const r = repo({ 'logo.png': 'PNG\0\0\0' }).write({ 'logo.png': 'PNG\0\0\x01' });
     const { cs } = resolveSelection(r.root, {});

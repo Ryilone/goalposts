@@ -38,13 +38,13 @@ describe('an accept covers the finding it was made for, and no other', () => {
     expect((await r.check({ accepted: [{ ...old, id: f!.id }] })).findings[0]!.accepted).toBeUndefined();
   });
 
-  it('matches an old accept of a whole-file finding by the id it had then', async () => {
-    // Whole-file ids now fold in the file's versions; an accept goalposts 0.2 made still counts.
+  it('drops an old accept of a whole-file finding, which named no version of the file', async () => {
+    // Made by goalposts 0.2 for some change to the config: it would cover every later one too.
     const r = repo({ 'goalposts.config.json': '{ "blockOn": "error" }\n' });
-    r.write({ 'goalposts.config.json': '{ "blockOn": "error", "maxBlocksPerSession": 4 }\n' });
+    r.write({ 'goalposts.config.json': '{ "blockOn": "error", "rules": { "tests/*": "off" } }\n' });
     const f = (await r.check()).findings.find((x) => x.rule === 'config/guard-tampered')!;
     const old = { id: legacyFindingId(f.rule, f.file, 'config'), reason: 'x', at, rule: f.rule, file: f.file, message: f.message };
-    expect((await r.check({ accepted: [old] })).findings.find((x) => x.rule === 'config/guard-tampered')!.accepted).toBeDefined();
+    expect((await r.check({ accepted: [old] })).findings.find((x) => x.rule === 'config/guard-tampered')!.accepted).toBeUndefined();
   });
 
   it('gives two findings whose fields could run together different digests', () => {

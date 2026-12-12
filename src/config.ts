@@ -175,7 +175,9 @@ export class Matchers {
     if (/\.snap$/.test(p) || p.includes('/__snapshots__/')) return 'snapshot';
     if (p.startsWith('.github/workflows/') || p === '.gitlab-ci.yml' || p.startsWith('.circleci/')) return 'ci';
     const folded = foldCase(p);
-    if (folded.startsWith('.husky/') || folded.startsWith('.claude/') || folded.startsWith('.cursor/') || folded.startsWith('.codex/') || folded.includes('/.codex/') || isLefthookConfig(p) || foldCase(base) === '.pre-commit-config.yaml' || base === CONFIG_FILE || base === SHARED_ACCEPT_FILE) return 'guard';
+    // A nested .codex folder counts only for the two files Codex reads from it: a test kept in one is still a test.
+    const nestedCodex = /\/\.codex\/(?:hooks\.json|config\.toml)$/.test(folded);
+    if (folded.startsWith('.husky/') || folded.startsWith('.claude/') || folded.startsWith('.cursor/') || folded.startsWith('.codex/') || nestedCodex || isLefthookConfig(p) || foldCase(base) === '.pre-commit-config.yaml' || base === CONFIG_FILE || base === SHARED_ACCEPT_FILE) return 'guard';
     if (isConfigFile(p)) return 'config';
     if (this.isTest(p)) return 'test';
     if (/\.(md|mdx|txt|rst)$/i.test(p)) return 'docs';

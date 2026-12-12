@@ -131,7 +131,7 @@ const sameFile = (a: FileId, b: FileId) => a.dev === b.dev && a.ino === b.ino;
  * Only for the few files that have to be in the repository (init's files, the shared accept file)
  * or where the user said (--out). Outputs go to the state folder, which the agent can't write.
  */
-export function writeInside(base: string, rel: string, content: string, opts: { mode?: number; baseId?: FileId; append?: boolean } = {}): void {
+export function writeInside(base: string, rel: string, content: string, opts: { mode?: number; baseId?: FileId; append?: boolean; retried?: boolean } = {}): void {
   const parts = rel.split(/[\\/]+/).filter((p) => p && p !== '.');
   const shown = parts.join('/');
   if (!parts.length || parts.includes('..')) throw new UnsafePathError(`refusing to write ${rel}: not a path inside ${base}`);
@@ -155,6 +155,8 @@ export function writeInside(base: string, rel: string, content: string, opts: { 
     if (st.isSymbolicLink()) throw linkAt(at);
     if (st.isDirectory() && isGitFolder(at)) throw gitRefusal(shown);
     if (st.isFile()) existingMode = st.mode & 0o777;
+    // The file itself, there but a folder, a FIFO or a device: nothing to write to.
+    else if (at === path.join(base, ...parts)) throw new UnsafePathError(`refusing to write ${shown}: it is there but is not a file`);
   }
   const dirs = parts.slice(0, -1);
   // Each folder below base still a real folder, and base the same one: checked again just before a write.
@@ -189,8 +191,8 @@ export function writeInside(base: string, rel: string, content: string, opts: { 
       try {
         fd = openSync(file, flags | fsConstants.O_CREAT | fsConstants.O_EXCL, opts.mode ?? 0o666);
       } catch (e) {
-        // Another run made it first: append to that one.
-        if ((e as NodeJS.ErrnoException).code === 'EEXIST') return writeInside(base, rel, content, { ...opts, baseId });
+        // Another run made it first: append to that one, once (whatever is there now is checked again).
+        if ((e as NodeJS.ErrnoException).code === 'EEXIST' && !opts.retried) return writeInside(base, rel, content, { ...opts, baseId, retried: true });
         throw e;
       }
     }

@@ -1,4 +1,4 @@
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -411,6 +411,16 @@ describe('writes in the repository never follow a link', () => {
     linkSync(secret, path.join(r.root, 'summary.md'));
     expect(() => writeUserFile(r.root, path.join(r.root, 'summary.md'), 'goalposts\n', { append: true })).toThrow(/hard-linked/);
     expect(readFileSync(path.join(r.root, 'summary.md'), 'utf8')).toBe('key=1\n');
+  });
+
+  it('refuses a summary file that is a folder or a FIFO, at once', () => {
+    const r = repo({ 'a.ts': '1\n' });
+    mkdirSync(path.join(r.root, 'out'));
+    expect(() => writeUserFile(r.root, path.join(r.root, 'out'), 'goalposts\n', { append: true })).toThrow(/not a file/);
+    if (process.platform !== 'win32') {
+      execFileSync('mkfifo', [path.join(r.root, 'pipe')]);
+      expect(() => writeUserFile(r.root, path.join(r.root, 'pipe'), 'goalposts\n', { append: true })).toThrow(/not a file/);
+    }
   });
 
   it('counts a folder whose name starts with two dots (..foo) as in the repository', (ctx) => {

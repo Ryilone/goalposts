@@ -242,7 +242,10 @@ function checkHookFile(f: FileChange, agent: string, out: Draft[], maxBlocks: nu
   // A new or empty file starts from nothing, so what it adds (disableAllHooks) is judged too, and so
   // does one that wasn't valid before: no hooks of it ran.
   const fresh = f.status === 'added' || (f.before !== null && f.before.trim() === '');
-  const before = fresh ? {} : (parseAny(f.path, f.before) ?? (f.before !== null ? {} : undefined));
+  // One that wasn't JSON at all ran none of its hooks and set nothing, whatever a lenient parse
+  // recovers from it: `{"disableAllHooks": true` only takes effect once the brace is added.
+  const broken = !fresh && f.before !== null && jsonLevel(f.before) === 0;
+  const before = fresh || broken ? {} : (parseAny(f.path, f.before) ?? (f.before !== null ? {} : undefined));
   if (before === undefined) return null;
   if (f.status !== 'deleted') {
     const was = fresh ? 2 : jsonLevel(f.before);

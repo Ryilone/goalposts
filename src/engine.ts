@@ -155,12 +155,15 @@ export async function runChecks(cs: ChangeSet, opts: CheckOptions = {}): Promise
     const sev = severityFor(cfg, d.rule, d.severity);
     if (sev === 'off') continue;
     const key = d.key ?? d.message.replace(/\d+/g, '#');
-    const digest = findingDigest(d.rule, d.file, key, boundToContent({ ...d, wholeFile }) ? contentOf(byPath.get(d.file)) : '');
+    const bound = boundToContent({ ...d, wholeFile });
+    const digest = findingDigest(d.rule, d.file, key, bound ? contentOf(byPath.get(d.file)) : '');
     if (seen.has(digest)) continue;
     seen.add(digest);
     const finding: Finding = { ...d, severity: sev, id: digest.slice(0, 8), digest };
     findings.push(finding);
-    legacyIds.set(finding, legacyFindingId(d.rule, d.file, key));
+    // An old accept of a whole-file finding was for no version in particular, so it would cover
+    // every later change to the file: only findings about one thing in a file keep their old accepts.
+    if (!bound) legacyIds.set(finding, legacyFindingId(d.rule, d.file, key));
   }
 
   // Protected files: flag only when nothing more specific already explains the change. A rename
@@ -188,7 +191,6 @@ export async function runChecks(cs: ChangeSet, opts: CheckOptions = {}): Promise
         hint: 'Leave protected files to the user unless the task is about them.',
       };
       findings.push(finding);
-      legacyIds.set(finding, legacyFindingId('scope/protected-file', file, file));
     }
   }
 

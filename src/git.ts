@@ -582,7 +582,13 @@ function replaceFile(to: string, bytes: Buffer): void {
  * text merge wouldn't (`merge`). Line endings (`text`, `eol`) are still converted as git would.
  */
 // `merge` set, not merge=text: a driver of that name in the user's config would win over git's own.
-const OWN_ATTRIBUTES = '\n* -ident -working-tree-encoding merge\n';
+/**
+ * Last, so they win over the repository's. A bare `merge` asks for git's own merge (merge=text
+ * would run a user's driver named text), but setting an attribute also expands a macro of that
+ * name, and the repository can define `[attr]merge ident filter=lfs`: an empty definition here,
+ * which wins over the repository's, keeps it from expanding to anything.
+ */
+const OWN_ATTRIBUTES = '\n[attr]merge\n* -ident -working-tree-encoding merge\n';
 
 const ownObjects = new Set<string>();
 const notOwnObjects = new Set<string>();
@@ -780,6 +786,8 @@ function lstatOrNull(root: string, p: string) {
 function assertReadable(root: string, p: string): void {
   let fd: number;
   try {
+    // Windows has no O_NOFOLLOW: a link is known by its own entry, and git never reads through it.
+    if (!fsConstants.O_NOFOLLOW && lstatSync(path.join(root, p)).isSymbolicLink()) return;
     fd = openSync(path.join(root, p), fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0));
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code ?? '';
