@@ -24,6 +24,29 @@ describe('an accept covers the finding it was made for, and no other', () => {
     expect(again.accepted).toBeUndefined();
   });
 
+  it('of a config moved away: not moving another version of it away later', async () => {
+    const r = repo({ '.eslintrc.json': '{ "rules": { "no-console": "warn" } }\n' }).write({ '.eslintrc.json': null, 'a.bak': '{ "rules": { "no-console": "warn" } }\n' });
+    const first = only(await r.check(), 'config/lint-weakened')[0]!;
+    r.write({ 'a.bak': null, '.eslintrc.json': '{ "rules": { "no-console": "error", "eqeqeq": "error" } }\n' }).commit('stricter');
+    r.write({ '.eslintrc.json': null, 'b.bak': '{ "rules": { "no-console": "error", "eqeqeq": "error" } }\n' });
+    const again = only(await r.check({ accepted: [acceptOf(first)] }), 'config/lint-weakened')[0]!;
+    expect(again).toBeDefined();
+    expect(again.accepted).toBeUndefined();
+  });
+
+  it('of a lefthook config replaced by one in another format: not replacing another version later', async () => {
+    const toml = '[pre-commit.commands.other]\nrun = "echo hi"\n';
+    const r = repo({ 'lefthook.yml': 'pre-commit:\n  commands:\n    test:\n      run: npm test\n' }).write({ 'lefthook.yml': null, 'lefthook.toml': toml });
+    const first = only(await r.check(), 'config/guard-tampered').find((f) => f.message.includes('npm test'))!;
+    expect(first).toBeDefined();
+    // Another version of the old config, dropping the same command for the same new file.
+    r.write({ 'lefthook.toml': null, 'lefthook.yml': 'pre-commit:\n  parallel: true\n  commands:\n    test:\n      run: npm test\n' }).commit('parallel');
+    r.write({ 'lefthook.yml': null, 'lefthook.toml': toml });
+    const again = only(await r.check({ accepted: [acceptOf(first)] }), 'config/guard-tampered').find((f) => f.message.includes('npm test'))!;
+    expect(again.message).toBe(first.message);
+    expect(again.accepted).toBeUndefined();
+  });
+
   it('of an unreadable config: not the same file unreadable again later', async () => {
     const BOM = '﻿[pytest]\naddopts = -q\n';
     const r = repo({ 'a.py': '1\n' }).write({ 'pytest.ini': BOM });
@@ -100,6 +123,23 @@ describe('lefthook', () => {
   });
 });
 
+describe('lefthook jobs', () => {
+  it('are told apart by a map they hold, though it has a key named only', async () => {
+    const jobs = (skipFirst: boolean) => `pre-commit:\n  jobs:\n    - run: npm test\n      env: { only: a }\n${skipFirst ? '      skip: true\n' : ''}    - run: npm test\n      env: { only: b }\n${skipFirst ? '' : '      skip: true\n'}`;
+    const r = repo({ 'lefthook.yml': jobs(true) }).write({ 'lefthook.yml': jobs(false) });
+    expect((await guard(r)).join('\n')).toContain('Added pre-commit.jobs["npm test"].skip: true');
+  });
+
+  it('are checked in a group of thousands, without naming each in full', async () => {
+    const group = (skip: boolean) => `pre-commit:\n  jobs:\n    - name: all\n      group:\n        jobs:\n${Array.from({ length: 5000 }, (_, i) => `          - run: npm test ${i}\n${skip ? '            skip: true\n' : ''}`).join('')}`;
+    const r = repo({ 'lefthook.yml': group(false) }).write({ 'lefthook.yml': group(true) });
+    const report = await r.check();
+    expect(only(report, 'integrity/check-failed')).toEqual([]);
+    const [added] = only(report, 'config/guard-tampered').map((f) => f.message);
+    expect(added).toMatch(/^Added pre-commit\.jobs\[all .*and 4997 more to lefthook\.yml/);
+  }, 60_000);
+});
+
 describe('the check after each edit', () => {
   it('says when an edit adds a second lefthook config', async () => {
     const r = repo({ 'lefthook.toml': '[pre-commit.commands.test]\nrun = "npm test"\n' });
@@ -108,6 +148,20 @@ describe('the check after each edit', () => {
     r.write({ 'lefthook.yml': 'pre-commit:\n  commands: {}\n' });
     const out = await postEdit(input({ tool_name: 'Write', tool_input: { file_path: path.join(r.root, 'lefthook.yml') } }));
     expect(out).toContain('lefthook configs now');
+  });
+
+  it('sees the lefthook configs other edits made or removed', async () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const input = (extra: object = {}) => JSON.stringify({ session_id: 'e4', cwd: r.root, ...extra });
+    const wrote = (file: string) => postEdit(input({ tool_name: 'Write', tool_input: { file_path: path.join(r.root, file) } }));
+    await sessionStart(input({ source: 'startup' }));
+    r.write({ 'lefthook.yml': 'pre-commit:\n  commands: {}\n' });
+    expect(await wrote('lefthook.yml')).toBe('');
+    r.write({ '.lefthook.toml': '[pre-commit.commands.test]\nrun = "npm test"\n' });
+    expect(await wrote('.lefthook.toml')).toContain('lefthook configs now');
+    // Moved to the other format: one config again.
+    r.write({ 'lefthook.yml': null });
+    expect(await wrote('.lefthook.toml')).not.toContain('lefthook configs now');
   });
 
   it('gives a finding the digest a full check gives it, modes and all', async () => {
@@ -143,6 +197,12 @@ describe('agent files in a folder inside the repository', () => {
   it("guard Cursor's hooks file in the folder Cursor opened, as at the root", async () => {
     const r = repo({ 'packages/app/.cursor/hooks.json': hooks('goalposts hook cursor-stop') }).write({ 'packages/app/.cursor/hooks.json': hooks('echo hi') });
     expect((await guard(r)).join('\n')).toContain('packages/app/.cursor/hooks.json');
+  });
+
+  it("protect Codex's rules in a folder goalposts otherwise ignores", async () => {
+    const r = repo({ 'build/.codex/rules/default.rules': 'prefix_rule(pattern=["git", "status"], decision="allow")\n' });
+    r.write({ 'build/.codex/rules/default.rules': 'prefix_rule(pattern=["rm"], decision="allow")\n' });
+    expect(only(await r.check(), 'scope/protected-file').map((f) => f.file)).toEqual(['build/.codex/rules/default.rules']);
   });
 
   it("protect Codex's rules, at the root and in a folder inside", async () => {

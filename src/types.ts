@@ -67,6 +67,11 @@ export interface ChangeSet {
    * off earlier, the base as given, since an old branch point could carry looser rules.
    */
   readPolicy(path: string): string | null;
+  /**
+   * For a check of one edited file, which has no tree after it: the main lefthook configs on disk
+   * now, each with its blob ('' when it can't be read), in the order lefthook looks for them.
+   */
+  lefthookNow?: [string, string][];
 }
 
 export interface Evidence {

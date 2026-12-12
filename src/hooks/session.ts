@@ -2,13 +2,13 @@ import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, 
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { buildChangeSet, singleFileChange } from '../changeset.js';
-import { CONFIG_FILE, loadConfig, Matchers, SHARED_ACCEPT_FILE } from '../config.js';
+import { CONFIG_FILE, foldCase, loadConfig, Matchers, SHARED_ACCEPT_FILE } from '../config.js';
 import { blocking, runChecks } from '../engine.js';
-import { blobId, entryMode, hashBytes, headCommit, pinPaths, readBlob, readPolicyBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, spellingIn, UntrustedRepoError, worktreeMode } from '../git.js';
+import { blobId, entryMode, hashBytes, headState, pinPaths, readBlob, readPolicyBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, spellingIn, UntrustedRepoError, worktreeMode } from '../git.js';
 import { formatForAgent } from '../output/text.js';
 import { configRules } from '../rules/config.js';
 import { ciRules } from '../rules/ci.js';
-import { guardRules } from '../rules/guard.js';
+import { guardRules, LEFTHOOK_MAIN } from '../rules/guard.js';
 import { suppressRules } from '../rules/suppress.js';
 import { testRules } from '../rules/tests.js';
 import { clip } from '../rules/types.js';
@@ -171,8 +171,7 @@ export function startSession(ref: SessionRef, opts: { restart?: boolean; fresh?:
   // The rules and the last commit first, in a record of their own: Cursor doesn't wait for this
   // hook, so a commit the agent makes during a slow snapshot must become neither the commit the
   // session's rules are read from nor, through a record rebuilt from HEAD, where it starts.
-  const head = resolveTree(ref.root, 'HEAD');
-  const commit = headCommit(ref.root);
+  const { commit, tree: head } = headState(ref.root);
   const token = randomBytes(8).toString('hex');
   const record: Session = { id: ref.id, baseTree: head, policyTree: pinPolicy(ref.root, head, ref.hostDir), startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: loadAccepted(ref.root).map(acceptKey), starting: token, generation: token };
   // Another start of this session may have made it meanwhile: then that one is the start.
@@ -181,7 +180,13 @@ export function startSession(ref: SessionRef, opts: { restart?: boolean; fresh?:
   const snapshot = snapshotWorktree(ref.root, SESSION_SNAPSHOT);
   // A commit or checkout while the snapshot was taken may be in it: the session then starts at the
   // commit it started on, and files already changed then show as its changes, which is said.
-  const moved = headCommit(ref.root) !== commit;
+  // A HEAD that can't be read now has moved too.
+  let moved = true;
+  try {
+    moved = headState(ref.root).commit !== commit;
+  } catch {
+    // moved
+  }
   // Unless a later start has taken over the record since.
   updateSession(ref.root, ref.id, (now) => {
     if (now?.starting !== token) return now;
@@ -359,6 +364,8 @@ export async function checkEdit(ref: SessionRef, filePath: string, cwd?: string)
   // The rules come from the last commit when the session started, as for the stop check.
   const readPolicy = (p: string) => readPolicyBlob(root, session.policyTree ?? baseTree, p);
   const cs: ChangeSet = { root, baseLabel: 'session start', headLabel: 'working tree', baseTree, headTree: '', files: [change], readBase, readHead: (p) => (p === rel ? change.after : null), readPolicy };
+  // A lefthook config: whether there are two now depends on the others as they are on disk.
+  if (LEFTHOOK_MAIN.includes(foldCase(rel))) cs.lefthookNow = lefthookOnDisk(root);
   const { config } = loadConfig(readPolicy, () => null);
   const m = new Matchers(config);
   if (m.isIgnored(rel)) return null;
@@ -366,6 +373,18 @@ export async function checkEdit(ref: SessionRef, filePath: string, cwd?: string)
   const live = report.findings.filter((f) => !f.accepted && f.severity !== 'info');
   if (!live.length) return null;
   return formatForAgent(live, report, { file: rel });
+}
+
+/**
+ * The main lefthook configs on disk, read as the edit check reads a file. One that is there but
+ * can't be read (a link, a FIFO, too large) is there all the same, with no blob.
+ */
+function lefthookOnDisk(root: string): [string, string][] {
+  return LEFTHOOK_MAIN.flatMap((name): [string, string][] => {
+    const file = readRepoFile(root, path.join(root, ...name.split('/')));
+    if (file === null) return [];
+    return [[name, file ? hashBytes(root, name, file.bytes) : '']];
+  });
 }
 
 /** For the user when a stop check crashed: the agent was let go, so the session is unchecked. */

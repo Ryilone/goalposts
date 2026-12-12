@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -131,3 +132,15 @@ export function fakeInstall(version: string): string {
 
 export const rules = (r: Report) => r.findings.map((f) => f.rule).sort();
 export const only = (r: Report, rule: string): Finding[] => r.findings.filter((f) => f.rule === rule);
+
+/** Writes blobs and trees straight to a repository's store: a tree can hold any name, whatever the file system allows. */
+export function objects(root: string) {
+  const blob = (text: string | Buffer) => spawnSync('git', ['hash-object', '-w', '--stdin'], { cwd: root, input: text, encoding: 'utf8' }).stdout.trim();
+  const tree = (entries: Array<[mode: string, id: string, name: string | Buffer]>) =>
+    spawnSync('git', ['mktree', '-z'], {
+      cwd: root,
+      input: Buffer.concat(entries.flatMap(([mode, id, name]) => [Buffer.from(`${mode} ${mode === '040000' ? 'tree' : 'blob'} ${id}\t`), Buffer.from(name), Buffer.from([0])])),
+      encoding: 'utf8',
+    }).stdout.trim();
+  return { blob, tree };
+}

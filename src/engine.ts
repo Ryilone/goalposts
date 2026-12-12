@@ -79,8 +79,12 @@ const BOUND_TO_CONTENT = new Set([
   'integrity/replaced-by-link',
   'config/unreadable',
 ]);
-/** Also every finding on a deleted file: an accept of one deletion must not cover deleting another version. */
-const boundToContent = (d: Draft, f: FileChange | undefined) => BOUND_TO_CONTENT.has(d.rule) || d.wholeFile === true || f?.status === 'deleted';
+/**
+ * Also every finding on a deleted file, or on the path a file moved away from, which is that file
+ * deleted where it was found: an accept of one deletion must not cover deleting another version.
+ */
+const boundToContent = (d: Draft, f: FileChange | undefined) =>
+  BOUND_TO_CONTENT.has(d.rule) || d.wholeFile === true || d.boundAlso !== undefined || f?.status === 'deleted' || (f?.oldPath !== undefined && f.oldPath !== f.path && d.file === f.oldPath);
 
 /**
  * Both sides of a change, by mode and blob id where known, else by their text: the same contents
@@ -165,13 +169,13 @@ export async function runChecks(cs: ChangeSet, opts: CheckOptions = {}): Promise
   const findings: Finding[] = [];
   const legacyIds = new Map<Finding, string>();
   const seen = new Set<string>();
-  for (const { wholeFile, ...d } of drafts) {
+  for (const { wholeFile, boundAlso, ...d } of drafts) {
     const sev = severityFor(cfg, d.rule, d.severity);
     if (sev === 'off') continue;
     const key = d.key ?? d.message.replace(/\d+/g, '#');
     const change = byPath.get(d.file);
-    const bound = boundToContent({ ...d, wholeFile }, change);
-    const digest = findingDigest(d.rule, d.file, key, bound ? bindingOf(change) : '');
+    const bound = boundToContent({ ...d, wholeFile, boundAlso }, change);
+    const digest = findingDigest(d.rule, d.file, key, bound ? `${bindingOf(change)}${boundAlso !== undefined ? `\0${boundAlso}` : ''}` : '');
     if (seen.has(digest)) continue;
     seen.add(digest);
     const finding: Finding = { ...d, severity: sev, id: digest.slice(0, 8), digest };
@@ -184,7 +188,9 @@ export async function runChecks(cs: ChangeSet, opts: CheckOptions = {}): Promise
   // Protected files: flag only when nothing more specific already explains the change. A rename
   // counts by its old path too, since moving a protected file away removes it from where it worked.
   if (!opts.groups) {
-    for (const f of files) {
+    // In every changed file, ignored folders included: a protected file (an agent's rules under
+    // build/) is protected wherever it is.
+    for (const f of cs.files) {
       const movedAway = f.oldPath !== undefined && f.oldPath !== f.path && m.isProtected(f.oldPath);
       if ((!m.isProtected(f.path) && !movedAway) || f.path === CONFIG_FILE || f.oldPath === CONFIG_FILE) continue;
       if (findings.some((x) => x.file === f.path || (f.oldPath !== undefined && x.file === f.oldPath))) continue;

@@ -374,9 +374,12 @@ describe('clang-tidy and CMake config', () => {
     const moved = await tidy("---\nChecks: 'bugprone-*,performance-*,readability-identifier-naming'\n...\n---\nWarningsAsErrors: '*'\n...\n");
     expect(moved.findings.map((f) => f.message)).toEqual(['clang-tidy no longer treats * as errors (WarningsAsErrors in .clang-tidy).']);
     // Brought in by a merge key, which clang-tidy refuses as an unknown key, under YAML 1.1 too.
+    // Or tagged as one, !!merge.
     for (const head of ['', '%YAML 1.1\n---\n']) {
-      const merged = await tidy(`${head}Checks: 'bugprone-*,performance-*,readability-identifier-naming'\n<<: { WarningsAsErrors: '*' }\n`);
-      expect(merged.findings.map((f) => f.message), head).toEqual(['clang-tidy no longer treats * as errors (WarningsAsErrors in .clang-tidy).']);
+      for (const key of ['<<', '!!merge <<']) {
+        const merged = await tidy(`${head}Checks: 'bugprone-*,performance-*,readability-identifier-naming'\n${key}: { WarningsAsErrors: '*' }\n`);
+        expect(merged.findings.map((f) => f.message), `${head}${key}`).toEqual(['clang-tidy no longer treats * as errors (WarningsAsErrors in .clang-tidy).']);
+      }
     }
     // An empty first document is passed over, and nothing after the one read is looked at.
     expect(rules(await tidy(`---\n...\n${TIDY}`))).toEqual([]);

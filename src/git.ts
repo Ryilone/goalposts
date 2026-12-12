@@ -457,6 +457,17 @@ export function resolveTree(root: string, rev: string): string {
 }
 
 /**
+ * HEAD's commit and that commit's tree, from one read of HEAD: read apart, a commit made between
+ * the two would pair one commit with another's tree. The commit is null on a branch with none yet.
+ */
+export function headState(root: string): { commit: string | null; tree: string } {
+  const commit = git(root, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], { allowFail: true }).trim();
+  if (commit) return { commit, tree: resolveTree(root, commit) };
+  if (unbornHead(root)) return { commit: null, tree: emptyTree(root) };
+  throw new GitError("HEAD names a commit git can't read; run git fsck to find out more");
+}
+
+/**
  * Whether HEAD is a branch with no commit yet, the one case where it has no tree. A branch that
  * points at a missing or broken commit is not: read as empty, every committed rule would be lost.
  */

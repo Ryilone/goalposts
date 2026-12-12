@@ -9,7 +9,7 @@ import { runChecks } from '../src/engine.js';
 import { formatPretty } from '../src/output/text.js';
 import { formatSarif } from '../src/output/sarif.js';
 import { formatHtml } from '../src/output/html.js';
-import { repo, tempDir } from './helpers.js';
+import { objects, repo, tempDir } from './helpers.js';
 
 /** Every git command line run, to see what was read: spawnSync, passed straight through. */
 const spawned = vi.hoisted(() => ({ argv: [] as string[][] }));
@@ -50,17 +50,6 @@ describe('a change too large to check', () => {
   }, 60_000);
 });
 
-/** Raw git objects, for trees a working copy can't hold: any bytes as a name, a link to anything. */
-function objects(root: string) {
-  const blob = (text: string | Buffer) => spawnSync('git', ['hash-object', '-w', '--stdin'], { cwd: root, input: text, encoding: 'utf8' }).stdout.trim();
-  const tree = (entries: Array<[mode: string, id: string, name: string | Buffer]>) =>
-    spawnSync('git', ['mktree', '-z'], {
-      cwd: root,
-      input: Buffer.concat(entries.flatMap(([mode, id, name]) => [Buffer.from(`${mode} ${mode === '040000' ? 'tree' : 'blob'} ${id}\t`), Buffer.from(name), Buffer.from([0])])),
-      encoding: 'utf8',
-    }).stdout.trim();
-  return { blob, tree };
-}
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 0]);
 const lines = (n: number, prefix = 'line') => Array.from({ length: n }, (_, i) => `${prefix} ${i}`).join('\n') + '\n';
 

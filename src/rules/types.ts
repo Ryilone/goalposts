@@ -18,6 +18,11 @@ export type Draft = Omit<Finding, 'id' | 'digest' | 'severity'> & {
   severity?: Finding['severity'];
   /** About the whole file rather than one thing in it: the finding is bound to the file's versions, so accepting it covers that change only. */
   wholeFile?: boolean;
+  /**
+   * Another file's version the finding was also read from, which it is bound to as well: a config
+   * deleted and another added, compared by a rule as one file moved, is two changes to git.
+   */
+  boundAlso?: string;
 };
 
 export interface Rule {

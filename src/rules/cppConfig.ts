@@ -35,8 +35,9 @@ function parseTidy(text: string | null): Obj | null | 'broken' {
     // reader) reads the first document that isn't empty and nothing after it, not even to find
     // errors: a setting moved into a second document is dropped. A merge key (`<<`) is an unknown
     // key it refuses, so it is left as one here, and the settings it would bring in aren't read.
-    // Not even under %YAML 1.1, whose schema brings merge keys in with it whatever `merge` says.
-    const docs = YAML.parseAllDocuments(stripBom(text), { logLevel: 'error', merge: false, customTags: withoutMerge });
+    // Not even under %YAML 1.1, whose schema brings merge keys in with it whatever `merge` says, or
+    // tagged !!merge, which the library looks up among every tag it knows unless told not to.
+    const docs = YAML.parseAllDocuments(stripBom(text), { logLevel: 'error', merge: false, customTags: withoutMerge, resolveKnownTags: false });
     for (const d of Array.isArray(docs) ? docs : [docs]) {
       if (d.errors.length) return 'broken';
       const v: unknown = d.toJS();
