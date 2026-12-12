@@ -116,7 +116,7 @@ The Grok Build terminal UI reads `.cursor/hooks.json` too, but it ignores the ou
 
 ## In a pull request
 
-`goalposts init --github-action` writes `.github/workflows/goalposts.yml`. Its goalposts job fails while a check is weakened, until a person with write access approves the pull request at its current commit and re-runs the job. Bots and the pull request's author don't count, a new push needs a new approval, and a re-run for a pull request that has since moved on fails. Make the job a required check in branch protection, and turn on "Require approval of the most recent reviewable push" so that whoever pushed a commit can't also be the one who approves it.
+`goalposts init --github-action` writes `.github/workflows/goalposts.yml`. Its goalposts job fails while a check is weakened, until a person with write access approves the pull request at its current commit and re-runs the job. Bots and the pull request's author don't count, a new push needs a new approval, so does moving the pull request to another base branch (an approval given before the move was of a different comparison), and a re-run for a pull request that has since moved on fails. Make the job a required check in branch protection, and turn on "Require approval of the most recent reviewable push" so that whoever pushed a commit can't also be the one who approves it.
 
 On a repository with a single maintainer, nobody can approve your own pull requests, so the job stays red whenever one weakens a check, even on purpose. That is by design: an agent working under your GitHub account can do anything your token can, so nothing from your own account can clear it. Leave the job out of required checks, read the findings in the pull request, and merge yourself when the change is intended.
 

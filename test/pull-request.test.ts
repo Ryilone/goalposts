@@ -217,6 +217,34 @@ describe('the pull request workflow', () => {
     expect(upload.run).toContain('commit_sha="$HEAD_SHA"');
   });
 
+  const hasJq = spawnSync('jq', ['--version']).status === 0;
+  it.skipIf(process.platform === 'win32' || !hasJq)('counts only approvals given since the base branch last changed', () => {
+    const gate = steps.find((s) => /Pass only if nothing was weakened/.test((s as { name?: string }).name ?? ''))!;
+    const run = (fixture: { timeline: string | null; reviews: object[] }) => {
+      const dir = tempDir();
+      const bin = path.join(dir, 'bin');
+      mkdirSync(bin);
+      writeFileSync(path.join(dir, 'goalposts.json'), '{"verdict":"fail"}');
+      writeFileSync(path.join(dir, 'reviews'), fixture.reviews.map((r) => JSON.stringify(r)).join('\n'));
+      if (fixture.timeline !== null) writeFileSync(path.join(dir, 'timeline'), fixture.timeline);
+      // Answers as gh would after its --jq.
+      writeFileSync(
+        path.join(bin, 'gh'),
+        `#!/bin/bash\ncase "$*" in\n  *"/timeline"*) [ -f "${dir}/timeline" ] || exit 1; cat "${dir}/timeline";;\n  *"/reviews"*) cat "${dir}/reviews";;\n  *"/permission"*) echo write;;\n  *"pulls/"*) echo "$HEAD_SHA $BASE_REF";;\nesac\n`,
+      );
+      chmodSync(path.join(bin, 'gh'), 0o755);
+      const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, REPO: 'o/r', PR: '7', HEAD_SHA: 'abc', BASE_REF: 'main', AUTHOR: 'contributor', GITHUB_STEP_SUMMARY: path.join(dir, 'summary') };
+      return spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', gate.run!], { cwd: dir, env, encoding: 'utf8' }).status;
+    };
+    const approval = (at: string) => ({ commit_id: 'abc', state: 'APPROVED', submitted_at: at, user: { login: 'maintainer', type: 'User' } });
+    // Approved against the old base, then moved to main: the approval doesn't carry over.
+    expect(run({ timeline: '2026-12-11T11:00:00Z\n', reviews: [approval('2026-12-11T10:00:00Z')] })).toBe(1);
+    expect(run({ timeline: '2026-12-11T11:00:00Z\n', reviews: [approval('2026-12-11T12:00:00Z')] })).toBe(0);
+    expect(run({ timeline: '', reviews: [approval('2026-12-11T10:00:00Z')] })).toBe(0);
+    // When the timeline can't be read, no approval counts.
+    expect(run({ timeline: null, reviews: [approval('2026-12-11T12:00:00Z')] })).toBe(1);
+  });
+
   it('is what init writes, pinned to this version', () => {
     const r = repo({ 'a.ts': '1\n' });
     runInit(r.root, { githubAction: true });
