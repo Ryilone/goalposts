@@ -54,8 +54,9 @@ ${pc.bold('Options')}
   -C, --cwd <dir>      Run as if started in this directory
 `;
 
+/** An error message often names a file from the repository: made inert before it reaches the terminal. */
 function fail(msg: string, code = 2): never {
-  process.stderr.write(`${pc.red('goalposts:')} ${msg}\n`);
+  process.stderr.write(`${pc.red('goalposts:')} ${inert(msg)}\n`);
   process.exit(code);
 }
 
@@ -146,7 +147,7 @@ async function checkReport(v: Parsed['values'], root: string): Promise<{ report:
     online: v.online as boolean | undefined,
     accepted: loadAccepted(root, resolved.cs.readPolicy),
   });
-  for (const p of configProblems) process.stderr.write(`${pc.yellow('goalposts:')} ${p}\n`);
+  for (const p of configProblems) process.stderr.write(`${pc.yellow('goalposts:')} ${inert(p)}\n`);
   return { report, blockOn: config.blockOn, mode: resolved.mode, session: resolved.session?.id, files: resolved.cs.files };
 }
 
@@ -199,7 +200,7 @@ async function cmdReport(v: Parsed['values']) {
     writeFileSync(out, html, { flag: 'wx' });
   }
   process.stdout.write(`${summaryLine(report)} — ${report.verdict}\n`);
-  process.stdout.write(`Review map: ${out}\n`);
+  process.stdout.write(`Review map: ${inert(out)}\n`);
   if (!v['no-open'] && process.stdout.isTTY) openFile(out);
 }
 
@@ -218,7 +219,8 @@ async function cmdInit(v: Parsed['values']) {
   });
   for (const s of steps) {
     const status = s.status === 'created' ? pc.green('created ') : s.status === 'updated' ? pc.green('updated ') : s.status === 'skipped' ? pc.yellow('skipped ') : pc.dim('kept    ');
-    process.stdout.write(`  ${status} ${s.what.padEnd(20)} ${pc.cyan(s.path)}${s.note ? pc.dim(`  ${s.note}`) : ''}\n`);
+    // Paths and notes can come from the repository (core.hooksPath, a Husky hook's command).
+    process.stdout.write(`  ${status} ${s.what.padEnd(20)} ${pc.cyan(inert(s.path))}${s.note ? pc.dim(`  ${inert(s.note)}`) : ''}\n`);
   }
   if (!any && !all) process.stdout.write(pc.dim(`\nAlso available: --cursor, --codex, --git-hook, --github-action, --agents-md, or --all.\n`));
   process.stdout.write(`\nCommit ${pc.cyan('goalposts.config.json')} so agents can't change the rules in the same change they're checked on.\n`);
@@ -236,7 +238,7 @@ function cmdTask(v: Parsed['values'], positionals: string[]) {
   if (!description && !scope.length) {
     const t = loadTask(root);
     if (!t) process.stdout.write('No task declared. Set one with: goalposts task "Fix the date parser" --scope "src/date/**"\n');
-    else process.stdout.write(`${t.description}\nscope: ${t.scope.join(', ') || '(none)'}\nset ${t.at}\n`);
+    else process.stdout.write(`${inert(t.description)}\nscope: ${inert(t.scope.join(', ')) || '(none)'}\nset ${inert(t.at)}\n`);
     return;
   }
   saveTask(root, { description: description || '(no description)', scope, at: new Date().toISOString() });
@@ -309,7 +311,7 @@ function cmdHistory(v: Parsed['values']) {
   if (top.length) {
     process.stdout.write(`  ${pc.bold('Most common')}\n`);
     const w = Math.max(...top.map(([r]) => r.length));
-    for (const [r, n] of top) process.stdout.write(`    ${r.padEnd(w)}  ${n}\n`);
+    for (const [r, n] of top) process.stdout.write(`    ${inert(r.padEnd(w))}  ${n}\n`);
   }
 }
 

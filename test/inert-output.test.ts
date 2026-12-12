@@ -1,4 +1,7 @@
+import { chmodSync } from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { callHook } from '../src/hooks/index.js';
 import { failureNote } from '../src/hooks/session.js';
 import { inert } from '../src/output/inert.js';
 import { formatMarkdown } from '../src/output/markdown.js';
@@ -34,6 +37,25 @@ describe('text from the change, shown to a person', () => {
     const md = formatMarkdown(await r.check());
     expect(md).toContain('evil');
     expect(md).not.toMatch(/https:\/\/evil|www\.evil|@org/);
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)("reaches the hook's error output inert when a hook fails on a file's name", async () => {
+    const name = `a${ESC}[2J.test.ts`;
+    // Untracked, so goalposts reads it itself (git would print the name with ? for the escape).
+    const r = repo({ 'a.ts': '1\n' }).write({ [name]: named('works') });
+    await callHook('claude-session-start', JSON.stringify({ session_id: 'esc1', cwd: r.root, source: 'startup' }));
+    r.write({ [name]: named('changed') });
+    const file = path.join(r.root, name);
+    chmodSync(file, 0);
+    try {
+      // The Stop snapshot can't read the file, and says which one.
+      const res = await callHook('claude-stop', JSON.stringify({ session_id: 'esc1', cwd: r.root }));
+      expect(res.err).toContain('a\\x1b[2J.test.ts');
+      expect(res.err).not.toContain(ESC);
+      expect(res.out).not.toContain(ESC);
+    } finally {
+      chmodSync(file, 0o644);
+    }
   });
 
   const reportOf = (f: Partial<Finding>): Report => ({
