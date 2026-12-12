@@ -73,6 +73,13 @@ function contentOf(f: FileChange | undefined): string {
   return `${side(f.oldBlob, f.before, f.oldLinkTarget)}>${side(f.newBlob, f.after, f.linkTarget)}`;
 }
 
+/** Every file of a change by its versions on both sides. */
+function changeDigest(cs: ChangeSet): string {
+  const h = createHash('sha1');
+  for (const f of cs.files) h.update(`${f.oldPath ?? ''}\0${f.path}\0${contentOf(f)}\n`);
+  return h.digest('hex');
+}
+
 /** The accept, if any, that covers a finding: by its full digest, or for an accept from before digests were kept, by its short id with the rule, file and message it was made for. */
 function acceptFor(f: Finding, byDigest: Map<string, AcceptedEntry>, legacy: Map<string, AcceptedEntry[]>): AcceptedEntry | undefined {
   const exact = f.digest ? byDigest.get(f.digest) : undefined;
@@ -108,7 +115,8 @@ export async function runChecks(cs: ChangeSet, opts: CheckOptions = {}): Promise
           line: 1,
           message: `goalposts' ${name} checks failed on this change (${clip((e as Error)?.message ?? String(e), 100)}), so what they look for wasn't checked.`,
           hint: 'Look for a file added or changed to break the checks, such as one nested very deep, and undo it. If there is none, this is a goalposts bug: please report it.',
-          key: name,
+          // Bound to this change: accepted once, it must not cover the next change that breaks the same checks.
+          key: `${name}:${changeDigest(cs)}`,
         },
       ];
     }

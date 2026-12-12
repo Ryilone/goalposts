@@ -37,5 +37,9 @@ describe('files made to break the checks', () => {
     expect(failed?.severity).toBe('error');
     expect(failed?.message).toBe("goalposts' lint checks failed on this change (Maximum call stack size exceeded), so what they look for wasn't checked.");
     expect(rules(report)).toContain('tests/skipped-test');
+    // Accepted, it covers this change only: another that breaks the same checks is a new finding.
+    r.write({ 'a.test.ts': SKIPPED.replace('1 + 1', '2 + 2') });
+    const next = (await r.check({ groups: [broken, testRules] })).findings.find((f) => f.rule === 'integrity/check-failed');
+    expect(next?.id).not.toBe(failed?.id);
   });
 });
