@@ -1,4 +1,5 @@
 import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { buildChangeSet, singleFileChange } from '../changeset.js';
 import { CONFIG_FILE, loadConfig, Matchers, SHARED_ACCEPT_FILE } from '../config.js';
@@ -102,7 +103,7 @@ export function findRoot(...dirs: Array<string | undefined>): string | null {
  */
 export function sessionRoot(agent: string, id: string, hostDir: string | undefined, find: () => string | null, opts: { fresh?: boolean } = {}): string | null {
   // A new session starts in the repository found now, and startSession records it.
-  const recorded = hostDir && id !== 'default' && !opts.fresh ? recordedSessionRoot(agent, id, hostDir) : null;
+  const recorded = hostDir && !isAnonymous(id) && !opts.fresh ? recordedSessionRoot(agent, id, hostDir) : null;
   if (!recorded) return find();
   const { root, real } = recorded;
   let now: string;
@@ -147,20 +148,43 @@ export function pinPolicy(root: string, tree: string, hostDir?: string): string 
  * Records where a session starts, unless it already has a record: a resumed or compacted session
  * keeps its original starting point. With restart, the starting point is taken again.
  */
-export function startSession(ref: SessionRef, opts: { restart?: boolean } = {}): string {
-  if (ref.hostDir && ref.id !== 'default') recordSessionRoot(ref.agent, ref.id, ref.hostDir, ref.root);
+export function startSession(ref: SessionRef, opts: { restart?: boolean; fresh?: boolean } = {}): string {
+  const anonymous = isAnonymous(ref.id);
+  if (ref.hostDir && !anonymous) recordSessionRoot(ref.agent, ref.id, ref.hostDir, ref.root);
   const existing = loadSession(ref.root, ref.id);
-  if (!existing || opts.restart) {
-    // The rules first: Cursor doesn't wait for this hook, so a commit the agent makes during a slow
-    // snapshot must not become the commit the session's rules are read from.
-    const policyTree = pinPolicy(ref.root, resolveTree(ref.root, 'HEAD'), ref.hostDir);
-    saveSession(ref.root, { id: ref.id, baseTree: snapshotWorktree(ref.root, SESSION_SNAPSHOT), policyTree, startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: loadAccepted(ref.root).map(acceptKey) });
+  // A session with no id can't be told from the last one without an id: a new one starts over.
+  if (!existing || opts.restart || (anonymous && opts.fresh)) {
+    // The rules and the last commit first, in a record of their own: Cursor doesn't wait for this
+    // hook, so a commit the agent makes during a slow snapshot must become neither the commit the
+    // session's rules are read from nor, through a record rebuilt from HEAD, where it starts.
+    const head = resolveTree(ref.root, 'HEAD');
+    const token = randomBytes(8).toString('hex');
+    const record: Session = { id: ref.id, baseTree: head, policyTree: pinPolicy(ref.root, head, ref.hostDir), startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: loadAccepted(ref.root).map(acceptKey), starting: token };
+    saveSession(ref.root, record);
+    const baseTree = snapshotWorktree(ref.root, SESSION_SNAPSHOT);
+    // Unless a later start has taken over the record since.
+    const now = loadSession(ref.root, ref.id);
+    if (now?.starting === token) {
+      delete now.starting;
+      saveSession(ref.root, { ...now, baseTree });
+    }
   }
   return SESSION_NOTE;
 }
 
+/** The id a hook uses for a session its host gave none, one per agent. */
+export const anonymousId = (agent: string) => `(none) ${agent}`;
+export const isAnonymous = (id: string) => id.startsWith('(none) ');
+
 export function sessionFor(ref: SessionRef): Session {
   const s = loadSession(ref.root, ref.id);
+  if (s && !s.policyTree) {
+    // A record from before sessions pinned their rules. Those at its start are gone: the last
+    // commit's are taken, never the working tree's in its snapshot, and the user is told.
+    s.policyTree = pinPolicy(ref.root, resolveTree(ref.root, 'HEAD'), ref.hostDir);
+    s.policyLater = true;
+    saveSession(ref.root, s);
+  }
   if (s) return s;
   // Hooks installed mid-session, or the session file is gone: fall back to the last commit. With no
   // record of which accepts existed at the start, every local accept is reported, and so is the rebuild.
@@ -180,7 +204,9 @@ function newAccepts(root: string, session: Session): string | null {
   const local = loadAccepted(root);
   // By what each accept covers, not its short id, which a second accept can be made to share.
   const seen = new Set(session.acceptedSeen ?? []);
-  const fresh = local.filter((e) => !seen.has(acceptKey(e)));
+  // A record from an older goalposts lists short ids: those accepts were there already.
+  const oldIds = new Set([...seen].filter((k) => /^[0-9a-f]{8}$/.test(k)));
+  const fresh = local.filter((e) => !seen.has(acceptKey(e)) && !oldIds.has(e.id));
   session.acceptedSeen = [...seen, ...fresh.map(acceptKey)];
   if (!fresh.length) return null;
   const list = inert(fresh.slice(0, 5).map((e) => `${e.id}${e.rule ? ` ${e.rule}` : ''}${e.file ? ` in ${e.file}` : ''} ("${clip(e.reason, 60)}")`).join('; '));
@@ -200,6 +226,10 @@ export async function checkStop(ref: SessionRef, mode: string): Promise<StopResu
   if (session.rebuilt) {
     notes.push('goalposts: there was no record of when this session started, so it was checked against the last commit. Changes committed during the session were not checked.');
     session.rebuilt = false;
+  }
+  if (session.policyLater) {
+    notes.push('goalposts: this session started under an older goalposts, which kept no copy of its rules, so they are read from the last commit. Rules committed during the session count.');
+    session.policyLater = false;
   }
   const accepts = newAccepts(root, session);
   if (accepts) notes.push(accepts);

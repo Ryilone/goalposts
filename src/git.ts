@@ -40,9 +40,9 @@ export function gitPath(cwd = process.cwd()): string {
   if (known) return known;
   const win = process.platform === 'win32';
   // Not only the folder git runs in: a hook may run in a subfolder, with the repository's tools on PATH.
-  const found = findGit(searchPath, boundsFor(cwd), win);
+  const found = findGit(searchPath, untrustedFolders(cwd), win);
   // A bare name would be looked for in the folders this skipped, which are the repository's.
-  if (!found) throw new GitError(`could not find ${win ? 'git.exe' : 'git'} in an absolute folder on PATH outside the repository`);
+  if (!found) throw new GitError(`could not find ${win ? 'git.exe' : 'git'} in an absolute folder on PATH outside the repository and the temp folders`);
   gitExes.set(key, found);
   return found;
 }
@@ -83,6 +83,14 @@ function boundsFor(cwd: string): string[] {
   return out;
 }
 
+/**
+ * Where no program is run from when git runs in cwd: the repositories around it (boundsFor), and
+ * every temp folder, which the agent's sandbox lets it write as well.
+ */
+function untrustedFolders(cwd: string): string[] {
+  return [...boundsFor(cwd), os.tmpdir(), ...tempFolders()];
+}
+
 export function findGit(searchPath: string, cwd: string | string[], win: boolean): string | null {
   return findOnPath(win ? ['git.exe'] : ['git'], searchPath, Array.isArray(cwd) ? cwd : [cwd], win);
 }
@@ -97,8 +105,7 @@ export function findGit(searchPath: string, cwd: string | string[], win: boolean
  */
 export function findProgram(name: string, cwd: string, searchPath = process.env.PATH ?? '', win = process.platform === 'win32'): string | null {
   if (win) return null;
-  // Every temp folder, not only this process's: the agent's sandbox lets it write /tmp too.
-  const bounds = [...boundsFor(cwd), os.tmpdir(), ...tempFolders()];
+  const bounds = untrustedFolders(cwd);
   for (const entry of searchPath.split(':')) {
     if (!path.isAbsolute(entry) || climbs(entry)) return null;
     const exe = path.join(entry, name);
@@ -207,7 +214,7 @@ interface GitOptions {
 
 /**
  * The PATH that git and what it starts (git-lfs, a shell for a filter) search: absolute folders
- * outside the repository only, as for git itself (see findGit). Git runs filters in the working
+ * outside the repository and the temp folders only, as for git itself (see findGit). Git runs filters in the working
  * tree, where a relative entry would find a program the agent put there.
  */
 export function outsidePath(searchPath: string, cwd: string, win: boolean): string {
@@ -215,7 +222,7 @@ export function outsidePath(searchPath: string, cwd: string, win: boolean): stri
   const known = outsidePaths.get(key);
   if (known !== undefined) return known;
   const sep = win ? ';' : ':';
-  const bounds = boundsFor(cwd);
+  const bounds = untrustedFolders(cwd);
   const out = searchPath
     .split(sep)
     .filter((entry) => {
@@ -372,8 +379,21 @@ export function resolveTree(root: string, rev: string): string {
     const own = git(root, ['rev-parse', '--verify', '--quiet', `${rev}^{tree}`], { store: 'shared', allowFail: true }).trim();
     if (own) return own;
   }
-  if (rev === 'HEAD') return emptyTree(root);
-  throw new GitError(`unknown revision: ${rev}`);
+  if (rev === 'HEAD' && unbornHead(root)) return emptyTree(root);
+  throw new GitError(rev === 'HEAD' ? "HEAD names a commit git can't read; run git fsck to find out more" : `unknown revision: ${rev}`);
+}
+
+/**
+ * Whether HEAD is a branch with no commit yet, the one case where it has no tree. A branch that
+ * points at a missing or broken commit is not: read as empty, every committed rule would be lost.
+ */
+function unbornHead(root: string): boolean {
+  if (git(root, ['rev-parse', '--verify', '--quiet', 'HEAD'], { allowFail: true }).trim()) return false;
+  const ref = git(root, ['symbolic-ref', '-q', 'HEAD'], { allowFail: true }).trim();
+  if (!ref) return false;
+  // Listed, or warned about as broken: the branch is there.
+  const listed = run(root, ['for-each-ref', '--format=%(refname)', ref]);
+  return listed.status === 0 && !listed.stdout.split('\n').includes(ref) && !listed.stderr.includes(ref);
 }
 
 // ---------------------------------------------------------------- goalposts' own git folder

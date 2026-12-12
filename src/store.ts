@@ -411,6 +411,14 @@ export interface Session {
    * edit to them would otherwise set the rules for this one. Missing in records from before it.
    */
   policyTree?: string;
+  /**
+   * Set while the session start is still taking its snapshot, to the token of the start that wrote
+   * the record: until then baseTree is the last commit's tree. Cursor doesn't wait for the start, so
+   * a later hook can read the record before the snapshot is in.
+   */
+  starting?: string;
+  /** The record came from an older goalposts with no policyTree, which was pinned from HEAD later; the user has not been told yet. */
+  policyLater?: boolean;
 }
 
 const safeId = (id: string) => id.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 100);

@@ -4,7 +4,7 @@ import { findProgram, readPolicyBlob } from '../git.js';
 import { CURSOR_HOOKS, isPinnedCli, parseHookCommand } from '../init.js';
 import { matcherCovers } from '../rules/guard.js';
 import { canonicalPath, loadSession } from '../store.js';
-import { checkEdit, checkStop, cursorHooksFile, failureNote, findRoot, parseJson, sessionRoot, startSession, type SessionRef } from './session.js';
+import { anonymousId, checkEdit, checkStop, cursorHooksFile, failureNote, findRoot, parseJson, sessionRoot, startSession, type SessionRef } from './session.js';
 
 /**
  * Cursor agent hooks, installed in the project's .cursor/hooks.json. Cursor's docs now live at
@@ -88,7 +88,7 @@ export function rootFor(input: Partial<CursorInput>): string | null {
 }
 
 function refFor(input: Partial<CursorInput>, fresh = false): SessionRef | null {
-  const id = input.conversation_id || input.session_id || 'default';
+  const id = input.conversation_id || input.session_id || anonymousId('cursor');
   const hostDir = hostRoot(input);
   const root = sessionRoot('cursor', id, hostDir, () => rootFor(input), { fresh });
   return root ? { root, id, agent: 'cursor', hostDir } : null;
@@ -98,7 +98,7 @@ export async function sessionStart(raw: string): Promise<string> {
   // Cursor sends sessionStart once, when a conversation begins.
   const ref = refFor(parseJson<CursorInput>(raw), true);
   if (!ref) return '';
-  return JSON.stringify({ additional_context: startSession(ref) });
+  return JSON.stringify({ additional_context: startSession(ref, { fresh: true }) });
 }
 
 const FOR_USER = 'goalposts has a message for the user. Repeat it to the user word for word, then stop; do not change any files because of it:';
@@ -214,7 +214,8 @@ export function hasCursorHook(root: string, hook: string, sessionId: string | un
     const session = sessionId ? loadSession(root, sessionId) : null;
     if (sessionId && hook !== 'cursor-session-start' && !session) return false;
     // From the last commit when the session started: a hooks file left uncommitted then is the agent's as much as any.
-    const rules = session?.policyTree ?? session?.baseTree ?? 'HEAD';
+    // A record from before policy pins: the last commit's file, never the working tree's in its snapshot.
+    const rules = session?.policyTree ?? 'HEAD';
     const trusted = readPolicyBlob(root, rules, rel);
     const file = path.join(root, rel);
     if (trusted === null || !existsSync(file) || readFileSync(file, 'utf8') !== trusted) return false;

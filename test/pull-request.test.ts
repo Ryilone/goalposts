@@ -8,7 +8,7 @@ import { git, mergeTree } from '../src/git.js';
 import { runInit, workflowFor } from '../src/init.js';
 import { resolveSelection } from '../src/selection.js';
 import { VERSION } from '../src/version.js';
-import { repo, rules, tempDir } from './helpers.js';
+import { outsideTemp, PROJECT_IN_TEMP, repo, rules, tempDir } from './helpers.js';
 
 const test = (names: string[]) => `import { it, expect } from 'vitest';\n${names.map((n) => `it('${n}', () => { expect(1).toBe(1); });`).join('\n')}\n`;
 
@@ -165,12 +165,11 @@ describe('--base and history that hides a removal', () => {
   });
 
   // A stand-in git without `merge-tree --write-tree` (before 2.38). A shell script on PATH, so not on Windows.
-  it.skipIf(process.platform === 'win32')('refuses with an old git when there is more than one merge base', () => {
+  it.skipIf(process.platform === 'win32' || PROJECT_IN_TEMP)('refuses with an old git when there is more than one merge base', () => {
     const r = oursMerge();
     const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
-    // Outside the repository: goalposts runs no git from inside it.
-    const bin = path.join(tempDir(), 'old-git');
-    mkdirSync(bin);
+    // Outside the repository and the temp folders: goalposts runs no git from either.
+    const bin = outsideTemp('old-git-');
     writeFileSync(path.join(bin, 'git'), `#!/bin/sh\nfor a in "$@"; do [ "$a" = merge-tree ] && { echo 'usage: git merge-tree <base-tree> <branch1> <branch2>' >&2; exit 129; }; done\nexec '${realGit}' "$@"\n`);
     chmodSync(path.join(bin, 'git'), 0o755);
     const saved = process.env.PATH;

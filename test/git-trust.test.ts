@@ -4,13 +4,14 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { deflateSync } from 'node:zlib';
-import { describe, expect, it, onTestFinished } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { buildChangeSet } from '../src/changeset.js';
 import { splitPatch } from '../src/diff.js';
 import { runChecks } from '../src/engine.js';
 import { diffPatch, findGit, findProgram, git, gitPath, outsidePath, readBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, UntrustedRepoError } from '../src/git.js';
+import { canonicalPath, isWithin } from '../src/store.js';
 import { resolveSelection } from '../src/selection.js';
-import { only, repo, rules, tempDir, type Repo } from './helpers.js';
+import { only, outsideTemp, PROJECT_IN_TEMP, repo, rules, tempDir, type Repo } from './helpers.js';
 
 /**
  * The agent can write the working tree and everything in .git: the index, the config, hooks,
@@ -19,6 +20,8 @@ import { only, repo, rules, tempDir, type Repo } from './helpers.js';
  */
 
 const posixOnly = it.skipIf(process.platform === 'win32');
+/** Tests that put a stand-in git on PATH, which has to be outside every temp folder to be run. */
+const withFakeGit = it.skipIf(process.platform === 'win32' || PROJECT_IN_TEMP);
 
 const TEST = "import { it, expect } from 'vitest';\nimport { add } from './add';\nit('adds', () => { expect(add(1, 2)).toEqual(3); });\n";
 const SKIPPED = TEST.replace("it('adds'", "it.skip('adds'");
@@ -102,6 +105,32 @@ describe('git runs nothing from the repository', () => {
       expect(findGit(['bin', path.join(r.root, 'bin')].join(sep), r.root, win)).toBeNull();
     }
     expect(path.isAbsolute(gitPath())).toBe(true);
+  });
+
+  it('reads only a branch with no commit yet as an empty HEAD', () => {
+    const empty = tempDir();
+    git(empty, ['init', '-q']);
+    expect(resolveTree(empty, 'HEAD')).toBe(git(empty, ['hash-object', '-t', 'tree', '--stdin'], { input: '' }).trim());
+    // A branch that points at a commit that isn't there: an error, not an empty repository.
+    const r = repo({ 'goalposts.config.json': '{ "testFiles": ["verify/**"] }\n' });
+    const branch = git(r.root, ['symbolic-ref', '-q', 'HEAD']).trim();
+    writeFileSync(path.join(r.root, '.git', ...branch.split('/')), `${'1'.repeat(40)}\n`);
+    expect(() => resolveTree(r.root, 'HEAD')).toThrow(/HEAD names a commit git can't read/);
+  });
+
+  posixOnly('runs no git, and lets git run nothing, from a temp folder', () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    // The agent's sandbox can write the temp folders: a git there, first on PATH, is passed over.
+    const temp = tempDir();
+    writeFileSync(path.join(temp, 'git'), '#!/bin/sh\n', { mode: 0o755 });
+    const searchPath = `${temp}:${process.env.PATH}`;
+    vi.stubEnv('PATH', searchPath);
+    try {
+      expect(isWithin(canonicalPath(temp), canonicalPath(gitPath(r.root)))).toBe(false);
+      expect(outsidePath(searchPath, r.root, false).split(':')).not.toContain(temp);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('never runs a planted fsmonitor command', async () => {
@@ -233,15 +262,8 @@ describe('git runs nothing from the repository', () => {
   });
 });
 
-describe.skipIf(process.platform === 'win32')('a bare program name is trusted only where the shell would find it', () => {
-  /** A folder outside every temp folder, as an installed program's would be. */
-  const outside = () => {
-    const cache = path.join(import.meta.dirname, '..', 'node_modules', '.cache');
-    mkdirSync(cache, { recursive: true });
-    const dir = mkdtempSync(path.join(cache, 'goalposts-path-'));
-    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
-    return dir;
-  };
+describe.skipIf(process.platform === 'win32' || PROJECT_IN_TEMP)('a bare program name is trusted only where the shell would find it', () => {
+  const outside = () => outsideTemp('goalposts-path-');
   const program = (dir: string) => {
     mkdirSync(dir, { recursive: true });
     writeFileSync(path.join(dir, 'goalposts'), '#!/bin/sh\nexit 0\n');
@@ -467,8 +489,8 @@ describe("a snapshot is never read through the repository's object store", () =>
   /** A git on PATH that logs every command run with the repository's store as an alternate, with its input. A shell script, so not on Windows. */
   function loggingGit() {
     const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
-    // Outside the repository: a git in it is never run.
-    const bin = tempDir();
+    // Outside the repository and the temp folders: a git in either is never run.
+    const bin = outsideTemp();
     const log = path.join(bin, 'log');
     writeFileSync(
       path.join(bin, 'git'),
@@ -489,7 +511,7 @@ describe("a snapshot is never read through the repository's object store", () =>
     };
   }
 
-  posixOnly('compares the working tree with a commit in its own store', () => {
+  withFakeGit('compares the working tree with a commit in its own store', () => {
     const r = repo({ ...SOURCE, 'src/add.test.ts': TEST }).write({ 'src/add.test.ts': SKIPPED });
     const snapshot = snapshotWorktree(r.root);
     const logging = loggingGit();
@@ -501,7 +523,7 @@ describe("a snapshot is never read through the repository's object store", () =>
     expect(logging.shared()).not.toContain(blobIdOf(SKIPPED));
   });
 
-  posixOnly('merges the working tree into a base in its own store', () => {
+  withFakeGit('merges the working tree into a base in its own store', () => {
     const r = repo({ ...SOURCE, 'src/add.test.ts': TEST });
     git(r.root, ['switch', '-q', '-c', 'feature']);
     git(r.root, ['switch', '-q', 'main']);

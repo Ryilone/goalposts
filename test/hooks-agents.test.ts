@@ -11,7 +11,7 @@ import { startSession } from '../src/hooks/session.js';
 import { runInit } from '../src/init.js';
 import { resolveSelection } from '../src/selection.js';
 import { addAccepted, loadLastReport, loadSession } from '../src/store.js';
-import { only, repo, tempDir } from './helpers.js';
+import { only, outsideTemp, PROJECT_IN_TEMP, repo, tempDir } from './helpers.js';
 
 const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
 const SKIPPED = TEST.replace("it('works'", "it.skip('works'");
@@ -142,17 +142,14 @@ describe('Claude Code hooks run by Cursor', () => {
    * a temp folder, which findProgram never trusts: in this project's node_modules/.cache.
    */
   function goalpostsOnPath(): string {
-    const cache = path.join(import.meta.dirname, '..', 'node_modules', '.cache');
-    mkdirSync(cache, { recursive: true });
-    const bin = mkdtempSync(path.join(cache, 'goalposts-test-bin-'));
-    onTestFinished(() => rmSync(bin, { recursive: true, force: true }));
+    const bin = outsideTemp();
     writeFileSync(path.join(bin, 'goalposts'), '#!/bin/sh\nexit 0\n');
     chmodSync(path.join(bin, 'goalposts'), 0o755);
     vi.stubEnv('PATH', `${bin}${path.delimiter}${process.env.PATH ?? ''}`);
     return bin;
   }
 
-  it.skipIf(process.platform === 'win32')('step aside when the repo also has the goalposts Cursor hooks', async () => {
+  it.skipIf(PROJECT_IN_TEMP || process.platform === 'win32')('step aside when the repo also has the goalposts Cursor hooks', async () => {
     goalpostsOnPath();
     try {
       const r = repo({ 'a.test.ts': TEST });
@@ -187,7 +184,7 @@ describe('Claude Code hooks run by Cursor', () => {
     }
   });
 
-  it.skipIf(process.platform === 'win32')('do not step aside when the shell would find another goalposts first', async () => {
+  it.skipIf(PROJECT_IN_TEMP || process.platform === 'win32')('do not step aside when the shell would find another goalposts first', async () => {
     goalpostsOnPath();
     try {
       const r = repo({ 'a.test.ts': TEST });
@@ -203,7 +200,7 @@ describe('Claude Code hooks run by Cursor', () => {
     }
   });
 
-  it.skipIf(process.platform === 'win32')('do not step aside for a goalposts Cursor hook that is set to let the agent go', async () => {
+  it.skipIf(PROJECT_IN_TEMP || process.platform === 'win32')('do not step aside for a goalposts Cursor hook that is set to let the agent go', async () => {
     goalpostsOnPath();
     try {
       const stopEntry = (entry: object) => ({ version: 1, hooks: { stop: [{ command: 'goalposts hook cursor-stop', ...entry }] } });
@@ -263,7 +260,7 @@ describe('Claude Code hooks run by Cursor', () => {
 
   const initHooks = JSON.stringify({ version: 1, hooks: { stop: [{ command: 'goalposts hook cursor-stop', timeout: 120, loop_limit: null }] } });
 
-  it.skipIf(process.platform === 'win32')('do not step aside for Cursor hooks left uncommitted when the session started', async () => {
+  it.skipIf(PROJECT_IN_TEMP || process.platform === 'win32')('do not step aside for Cursor hooks left uncommitted when the session started', async () => {
     goalpostsOnPath();
     try {
       const r = repo({ 'a.test.ts': TEST });
@@ -277,7 +274,7 @@ describe('Claude Code hooks run by Cursor', () => {
     }
   });
 
-  it.skipIf(process.platform === 'win32')("read the hooks file of the folder Cursor opened, not the repository's top", async () => {
+  it.skipIf(PROJECT_IN_TEMP || process.platform === 'win32')("read the hooks file of the folder Cursor opened, not the repository's top", async () => {
     goalpostsOnPath();
     try {
       // Cursor opened packages/app, so it reads packages/app/.cursor/hooks.json, which has no goalposts hook.
@@ -297,7 +294,7 @@ describe('Claude Code hooks run by Cursor', () => {
     }
   });
 
-  it.skipIf(process.platform === 'win32')('do not step aside for a bare goalposts that is not on PATH, or whose first match is in the repository', async () => {
+  it.skipIf(PROJECT_IN_TEMP || process.platform === 'win32')('do not step aside for a bare goalposts that is not on PATH, or whose first match is in the repository', async () => {
     const r = repo({ 'a.test.ts': TEST, '.cursor/hooks.json': initHooks });
     await cursor.sessionStart(JSON.stringify({ ...cursorCommon(r.root, 'sessionStart'), session_id: 'c1' }));
     r.write({ 'a.test.ts': SKIPPED });

@@ -1,9 +1,10 @@
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterAll, afterEach } from 'vitest';
+import { afterAll, afterEach, onTestFinished } from 'vitest';
 import { runChecks, type CheckOptions } from '../src/engine.js';
 import { git } from '../src/git.js';
+import { isWithin, tempFolders } from '../src/store.js';
 import { resolveSelection } from '../src/selection.js';
 import type { Finding, Report } from '../src/types.js';
 
@@ -20,6 +21,23 @@ delete process.env.CURSOR_PROJECT_DIR;
 afterEach(() => {
   while (made.length) rmSync(made.pop()!, { recursive: true, force: true });
 });
+
+const projectRoot = path.join(import.meta.dirname, '..');
+
+/**
+ * Whether this checkout is itself in a temp folder, where no folder in it can stand in for an
+ * installed program's: tests that need one are skipped there.
+ */
+export const PROJECT_IN_TEMP = tempFolders().some((t) => isWithin(t, realpathSync.native(projectRoot)));
+
+/** A new folder outside the repository and every temp folder, as an installed program's would be. */
+export function outsideTemp(prefix = 'goalposts-test-bin-'): string {
+  const cache = path.join(projectRoot, 'node_modules', '.cache');
+  mkdirSync(cache, { recursive: true });
+  const dir = mkdtempSync(path.join(cache, prefix));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
 
 export class Repo {
   constructor(readonly root: string) {}

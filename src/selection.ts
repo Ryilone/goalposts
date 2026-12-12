@@ -27,7 +27,8 @@ export function resolveSelection(root: string, sel: Selection): Resolved {
     return {
       mode: 'session',
       session,
-      cs: buildChangeSet({ root, baseTree: session.baseTree, headTree: head, policyTree: session.policyTree, baseLabel: `session start (${session.startedAt.slice(0, 16).replace('T', ' ')})`, headLabel: 'working tree' }),
+      // A record from before policy pins: the last commit's rules, never those in the start's snapshot.
+      cs: buildChangeSet({ root, baseTree: session.baseTree, headTree: head, policyTree: session.policyTree ?? resolveTree(root, 'HEAD'), baseLabel: `session start (${session.startedAt.slice(0, 16).replace('T', ' ')})`, headLabel: 'working tree' }),
     };
   }
   const labelFor = (rev: string) => {
