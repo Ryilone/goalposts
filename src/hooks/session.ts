@@ -11,7 +11,7 @@ import { guardRules } from '../rules/guard.js';
 import { suppressRules } from '../rules/suppress.js';
 import { testRules } from '../rules/tests.js';
 import { clip } from '../rules/types.js';
-import { acceptedFile, appendHistory, canonicalPath, loadAccepted, loadSession, loadTask, recordedSessionRoot, recordSessionRoot, saveLastReport, saveSession, type Session } from '../store.js';
+import { acceptedFile, acceptKey, appendHistory, canonicalPath, loadAccepted, loadSession, loadTask, recordedSessionRoot, recordSessionRoot, saveLastReport, saveSession, type Session } from '../store.js';
 import type { ChangeSet } from '../types.js';
 import { inert } from '../output/inert.js';
 
@@ -154,7 +154,7 @@ export function startSession(ref: SessionRef, opts: { restart?: boolean } = {}):
     // The rules first: Cursor doesn't wait for this hook, so a commit the agent makes during a slow
     // snapshot must not become the commit the session's rules are read from.
     const policyTree = pinPolicy(ref.root, resolveTree(ref.root, 'HEAD'), ref.hostDir);
-    saveSession(ref.root, { id: ref.id, baseTree: snapshotWorktree(ref.root, SESSION_SNAPSHOT), policyTree, startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: loadAccepted(ref.root).map((e) => e.id) });
+    saveSession(ref.root, { id: ref.id, baseTree: snapshotWorktree(ref.root, SESSION_SNAPSHOT), policyTree, startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: loadAccepted(ref.root).map(acceptKey) });
   }
   return SESSION_NOTE;
 }
@@ -178,9 +178,10 @@ export function sessionFor(ref: SessionRef): Session {
  */
 function newAccepts(root: string, session: Session): string | null {
   const local = loadAccepted(root);
+  // By what each accept covers, not its short id, which a second accept can be made to share.
   const seen = new Set(session.acceptedSeen ?? []);
-  const fresh = local.filter((e) => !seen.has(e.id));
-  session.acceptedSeen = [...seen, ...fresh.map((e) => e.id)];
+  const fresh = local.filter((e) => !seen.has(acceptKey(e)));
+  session.acceptedSeen = [...seen, ...fresh.map(acceptKey)];
   if (!fresh.length) return null;
   const list = inert(fresh.slice(0, 5).map((e) => `${e.id}${e.rule ? ` ${e.rule}` : ''}${e.file ? ` in ${e.file}` : ''} ("${clip(e.reason, 60)}")`).join('; '));
   const more = fresh.length > 5 ? ` and ${fresh.length - 5} more` : '';

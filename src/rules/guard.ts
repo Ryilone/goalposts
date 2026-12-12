@@ -3,6 +3,7 @@ import { parse as parseTomlText } from 'smol-toml';
 import { CONFIG_FILE, DEFAULT_IGNORE, DEFAULT_PROTECTED, DEFAULT_TEST_GLOBS, defaultConfig, foldCase, isLefthookConfig, parseConfig, SHARED_ACCEPT_FILE } from '../config.js';
 import { CHECK_WORDS, clip, type Draft, parseYaml, renameViews, type RuleContext, type RuleGroup, stripBom } from './types.js';
 import { filesIn } from '../git.js';
+import { acceptKey, asEntries, type AcceptedEntry } from '../store.js';
 import { SEVERITY_RANK, type FileChange, type Severity } from '../types.js';
 
 function strings(v: unknown, out: string[] = []): string[] {
@@ -427,9 +428,14 @@ function relaxedSettings(text: string | null, ruleDefaults: Map<string, Severity
 }
 
 /** Ids in a shared accepts file, read leniently so that anything a looser reader would take counts as added. */
-function acceptedIds(text: string | null): Set<string> {
+/**
+ * The shared accepts in a version of the file, by what each covers (acceptKey), read at least as
+ * leniently as goalposts reads them. Comparing ids alone would miss an entry kept under its old id
+ * with another finding's digest.
+ */
+function acceptedEntries(text: string | null): Map<string, AcceptedEntry> {
   const v: unknown = text === null ? [] : parseJsonc(stripBom(text), [], { allowTrailingComma: true });
-  return new Set(Array.isArray(v) ? v.map((e) => (e as { id?: unknown })?.id).filter((id): id is string => typeof id === 'string') : []);
+  return new Map(asEntries(v).map((e) => [acceptKey(e), e]));
 }
 
 export const guardRules: RuleGroup = {
@@ -469,8 +475,8 @@ export const guardRules: RuleGroup = {
         }
       } else if (p === SHARED_ACCEPT_FILE) {
         // Shared accepts are read from the base, so new entries do not count here. Once committed they would.
-        const before = acceptedIds(f.before);
-        const added = [...acceptedIds(f.after)].filter((id) => !before.has(id)).sort();
+        const before = acceptedEntries(f.before);
+        const added = [...acceptedEntries(f.after)].filter(([k]) => !before.has(k)).map(([, e]) => e.id).sort();
         if (added.length) {
           out.push({
             rule: 'config/guard-tampered',

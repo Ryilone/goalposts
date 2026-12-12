@@ -111,7 +111,8 @@ export interface HunkRisk {
   oldStart: number;
   score: number;
   reasons: string[];
-  findingIds: string[];
+  /** The digests of the findings in this hunk (a finding's id is the first 8 characters). */
+  findings: string[];
 }
 
 export interface Report {

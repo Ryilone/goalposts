@@ -253,11 +253,22 @@ async function cmdAccept(v: Parsed['values'], ids: string[]) {
   // Only the report goalposts saved outside the repository: what is shown here, and stored with the
   // accept, is what goalposts found, not text an agent wrote into a report of its own.
   const last = loadLastReport(root);
-  const found = ids.map((id) => ({ id, f: last?.findings.find((x) => x.id === id) }));
+  // An id is the start of a finding's digest. Two findings can be made to share 8 characters, so
+  // an id that names more than one is refused rather than taken as the first.
+  const found = ids.map((given) => {
+    const id = given.trim().toLowerCase();
+    if (!/^[0-9a-f]{8,64}$/.test(id)) fail(`${inert(given)} is not a finding id: give the 8 characters shown in brackets, or more of the finding's digest.`);
+    const matches = [...new Map((last?.findings ?? []).filter((x) => (x.digest ?? x.id).startsWith(id)).map((x) => [x.digest ?? x.id, x])).values()];
+    if (matches.length > 1) fail(`${id} names ${matches.length} findings in the last check. Give more of the digest (\`goalposts check --format json\` shows it) to say which.`);
+    return { id, f: matches[0] };
+  });
   const missing = found.filter((x) => !x.f).map((x) => x.id);
-  if (missing.length && !v.force) fail(`not in the last check: ${missing.join(', ')}. Run \`goalposts check\` first, or pass --force.`);
+  if (missing.length && !v.force) fail(`not in the last check: ${missing.join(', ')}. Run \`goalposts check\` first, or pass --force with the finding's full digest.`);
+  // Without the finding, only its full digest says what is accepted: an id alone would cover any finding that shares it.
+  const partial = missing.filter((id) => !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id));
+  if (partial.length) fail(`--force needs the finding's full digest (40 characters, in \`goalposts check --format json\` or a report), not ${partial.join(', ')}.`);
   // What the person is asked to accept: text from the change, made inert so it can't rewrite these lines.
-  for (const { id, f } of found) process.stdout.write(`  ${pc.dim(inert(id))}  ${f ? `${inert(f.rule)}  ${inert(f.file)}${f.line ? `:${f.line}` : ''}\n        ${inert(f.message)}` : '(not in the last check)'}\n`);
+  for (const { id, f } of found) process.stdout.write(`  ${pc.dim(f?.id ?? id.slice(0, 8))}  ${f ? `${inert(f.rule)}  ${inert(f.file)}${f.line ? `:${f.line}` : ''}\n        ${inert(f.message)}` : '(not in the last check)'}\n`);
   if (!v.yes) {
     const rl = createInterface({ input: process.stdin, output: process.stdout });
     const answer = (await rl.question(`Accept ${ids.length === 1 ? 'this finding' : `these ${ids.length} findings`}? [y/N] `)).trim().toLowerCase();
@@ -268,7 +279,11 @@ async function cmdAccept(v: Parsed['values'], ids: string[]) {
     }
   }
   const at = new Date().toISOString();
-  addAccepted(root, found.map(({ id, f }) => ({ id, ...(f?.digest ? { digest: f.digest } : {}), reason, at, rule: f?.rule, file: f?.file, message: f?.message })), Boolean(v.shared));
+  addAccepted(
+    root,
+    found.map(({ id, f }) => (f ? { id: f.id, ...(f.digest ? { digest: f.digest } : {}), reason, at, rule: f.rule, file: f.file, message: f.message } : { id: id.slice(0, 8), digest: id, reason, at })),
+    Boolean(v.shared),
+  );
   process.stdout.write(`Accepted ${ids.length} finding${ids.length === 1 ? '' : 's'}${v.shared ? ' on this machine and in goalposts.accepted.json (it counts in CI from the next change after it is committed)' : ' on this machine'}.\n`);
 }
 

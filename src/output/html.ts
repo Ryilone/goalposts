@@ -45,7 +45,7 @@ function evidence(f: Finding): string {
 
 function findingCard(f: Finding): string {
   const accepted = f.accepted ? `<p class="accepted">Accepted ${esc(when(f.accepted.at))}: ${esc(f.accepted.reason)}</p>` : '';
-  return `<article class="finding sev-${f.severity}${f.accepted ? ' is-accepted' : ''}" data-sev="${f.accepted ? 'accepted' : f.severity}" id="finding-${f.id}">
+  return `<article class="finding sev-${f.severity}${f.accepted ? ' is-accepted' : ''}" data-sev="${f.accepted ? 'accepted' : f.severity}" id="finding-${f.digest ?? f.id}">
   <div class="f-head">
     <span class="sev-dot" aria-hidden="true"></span><span class="sev-label">${SEV_LABEL[f.severity]}</span>
     <span class="rule">${esc(f.rule)}</span>
@@ -64,7 +64,7 @@ function findingCard(f: Finding): string {
 function scopeCard(fs: Finding[], scope: string[]): string {
   const sev = fs[0]!.severity;
   const rows = fs
-    .map((f) => `<li id="finding-${f.id}"><a class="loc" href="#${anchor(f.file)}">${esc(f.file)}</a><button class="id" type="button" data-copy="goalposts accept ${f.id} --reason &quot;&quot;" title="Copy the accept command">${f.id}</button></li>`)
+    .map((f) => `<li id="finding-${f.digest ?? f.id}"><a class="loc" href="#${anchor(f.file)}">${esc(f.file)}</a><button class="id" type="button" data-copy="goalposts accept ${f.id} --reason &quot;&quot;" title="Copy the accept command">${f.id}</button></li>`)
     .join('');
   return `<article class="finding sev-${sev}" data-sev="${sev}">
   <div class="f-head">
@@ -96,32 +96,33 @@ function diffTable(file: FileChange, hunkIndex: number, findings: Finding[]): st
     rows.push(`<tr class="${cls}"><td class="ln">${l.oldNo ?? ''}</td><td class="ln">${l.newNo ?? ''}</td><td class="sg">${sign}</td><td class="code"><code>${esc(l.text) || ' '}</code></td></tr>`);
     const here = [...((l.newNo !== undefined && l.kind !== 'del' ? byNew.get(l.newNo) : undefined) ?? []), ...((l.oldNo !== undefined && l.kind === 'del' ? byOld.get(l.oldNo) : undefined) ?? [])];
     for (const f of here) {
-      if (placed.has(f.id)) continue;
-      placed.add(f.id);
-      rows.push(`<tr class="note sev-${f.severity}"><td colspan="3"></td><td><a href="#finding-${f.id}"><span class="sev-dot" aria-hidden="true"></span>${esc(f.message)}</a></td></tr>`);
+      if (placed.has(f.digest ?? f.id)) continue;
+      placed.add(f.digest ?? f.id);
+      rows.push(`<tr class="note sev-${f.severity}"><td colspan="3"></td><td><a href="#finding-${f.digest ?? f.id}"><span class="sev-dot" aria-hidden="true"></span>${esc(f.message)}</a></td></tr>`);
     }
   }
   if (h.lines.length > shown.length) rows.push(`<tr class="more"><td colspan="3"></td><td>${plural(h.lines.length - shown.length, 'more line')} in this hunk</td></tr>`);
-  const unplaced = findings.filter((f) => !placed.has(f.id));
-  const notes = unplaced.map((f) => `<li class="sev-${f.severity}"><a href="#finding-${f.id}"><span class="sev-dot" aria-hidden="true"></span>${esc(f.message)}</a></li>`).join('');
+  const unplaced = findings.filter((f) => !placed.has(f.digest ?? f.id));
+  const notes = unplaced.map((f) => `<li class="sev-${f.severity}"><a href="#finding-${f.digest ?? f.id}"><span class="sev-dot" aria-hidden="true"></span>${esc(f.message)}</a></li>`).join('');
   return `${notes ? `<ul class="hunk-notes">${notes}</ul>` : ''}<div class="diff-wrap"><table class="diff">${rows.join('')}</table></div>`;
 }
 
 function reviewMap(r: Report, files: FileChange[]): string {
   const byPath = new Map(files.map((f) => [f.path, f]));
-  const findingById = new Map(r.findings.map((f) => [f.id, f]));
+  // By digest: two findings can share the 8 characters shown.
+  const findingByDigest = new Map(r.findings.map((f) => [f.digest ?? f.id, f]));
   const ranked = r.reviewMap.filter((h) => h.score > 0);
   if (!ranked.length) return '';
   const max = Math.max(...ranked.map((h) => h.score));
   const seenFile = new Set<string>();
   const items = ranked.map((h: HunkRisk, i) => {
     const file = byPath.get(h.file);
-    const fs = h.findingIds.map((id) => findingById.get(id)).filter((x): x is Finding => Boolean(x));
+    const fs = h.findings.map((d) => findingByDigest.get(d)).filter((x): x is Finding => Boolean(x));
     const id = seenFile.has(h.file) ? '' : ` id="${anchor(h.file)}"`;
     seenFile.add(h.file);
     const top = fs.reduce<Severity | null>((acc, f) => (acc === 'error' || f.severity === 'error' ? 'error' : acc === 'warning' || f.severity === 'warning' ? 'warning' : 'info'), null);
     const loc = h.hunkIndex >= 0 ? `line ${h.newStart || h.oldStart}` : file?.status === 'deleted' ? 'deleted' : 'whole file';
-    const body = file && h.hunkIndex >= 0 ? diffTable(file, h.hunkIndex, fs) : fs.length ? `<ul class="hunk-notes">${fs.map((f) => `<li class="sev-${f.severity}"><a href="#finding-${f.id}"><span class="sev-dot" aria-hidden="true"></span>${esc(f.message)}</a></li>`).join('')}</ul>` : '';
+    const body = file && h.hunkIndex >= 0 ? diffTable(file, h.hunkIndex, fs) : fs.length ? `<ul class="hunk-notes">${fs.map((f) => `<li class="sev-${f.severity}"><a href="#finding-${f.digest ?? f.id}"><span class="sev-dot" aria-hidden="true"></span>${esc(f.message)}</a></li>`).join('')}</ul>` : '';
     return `<details class="hunk"${id}${i < 6 ? ' open' : ''}>
   <summary>
     <span class="rank">${i + 1}</span>

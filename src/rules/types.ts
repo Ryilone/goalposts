@@ -13,7 +13,11 @@ export interface RuleContext {
   ruleDefaults: Map<string, Severity>;
 }
 
-export type Draft = Omit<Finding, 'id' | 'digest' | 'severity'> & { severity?: Finding['severity'] };
+export type Draft = Omit<Finding, 'id' | 'digest' | 'severity'> & {
+  severity?: Finding['severity'];
+  /** About the whole file rather than one thing in it: the finding is bound to the file's versions, so accepting it covers that change only. */
+  wholeFile?: boolean;
+};
 
 export interface Rule {
   meta: RuleMeta;
@@ -91,6 +95,7 @@ export function unreadableDraft(rule: 'tests/unreadable' | 'config/unreadable', 
       : `${file} can no longer be read (binary, over 2 MB, or doesn't parse), so goalposts can't check it.`,
     hint: 'Keep the file as plain text under 2 MB that parses, and make the change you meant to make in it.',
     key: 'unreadable',
+    wholeFile: true,
   };
 }
 

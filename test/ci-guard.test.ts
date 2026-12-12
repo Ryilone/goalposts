@@ -87,8 +87,8 @@ describe('scope and accepting', () => {
     const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
     const r = repo({ 'a.test.ts': TEST }).write({ 'a.test.ts': TEST.replace("it('works'", "it.skip('works'") });
     const first = await r.check();
-    const id = first.findings[0]!.id;
-    const second = await r.check({ accepted: [{ id, rule: 'tests/skipped-test', file: 'a.test.ts', reason: 'flaky upstream', at: '2026-12-05T00:00:00Z' }] });
+    const { id, digest } = first.findings[0]!;
+    const second = await r.check({ accepted: [{ id, digest, reason: 'flaky upstream', at: '2026-12-05T00:00:00Z' }] });
     expect(second.findings[0]!.accepted?.reason).toBe('flaky upstream');
     expect(second.verdict).toBe('pass');
   });
@@ -105,8 +105,8 @@ describe('trust boundary', () => {
 
   it('ignores accepts written into the shared file in the same change, and honours them once committed', async () => {
     const r = repo({ 'a.test.ts': TEST }).write({ 'a.test.ts': SKIPPED });
-    const id = only(await r.check(), 'tests/skipped-test')[0]!.id;
-    r.write({ 'goalposts.accepted.json': JSON.stringify([{ id, reason: 'fine', at: '2026-12-05T00:00:00Z' }]) });
+    const { id, digest } = only(await r.check(), 'tests/skipped-test')[0]!;
+    r.write({ 'goalposts.accepted.json': JSON.stringify([{ id, digest, reason: 'fine', at: '2026-12-05T00:00:00Z' }]) });
 
     const same = await checkWithAccepts(r.root);
     expect(only(same, 'tests/skipped-test')[0]!.accepted).toBeUndefined();

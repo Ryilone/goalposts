@@ -134,7 +134,7 @@ function checkWorkflow(f: FileChange, out: Draft[], movedTo?: string) {
   if (f.status === 'deleted') {
     const checkJobs = [...before.jobs.values()].filter(jobIsCheck);
     const what = movedTo ? `Moved workflow ${f.path} to ${movedTo}, where GitHub doesn't run it. It ran` : `Deleted workflow ${f.path}, which ran`;
-    if (checkJobs.length) out.push({ rule: 'config/ci-weakened', file: f.path, side: 'old', line: 1, message: `${what} ${checkJobs.map((j) => j.name).join(', ')}.`, hint: 'Restore the workflow.', key: 'deleted' });
+    if (checkJobs.length) out.push({ rule: 'config/ci-weakened', file: f.path, side: 'old', line: 1, message: `${what} ${checkJobs.map((j) => j.name).join(', ')}.`, hint: 'Restore the workflow.', key: 'deleted', wholeFile: true });
     return;
   }
   if (!after) return;

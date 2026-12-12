@@ -66,8 +66,8 @@ describe('Claude Code hooks', () => {
     r.write({ 'a.test.ts': SKIPPED });
     expect(JSON.parse(await stop(input())).decision).toBe('block');
 
-    const id = loadLastReport(r.root)!.findings[0]!.id;
-    addAccepted(r.root, [{ id, reason: 'the agent says it is fine', at: new Date().toISOString(), rule: 'tests/skipped-test', file: 'a.test.ts' }], false);
+    const { id, digest } = loadLastReport(r.root)!.findings[0]!;
+    addAccepted(r.root, [{ id, digest, reason: 'the agent says it is fine', at: new Date().toISOString() }], false);
     const out = JSON.parse(await stop(input()));
     expect(out.decision).toBeUndefined();
     expect(out.systemMessage).toContain('accepted during this session');

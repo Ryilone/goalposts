@@ -487,17 +487,30 @@ export interface AcceptedEntry {
   message?: string;
 }
 
-/** Keeps only well-formed entries, so a hand-edited file can't crash a hook. */
-function asEntries(v: unknown): AcceptedEntry[] {
+/**
+ * Keeps only well-formed entries, so a hand-edited file can't crash a hook. An entry with a digest
+ * that isn't one, or whose id isn't the start of its digest, is dropped: read as an old entry
+ * without a digest instead, it would be matched on its id.
+ */
+export function asEntries(v: unknown): AcceptedEntry[] {
   if (!Array.isArray(v)) return [];
   const out: AcceptedEntry[] = [];
   const str = (x: unknown) => (typeof x === 'string' ? x : undefined);
   for (const e of v as Record<string, unknown>[]) {
     if (!e || typeof e !== 'object' || typeof e.id !== 'string' || typeof e.reason !== 'string') continue;
-    const digest = typeof e.digest === 'string' && /^[0-9a-f]{40,64}$/.test(e.digest) ? e.digest : undefined;
+    if (e.digest !== undefined && (typeof e.digest !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(e.digest) || e.digest.slice(0, 8) !== e.id)) continue;
+    const digest = e.digest as string | undefined;
     out.push({ id: e.id, ...(digest ? { digest } : {}), reason: e.reason, at: str(e.at) ?? '', rule: str(e.rule), file: str(e.file), message: str(e.message) });
   }
   return out;
+}
+
+/**
+ * What an accept covers, as a string to compare: its digest, or for an old entry its id with the
+ * rule, file and message it is matched on. Two entries that share an 8-character id are two accepts.
+ */
+export function acceptKey(e: AcceptedEntry): string {
+  return e.digest ?? JSON.stringify([e.id, e.rule ?? null, e.file ?? null, e.message ?? null]);
 }
 
 /**
@@ -526,9 +539,9 @@ export function loadAccepted(root: string, readBase?: (p: string) => string | nu
  */
 export function addAccepted(root: string, entries: AcceptedEntry[], shared: boolean) {
   const merged = (current: unknown) => {
-    const byId = new Map(asEntries(current).map((e) => [e.id, e]));
-    for (const e of entries) byId.set(e.id, e);
-    return [...byId.values()];
+    const byKey = new Map(asEntries(current).map((e) => [acceptKey(e), e]));
+    for (const e of entries) byKey.set(acceptKey(e), e);
+    return [...byKey.values()];
   };
   let sharedEntries: AcceptedEntry[] | undefined;
   if (shared) {
