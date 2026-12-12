@@ -999,7 +999,7 @@ export function hashBytes(root: string, rel: string, bytes: Buffer): string {
   return id;
 }
 
-const MAX_FILE_BYTES = 2 * 1024 * 1024;
+export const MAX_FILE_BYTES = 2 * 1024 * 1024;
 
 export interface BlobRead {
   text: string | null;
@@ -1016,7 +1016,9 @@ function catBlob(root: string, id: string, store: Store): Buffer | null {
 }
 
 /** Reads a blob by id. Binary (a NUL byte near the start) and oversized blobs have no text. */
-export function readBlobId(root: string, id: string, store: Store = storeFor(root, id)): BlobRead {
+export function readBlobId(root: string, id: string, store: Store = storeFor(root, id), size?: number): BlobRead {
+  // Known to be too large to read as text: not read at all.
+  if (size !== undefined && size > MAX_FILE_BYTES) return { text: null, binary: true };
   const buf = catBlob(root, id, store);
   if (!buf) return { text: null, binary: false };
   if (buf.length > MAX_FILE_BYTES) return { text: null, binary: true };
@@ -1036,6 +1038,25 @@ export function filesIn(root: string, tree: string, dir: string): string[] {
   if (!id) return [];
   const listed = git(root, ['ls-tree', '-z', '--name-only', '--full-tree', id, ...(dir ? ['--', `${dir}/`] : [])], { store: storeFor(root, id), allowFail: true });
   return listed.split('\0').filter(Boolean);
+}
+
+/**
+ * The sizes of blobs, from one git call: what a change would hold in memory is known before any of
+ * it is read. A blob neither store has is left out.
+ */
+export function blobSizes(root: string, ids: string[], store: Store): Map<string, number> {
+  const out = new Map<string, number>();
+  const want = [...new Set(ids)];
+  if (!want.length) return out;
+  const listed = git(root, ['cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)'], { store, input: `${want.join('\n')}\n`, allowFail: true });
+  for (const line of listed.split('\n')) {
+    const m = /^([0-9a-f]+) blob (\d+)$/.exec(line.trim());
+    if (m) out.set(m[1]!, Number(m[2]));
+  }
+  // A tree from a sparse checkout can point at blobs only the repository holds.
+  const missing = want.filter((id) => !out.has(id));
+  if (store === 'own' && missing.length) for (const [id, size] of blobSizes(root, missing, 'shared')) out.set(id, size);
+  return out;
 }
 
 /** A file in a tree-ish. Symlinks and submodules have no text: what they hold is not the file's contents. */

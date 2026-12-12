@@ -90,7 +90,7 @@ It has no dependencies and works offline. It follows your system's light or dark
 
 The hooks check the repository of the folder you started Claude Code in (`CLAUDE_PROJECT_DIR`), wherever the agent's shell has `cd`-ed since, so an agent can't step into a repository of its own and have that one checked instead.
 
-A hook that fails for any reason prints to stderr and lets the agent continue, so a bug in goalposts can't trap a session. If the Stop hook fails, it also tells you the session wasn't checked.
+A hook that fails for any reason prints to stderr and lets the agent continue, so a bug in goalposts can't trap a session. If the Stop hook fails, it also tells you the session wasn't checked. That includes a change too large to check, more than 128 MiB of text or a million changed lines, which goalposts refuses before reading it rather than run out of memory, since a hook killed that way can't tell you anything.
 
 ## In Cursor
 
