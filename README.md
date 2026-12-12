@@ -233,7 +233,7 @@ Snapshots of the working tree are taken in goalposts' own git folder, with its o
 | macOS, Linux | `~/.local/state/goalposts/` (or `$XDG_STATE_HOME/goalposts/`) |
 | Windows | `%LOCALAPPDATA%\goalposts\` |
 
-Set `GOALPOSTS_STATE_HOME` to use another folder. Each repository's folder has a `repository.txt` that says which repository it belongs to. The copy of goalposts the agent hooks run is in `runtime/<version>/` in the same place.
+Set `GOALPOSTS_STATE_HOME` to use another folder. It holds snapshots of your working trees, ignored `.env` files included, so on macOS and Linux goalposts makes it private to you (mode 700), and refuses one that belongs to another account, or a link to a folder that others can open. Each repository's folder has a `repository.txt` that says which repository it belongs to. The copy of goalposts the agent hooks run is in `runtime/<version>/` in the same place.
 
 With [Claude Code's sandbox](https://code.claude.com/docs/en/sandboxing) on, the agent's shell can only write inside the project and the temp folder, so it can't edit that state or the copy the hooks run, while goalposts' hooks run outside the sandbox and can. That makes the sandbox the setting to use with goalposts. When goalposts runs inside the sandbox, as when the agent runs `goalposts check`, it can't save its outputs: it says so in one line on stderr and goes on, and `report` writes the review map to a new temp folder instead.
 

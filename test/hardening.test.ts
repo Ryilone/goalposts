@@ -1,6 +1,7 @@
 import { execFileSync, execSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import * as claude from '../src/hooks/claude.js';
@@ -10,7 +11,7 @@ import { git, gitDir } from '../src/git.js';
 import { pinRuntime, runInit } from '../src/init.js';
 import { resolveSelection } from '../src/selection.js';
 import { runChecks } from '../src/engine.js';
-import { addAccepted, appendHistory, isReadOnlyError, isWithin, loadAccepted, loadLastReport, readHistory, saveLastReport, stateHome, trustedDir, UnsafePathError, writeInside, writeUserFile } from '../src/store.js';
+import { addAccepted, appendHistory, isReadOnlyError, isWithin, loadAccepted, loadLastReport, privateStateHome, readHistory, saveLastReport, stateHome, trustedDir, UnsafePathError, writeInside, writeUserFile } from '../src/store.js';
 import { relativeToRoot } from '../src/hooks/session.js';
 import { fakeInstall, link, repo, tempDir } from './helpers.js';
 
@@ -613,6 +614,30 @@ describe('the state folder', () => {
       process.env.GOALPOSTS_STATE_HOME = old;
       await r.check();
       expect(statSync(old).mode & 0o777).toBe(0o700);
+    } finally {
+      process.env.GOALPOSTS_STATE_HOME = saved;
+    }
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)("refuses another account's folder, or a link to a folder others can open", () => {
+    const saved = process.env.GOALPOSTS_STATE_HOME;
+    const parent = tempDir();
+    try {
+      // The system's temp folder belongs to root, who can read whatever goalposts keeps there.
+      process.env.GOALPOSTS_STATE_HOME = existsSync('/tmp') ? '/tmp' : os.tmpdir();
+      expect(() => privateStateHome()).toThrow(/belongs to another account/);
+      // A link to a folder of the user's own that others can open: refused, and the folder left as it is.
+      const shared = path.join(parent, 'shared');
+      mkdirSync(shared);
+      chmodSync(shared, 0o755);
+      const link = path.join(parent, 'link');
+      symlinkSync(shared, link);
+      process.env.GOALPOSTS_STATE_HOME = link;
+      expect(() => privateStateHome()).toThrow(/is a link to a folder other accounts can open/);
+      expect(statSync(shared).mode & 0o777).toBe(0o755);
+      // Once the user closes it, it is used.
+      chmodSync(shared, 0o700);
+      expect(privateStateHome()).toBe(link);
     } finally {
       process.env.GOALPOSTS_STATE_HOME = saved;
     }

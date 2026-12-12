@@ -41,25 +41,39 @@ export function stateHome(): string {
  */
 let privateHome: string | undefined;
 
+/** A state folder goalposts won't keep snapshots in, and why. */
+export class StateHomeError extends Error {}
+
 /**
  * The state folder, made if it is missing and closed to everyone but its owner. It holds snapshots of
  * whole working trees, ignored .env files included, in a git store whose objects git makes readable
  * by anyone who can reach them, so the folder above them is what keeps other accounts out. Only the
- * group and other bits are cleared: a folder the owner can't write stays that way.
+ * group and other bits are cleared: a folder the owner can't write stays that way. A folder of
+ * another account's, or a link to one others can open, is refused rather than written into: its
+ * owner can read it whatever its mode, and closing the target of a link would change a folder the
+ * user may share on purpose.
  */
 export function privateStateHome(): string {
   const home = stateHome();
   if (privateHome === home) return home;
   try {
     mkdirSync(home, { recursive: true, mode: 0o700 });
-    if (process.platform !== 'win32') {
-      const st = lstatSync(home);
-      if (st.isDirectory() && st.mode & 0o077 && st.uid === process.getuid?.()) chmodSync(home, st.mode & 0o700);
+    const uid = process.getuid?.();
+    if (process.platform !== 'win32' && uid !== undefined) {
+      const link = lstatSync(home).isSymbolicLink();
+      const st = statSync(home);
+      const fix = 'set GOALPOSTS_STATE_HOME to a folder of your own that only you can open';
+      if (!st.isDirectory()) throw new StateHomeError(`the state folder ${home} is not a folder; ${fix}`);
+      if (st.uid !== uid) throw new StateHomeError(`the state folder ${home} belongs to another account, which could read the snapshots goalposts keeps there; ${fix}`);
+      if (st.mode & 0o077) {
+        if (link) throw new StateHomeError(`the state folder ${home} is a link to a folder other accounts can open; make that folder private (chmod 700) or ${fix}`);
+        chmodSync(home, st.mode & 0o700);
+      }
     }
     privateHome = home;
   } catch (e) {
     // A sandboxed shell can't write here. Reading still works, and a write says why it failed.
-    if (!isReadOnlyError(e)) throw e;
+    if (e instanceof StateHomeError || !isReadOnlyError(e)) throw e;
   }
   return home;
 }
