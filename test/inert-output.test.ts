@@ -3,6 +3,7 @@ import { failureNote } from '../src/hooks/session.js';
 import { inert } from '../src/output/inert.js';
 import { formatMarkdown } from '../src/output/markdown.js';
 import { formatForAgent, formatPretty } from '../src/output/text.js';
+import type { Finding, Report } from '../src/types.js';
 import { repo } from './helpers.js';
 
 const ESC = '\x1b';
@@ -33,5 +34,35 @@ describe('text from the change, shown to a person', () => {
     const md = formatMarkdown(await r.check());
     expect(md).toContain('evil');
     expect(md).not.toMatch(/https:\/\/evil|www\.evil|@org/);
+  });
+
+  const reportOf = (f: Partial<Finding>): Report => ({
+    version: 1,
+    tool: { name: 'goalposts', version: '0' },
+    root: '/r',
+    base: 'main',
+    head: 'HEAD',
+    createdAt: '2026-12-11T00:00:00Z',
+    scope: [],
+    files: [],
+    findings: [{ rule: 'config/test-script', severity: 'error', file: 'package.json', id: '12345678', message: 'weakened', ...f } as Finding],
+    reviewMap: [],
+    counts: { error: 1, warning: 0, info: 0 },
+    accepted: 0,
+    verdict: 'fail',
+  });
+
+  it('writes a pull request summary in time that grows with the text, not its square', () => {
+    // A long name with no link in it: matching a scheme before every :// rescanned the run of letters.
+    const t = performance.now();
+    formatMarkdown(reportOf({ message: `${'a'.repeat(200_000)}:` }));
+    expect(performance.now() - t).toBeLessThan(2000);
+  });
+
+  it('writes very long evidence into a pull request summary without overflowing the stack', () => {
+    const after = Array.from({ length: 200_000 }, (_, i) => `\`${i}`).join('\n');
+    const md = formatMarkdown(reportOf({ evidence: { before: 'vitest run', after } }));
+    expect(md).toContain('+ … 199960 more lines');
+    expect(md.length).toBeLessThan(10_000);
   });
 });

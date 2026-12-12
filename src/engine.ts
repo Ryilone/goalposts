@@ -80,17 +80,21 @@ const BOUND_TO_CONTENT = new Set([
 ]);
 const boundToContent = (d: Draft) => BOUND_TO_CONTENT.has(d.rule) || d.wholeFile === true;
 
-/** Both sides of a change, by blob id where known, else by their text. */
+/**
+ * Both sides of a change, by mode and blob id where known, else by their text: the same contents
+ * made executable, or turned into a link, is another change.
+ */
 function contentOf(f: FileChange | undefined): string {
   if (!f) return '';
-  const side = (blob: string | undefined, text: string | null, link: string | undefined) => blob ?? (text !== null || link !== undefined ? createHash('sha1').update(`${text ?? ''}\0${link ?? ''}`).digest('hex') : '-');
-  return `${side(f.oldBlob, f.before, f.oldLinkTarget)}>${side(f.newBlob, f.after, f.linkTarget)}`;
+  const side = (mode: string | undefined, blob: string | undefined, text: string | null, link: string | undefined) =>
+    `${mode ?? ''}:${blob ?? (text !== null || link !== undefined ? createHash('sha1').update(`${text ?? ''}\0${link ?? ''}`).digest('hex') : '-')}`;
+  return `${side(f.oldMode, f.oldBlob, f.before, f.oldLinkTarget)}>${side(f.newMode, f.newBlob, f.after, f.linkTarget)}`;
 }
 
 /** Every file of a change by its versions on both sides. */
 function changeDigest(cs: ChangeSet): string {
   const h = createHash('sha1');
-  for (const f of cs.files) h.update(`${f.oldPath ?? ''}\0${f.path}\0${contentOf(f)}\n`);
+  for (const f of cs.files) h.update(`${f.status}\0${f.oldPath ?? ''}\0${f.path}\0${contentOf(f)}\n`);
   return h.digest('hex');
 }
 
@@ -117,7 +121,7 @@ export async function runChecks(cs: ChangeSet, opts: CheckOptions = {}): Promise
   const ctx: RuleContext = { cs, cfg, m, files, online: opts.online ?? cfg.online, ruleDefaults };
 
   const drafts: Draft[] = [];
-  for (const group of opts.groups ?? RULE_GROUPS) {
+  for (const [index, group] of (opts.groups ?? RULE_GROUPS).entries()) {
     let found: Draft[];
     try {
       found = await group.run(ctx);
@@ -126,7 +130,8 @@ export async function runChecks(cs: ChangeSet, opts: CheckOptions = {}): Promise
       if (e instanceof GitError || e instanceof UntrustedRepoError) throw e;
       // Anything else stops only this group: a file made to throw (nested past the stack, a list
       // too long to spread) would otherwise take every other finding in the change with it.
-      const name = group.rules[0]?.id.split('/')[0] ?? 'some';
+      // Named by the group, not by its rules: the config, CI and guard rules all start with config/.
+      const name = group.name ?? `rule group ${index + 1}`;
       found = [
         {
           rule: 'integrity/check-failed',

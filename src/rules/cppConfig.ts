@@ -29,14 +29,19 @@ const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.i
 function parseTidy(text: string | null): Obj | null | 'broken' {
   if (text === null) return null;
   try {
-    // Often written with `---` and `...` markers around one document.
-    const docs = YAML.parseAllDocuments(stripBom(text));
-    const list = Array.isArray(docs) ? docs : [docs];
-    if (list.some((d) => d.errors.length)) return 'broken';
-    const values = list.map((d) => d.toJS() as unknown).filter((v) => v !== null && v !== undefined);
-    for (const v of values) assertAcyclic(v, new Set(), 0);
-    if (!values.length) return {};
-    return values.every(isObj) ? Object.assign({}, ...values) : 'broken';
+    // Often written with `---` and `...` markers around one document. clang-tidy (LLVM's YAML
+    // reader) reads the first document that isn't empty and nothing after it, not even to find
+    // errors: a setting moved into a second document is dropped. A merge key (`<<`) is an unknown
+    // key it refuses, so it is left as one here, and the settings it would bring in aren't read.
+    const docs = YAML.parseAllDocuments(stripBom(text), { logLevel: 'error' });
+    for (const d of Array.isArray(docs) ? docs : [docs]) {
+      if (d.errors.length) return 'broken';
+      const v: unknown = d.toJS();
+      if (v === null || v === undefined) continue;
+      assertAcyclic(v, new Set(), 0);
+      return isObj(v) ? v : 'broken';
+    }
+    return {};
   } catch {
     return 'broken';
   }

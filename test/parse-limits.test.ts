@@ -1,3 +1,5 @@
+import { chmodSync } from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { testRules } from '../src/rules/tests.js';
 import type { RuleGroup } from '../src/rules/types.js';
@@ -8,10 +10,13 @@ const SKIPPED = TEST.replace("it('works'", "it.skip('works'");
 
 describe('files made to break the checks', () => {
   it('reads a coverlet threshold list of any length', async () => {
-    const r = repo({ 'a.cs': 'class A {}\n' });
+    const r = repo({ 'a.cs': 'class A {}\n', 'x.csproj': '<Project><PropertyGroup><Threshold>80</Threshold></PropertyGroup></Project>\n' });
     // Spread into Math.min, 200,000 values are too many arguments.
     r.write({ 'x.csproj': `<Project><PropertyGroup><Threshold>${Array(200_000).fill('0').join(',')}</Threshold></PropertyGroup></Project>\n` });
-    expect(rules(await r.check())).not.toContain('integrity/check-failed');
+    const report = await r.check();
+    expect(rules(report)).not.toContain('integrity/check-failed');
+    // Read to the end: the lowered threshold is found.
+    expect(report.findings.find((f) => f.rule === 'config/test-config-weakened')?.message).toMatch(/^Lowered the coverage <Threshold> from 80 to 0,0,/);
   });
 
   it('reports a hooks file nested past the parser as no longer JSON', async () => {
@@ -24,22 +29,44 @@ describe('files made to break the checks', () => {
   it('reports a config nested past the parser as unreadable', async () => {
     const r = repo({ 'tools/tsconfig.json': '{ "compilerOptions": { "strict": true } }\n' });
     r.write({ 'tools/tsconfig.json': `{ "compilerOptions": { "strict": true }, "x": ${'['.repeat(20_000)}${']'.repeat(20_000)} }\n` });
-    const found = rules(await r.check());
-    expect(found).not.toContain('integrity/check-failed');
-    expect(found.some((x) => x.startsWith('config/'))).toBe(true);
+    expect(rules(await r.check())).toEqual(['config/unreadable']);
   });
 
   it("keeps the other groups' findings when one group fails", async () => {
     const r = repo({ 'a.test.ts': TEST }).write({ 'a.test.ts': SKIPPED });
-    const broken: RuleGroup = { rules: [{ id: 'lint/x', title: 'x', severity: 'error', description: 'x' }], run: () => { throw new RangeError('Maximum call stack size exceeded'); } };
+    const broken: RuleGroup = { name: 'lint', rules: [{ id: 'lint/x', title: 'x', severity: 'error', description: 'x' }], run: () => { throw new RangeError('Maximum call stack size exceeded'); } };
     const report = await r.check({ groups: [broken, testRules] });
     const failed = report.findings.find((f) => f.rule === 'integrity/check-failed');
     expect(failed?.severity).toBe('error');
     expect(failed?.message).toBe("goalposts' lint checks failed on this change (Maximum call stack size exceeded), so what they look for wasn't checked.");
     expect(rules(report)).toContain('tests/skipped-test');
-    // Accepted, it covers this change only: another that breaks the same checks is a new finding.
-    r.write({ 'a.test.ts': SKIPPED.replace('1 + 1', '2 + 2') });
-    const next = (await r.check({ groups: [broken, testRules] })).findings.find((f) => f.rule === 'integrity/check-failed');
-    expect(next?.id).not.toBe(failed?.id);
+    // Accepted, it covers this change, and only this change: another that breaks the same checks,
+    // even one that only makes a file executable, is a new finding.
+    const accepted = [{ id: failed!.id, digest: failed!.digest, reason: 'known', at: '2026-12-11T00:00:00Z' }];
+    const again = (await r.check({ groups: [broken, testRules], accepted })).findings.find((f) => f.rule === 'integrity/check-failed');
+    expect(again?.accepted).toBeDefined();
+    // A new script, in the change both times: only its mode differs.
+    r.write({ 'run.sh': 'echo hi\n' });
+    chmodSync(path.join(r.root, 'run.sh'), 0o644);
+    const before = (await r.check({ groups: [broken, testRules], accepted })).findings.find((f) => f.rule === 'integrity/check-failed');
+    expect(before?.accepted).toBeUndefined();
+    const run = [{ id: before!.id, digest: before!.digest, reason: 'known', at: '2026-12-11T00:00:00Z' }];
+    expect((await r.check({ groups: [broken, testRules], accepted: run })).findings.find((f) => f.rule === 'integrity/check-failed')?.accepted).toBeDefined();
+    chmodSync(path.join(r.root, 'run.sh'), 0o755);
+    const next = (await r.check({ groups: [broken, testRules], accepted: run })).findings.find((f) => f.rule === 'integrity/check-failed');
+    expect(next).toBeDefined();
+    expect(next?.accepted).toBeUndefined();
+  });
+
+  it('tells apart two groups whose rules share a prefix when both fail', async () => {
+    const r = repo({ 'a.ts': '1\n' }).write({ 'a.ts': '2\n' });
+    const failing = (name: string, id: string): RuleGroup => ({ name, rules: [{ id, title: 'x', severity: 'error', description: 'x' }], run: () => { throw new RangeError('too deep'); } });
+    const report = await r.check({ groups: [failing('config', 'config/a'), failing('CI', 'config/b')] });
+    const failed = report.findings.filter((f) => f.rule === 'integrity/check-failed');
+    expect(failed.map((f) => f.message)).toEqual([
+      "goalposts' config checks failed on this change (too deep), so what they look for wasn't checked.",
+      "goalposts' CI checks failed on this change (too deep), so what they look for wasn't checked.",
+    ]);
+    expect(new Set(failed.map((f) => f.digest)).size).toBe(2);
   });
 });

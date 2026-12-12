@@ -1,5 +1,6 @@
 import type { HistoryEntry } from '../store.js';
 import type { FileChange, Finding, HunkRisk, Report, Severity } from '../types.js';
+import { maxOf } from '../rules/types.js';
 
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
@@ -113,7 +114,7 @@ function reviewMap(r: Report, files: FileChange[]): string {
   const findingByDigest = new Map(r.findings.map((f) => [f.digest ?? f.id, f]));
   const ranked = r.reviewMap.filter((h) => h.score > 0);
   if (!ranked.length) return '';
-  const max = Math.max(...ranked.map((h) => h.score));
+  const max = maxOf(ranked.map((h) => h.score));
   const seenFile = new Set<string>();
   const items = ranked.map((h: HunkRisk, i) => {
     const file = byPath.get(h.file);

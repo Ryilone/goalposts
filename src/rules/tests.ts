@@ -576,6 +576,7 @@ function checkSnapshot(f: FileChange, out: Draft[]) {
 }
 
 export const testRules: RuleGroup = {
+  name: 'test',
   rules: [
     { id: 'tests/deleted-test-file', title: 'Deleted test file', severity: 'error', description: 'A test file was deleted while the code it tests still exists.' },
     { id: 'tests/removed-test', title: 'Removed test', severity: 'error', description: 'A test case that existed before the change is gone (renames are not counted).' },

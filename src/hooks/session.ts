@@ -271,7 +271,7 @@ export async function checkEdit(ref: SessionRef, filePath: string, cwd?: string)
   const { report } = await runChecks(cs, { config, groups: [testRules, configRules, ciRules, guardRules, suppressRules], accepted: loadAccepted(root, readPolicy) });
   const live = report.findings.filter((f) => !f.accepted && f.severity !== 'info');
   if (!live.length) return null;
-  return formatForAgent(live, report).replace('in this session', `in ${rel}`);
+  return formatForAgent(live, report, { file: rel });
 }
 
 /** For the user when a stop check crashed: the agent was let go, so the session is unchecked. */

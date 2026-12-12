@@ -224,6 +224,7 @@ function checkWorkflow(f: FileChange, out: Draft[], movedTo?: string) {
 }
 
 export const ciRules: RuleGroup = {
+  name: 'CI',
   rules: [{ id: 'config/ci-weakened', title: 'CI weakened', severity: 'error', description: 'A CI job or check step was removed, disabled, or set to ignore failures.' }],
   run(ctx: RuleContext) {
     const out: Draft[] = [];

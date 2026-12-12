@@ -393,6 +393,7 @@ function configKind(p: string): ConfigKind | null {
 }
 
 export const configRules: RuleGroup = {
+  name: 'config',
   rules: [
     { id: 'config/tsconfig-loosened', title: 'TypeScript checks loosened', severity: 'error', description: 'strict or another safety flag was turned off, or files were excluded from type checking.' },
     { id: 'config/typecheck-loosened', title: 'Type checks loosened', severity: 'error', description: 'A type checker or compiler was made less strict: mypy or Pyright strictness lowered, warnings no longer errors, nullable checks off, or files excluded from checking.' },

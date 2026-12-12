@@ -91,6 +91,17 @@ describe('Cursor hooks', () => {
     expect(await cursor.postEdit(JSON.stringify(shell))).toBe('');
   });
 
+  it("names the edited file inertly, whatever is in its name", async () => {
+    // A right-to-left override, and $& that a string replacement would expand.
+    const name = 'a\u202e$&.test.ts';
+    const r = repo({ [name]: TEST });
+    await start(r.root);
+    r.write({ [name]: SKIPPED });
+    const context: string = JSON.parse(await write(r.root, name)).additional_context;
+    expect(context).toContain('goalposts found a change in a\\u202e$&.test.ts that weakens');
+    expect(context).not.toContain('\u202e');
+  });
+
   it('asks the agent to pass on an accept made during the session', async () => {
     const r = repo({ 'a.test.ts': TEST });
     await start(r.root);

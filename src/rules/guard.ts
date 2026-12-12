@@ -477,6 +477,7 @@ function acceptedEntries(text: string | null): Map<string, AcceptedEntry> {
 }
 
 export const guardRules: RuleGroup = {
+  name: 'guard',
   rules: [{ id: 'config/guard-tampered', title: 'Guard tampered', severity: 'error', description: 'The goalposts config, accepted findings, agent hooks or git hooks were changed, moved or removed.' }],
   run(ctx: RuleContext) {
     const out: Draft[] = [];

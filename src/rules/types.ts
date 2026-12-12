@@ -24,6 +24,8 @@ export interface Rule {
 }
 
 export interface RuleGroup {
+  /** What the group checks, unique among the groups run together: it names the group when it fails. */
+  name?: string;
   rules: RuleMeta[];
   run(ctx: RuleContext): Draft[] | Promise<Draft[]>;
 }
@@ -35,7 +37,8 @@ export interface RuleGroup {
  */
 export function parseYaml(text: string, options?: YAML.ParseOptions & YAML.DocumentOptions & YAML.SchemaOptions & YAML.ToJSOptions): unknown {
   // Merge keys (`<<: *base`) are resolved, as the Go, Ruby and other loaders that read these files do.
-  const v: unknown = YAML.parse(text, { merge: true, ...options });
+  // Warnings off: the library prints them, with an excerpt of the file, straight to stderr.
+  const v: unknown = YAML.parse(text, { merge: true, logLevel: 'error', ...options });
   assertAcyclic(v, new Set(), 0);
   return v;
 }

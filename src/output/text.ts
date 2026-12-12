@@ -1,6 +1,6 @@
 import pc from 'picocolors';
 import type { Finding, Report, Severity } from '../types.js';
-import { inertDeep } from './inert.js';
+import { inert, inertDeep } from './inert.js';
 
 const MARK: Record<Severity, string> = { error: '✖', warning: '▲', info: '·' };
 
@@ -83,12 +83,14 @@ export function formatPretty(report: Report, opts: { verbose?: boolean; limit?: 
 }
 
 /** Plain text written for a coding agent: what is wrong and what to do, nothing else. */
-export function formatForAgent(shownFindings: Finding[], r: Report, opts: { attempt?: number; max?: number } = {}): string {
+/** `file` names the one edited file the findings are in, in place of the session. */
+export function formatForAgent(shownFindings: Finding[], r: Report, opts: { attempt?: number; max?: number; file?: string } = {}): string {
   // Shown to the user too, by the agent's harness.
   const findings = inertDeep(shownFindings);
   const lines: string[] = [];
   const n = findings.length;
-  lines.push(`goalposts found ${n === 1 ? 'a change' : `${n} changes`} in this session that weaken${n === 1 ? 's' : ''} tests or checks instead of fixing the code:`);
+  const scope = opts.file === undefined ? 'this session' : inert(opts.file);
+  lines.push(`goalposts found ${n === 1 ? 'a change' : `${n} changes`} in ${scope} that weaken${n === 1 ? 's' : ''} tests or checks instead of fixing the code:`);
   lines.push('');
   findings.slice(0, 15).forEach((f, i) => {
     lines.push(`${i + 1}. ${where(f)} — ${f.message}`);

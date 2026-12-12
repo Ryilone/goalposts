@@ -10,6 +10,7 @@ import { clip, type Draft, type RuleContext, type RuleGroup } from './types.js';
  * the original test.
  */
 export const integrityRules: RuleGroup = {
+  name: 'integrity',
   rules: [
     {
       id: 'integrity/replaced-by-link',

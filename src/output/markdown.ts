@@ -1,4 +1,5 @@
 import type { Finding, Report } from '../types.js';
+import { maxOf } from '../rules/types.js';
 import { inert } from './inert.js';
 import { summaryLine } from './text.js';
 
@@ -13,25 +14,39 @@ function esc(s: string): string {
     .replace(/>/g, '&gt;')
     .replace(/[\\`*_{}[\]()#+!~|-]/g, '\\$&')
     // GitHub links a bare URL or www. name and notifies an @name: a joiner keeps them plain text.
-    .replace(/([a-z][a-z0-9+.-]*):\/\//gi, '$1:\u200d//')
+    // Breaking the :// itself, which a scan finds in one pass; matching the scheme too took time
+    // that grew with the square of a long run of letters.
+    .replace(/:\/\//g, ':\u200d//')
     .replace(/\bwww\./gi, 'www\u200d.')
     .replace(/@/g, '@\u200d');
 }
 
+/** The longest run of backticks in `s`, counted in one pass. */
+function longestRun(s: string): number {
+  let longest = 0;
+  let run = 0;
+  for (let i = 0; i < s.length; i++) {
+    run = s.charCodeAt(i) === 96 ? run + 1 : 0;
+    if (run > longest) longest = run;
+  }
+  return longest;
+}
+
+/** Evidence lines shown per side, in a summary GitHub caps at 1 MiB. */
+const EVIDENCE_LINES = 40;
+
 /** A code span that no backtick inside it can close. */
 function code(s: string): string {
   const text = inert(s.replace(/[\r\n]+/g, ' ')).replace(/\|/g, '\\|');
-  const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length));
-  const fence = '`'.repeat(longest + 1);
+  const fence = '`'.repeat(longestRun(text) + 1);
   return `${fence} ${text} ${fence}`;
 }
 
 /** A fenced block that no line inside it can close. */
 function fenced(lang: string, raw: string[]): string[] {
   const lines = raw.map(inert);
-  const longest = Math.max(0, ...lines.flatMap((l) => l.match(/`+/g) ?? []).map((run) => run.length));
-  const fence = '`'.repeat(Math.max(3, longest + 1));
-  return [`${fence}${lang}`, ...lines, fence];
+  const fence = '`'.repeat(Math.max(3, maxOf(lines.map(longestRun), 0) + 1));
+  return [`${fence}${lang}`].concat(lines, [fence]);
 }
 
 function where(f: Finding): string {
@@ -64,8 +79,13 @@ export function formatMarkdown(r: Report): string {
     out.push('');
     for (const f of withEvidence.slice(0, 30)) {
       out.push(`**${esc(where(f))}** · ${code(f.rule)} · id ${code(f.id)}`);
-      const lines = [...(f.evidence?.before?.split('\n').map((l) => `- ${l}`) ?? []), ...(f.evidence?.after?.split('\n').map((l) => `+ ${l}`) ?? [])];
-      out.push(...fenced('diff', lines));
+      const side = (text: string | undefined, mark: string) => {
+        const all = text?.split('\n') ?? [];
+        const shown = all.slice(0, EVIDENCE_LINES).map((l) => `${mark} ${l}`);
+        return all.length > EVIDENCE_LINES ? shown.concat(`${mark} … ${all.length - EVIDENCE_LINES} more lines`) : shown;
+      };
+      // One line at a time: spread into push, a long evidence block overflows the call stack.
+      for (const line of fenced('diff', side(f.evidence?.before, '-').concat(side(f.evidence?.after, '+')))) out.push(line);
     }
     out.push('</details>');
   }
