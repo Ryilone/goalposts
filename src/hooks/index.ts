@@ -39,7 +39,7 @@ export interface HookResult {
 /** Runs one hook on its input. Never throws: a hook that fails lets the agent go on. */
 export async function callHook(name: string, raw: string): Promise<HookResult> {
   const hook = Object.hasOwn(HOOKS, name) ? HOOKS[name] : undefined;
-  if (!hook) return { code: 2, out: '', err: `goalposts: unknown hook ${name}\n` };
+  if (!hook) return { code: 2, out: '', err: `goalposts: unknown hook ${inert(name)}\n` };
   try {
     return { code: 0, out: await hook.run(raw), err: '' };
   } catch (err) {

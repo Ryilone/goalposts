@@ -1,9 +1,20 @@
 import { spawnSync } from 'node:child_process';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { buildChangeSet, ChangeTooLargeError, singleFileChange } from '../src/changeset.js';
 import { callHook } from '../src/hooks/index.js';
 import { git, resolveTree } from '../src/git.js';
 import { repo } from './helpers.js';
+
+/** Every git command line run, to see what was read: spawnSync, passed straight through. */
+const spawned = vi.hoisted(() => ({ argv: [] as string[][] }));
+vi.mock('node:child_process', async (importOriginal) => {
+  const real = await importOriginal<typeof import('node:child_process')>();
+  const record = (cmd: string, args: readonly string[], opts: object) => {
+    spawned.argv.push([...args]);
+    return real.spawnSync(cmd, args, opts);
+  };
+  return { ...real, spawnSync: record as unknown as typeof real.spawnSync };
+});
 
 const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
 const SKIPPED = TEST.replace("it('works'", "it.skip('works'");
@@ -67,6 +78,12 @@ describe('the limits, counted for every line and byte a change holds', () => {
     const base = tree([['120000', blob('target'), 'conf']]);
     // A link turned file: all of the file is new, and never came from a patch.
     expect(() => build(r.root, base, tree([['100644', blob(lines(2000)), 'conf']]), { diffLines: 1000 })).toThrow(/more than 1,000 lines changed/);
+    // A file whose name a folder takes, read whole by its blob, added or deleted.
+    const file = tree([['100644', blob(lines(2000)), 'assets']]);
+    const folder = tree([['040000', tree([['100644', blob('x\n'), 'x']]), 'assets']]);
+    expect(() => build(r.root, folder, file, { diffLines: 1000 })).toThrow(/more than 1,000 lines changed/);
+    expect(() => build(r.root, file, folder, { diffLines: 1000 })).toThrow(/more than 1,000 lines changed/);
+    expect(build(r.root, folder, file).files.map((f) => f.status).sort()).toEqual(['added', 'deleted']);
   });
 
   it("reads no link target longer than a file system allows", () => {
@@ -74,8 +91,12 @@ describe('the limits, counted for every line and byte a change holds', () => {
     const { blob, tree } = objects(r.root);
     const base = tree([['100644', blob('a\n'), 'a.ts']]);
     const huge = 'x'.repeat(3 * 1024 * 1024);
-    const cs = build(r.root, base, tree([['100644', blob('a\n'), 'a.ts'], ['120000', blob(huge), 'link']]));
+    const id = blob(huge);
+    spawned.argv.length = 0;
+    const cs = build(r.root, base, tree([['100644', blob('a\n'), 'a.ts'], ['120000', id, 'link']]));
     expect(cs.files.find((f) => f.path === 'link')?.linkTarget).toBe(`(a link target of ${huge.length} bytes, longer than any file system allows)`);
+    // Known by its size: its contents were never asked for.
+    expect(spawned.argv.some((a) => a.includes('cat-file') && a.includes(id))).toBe(false);
   });
 
   it('leaves a binary file out of the patch when a text file of its folder\'s name was deleted', () => {

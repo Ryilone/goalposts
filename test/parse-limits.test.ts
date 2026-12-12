@@ -1,6 +1,7 @@
-import { chmodSync } from 'node:fs';
-import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { runChecks } from '../src/engine.js';
+import { git } from '../src/git.js';
+import { resolveSelection } from '../src/selection.js';
 import { testRules } from '../src/rules/tests.js';
 import type { RuleGroup } from '../src/rules/types.js';
 import { repo, rules } from './helpers.js';
@@ -68,15 +69,27 @@ describe('files made to break the checks', () => {
     const accepted = [{ id: failed!.id, digest: failed!.digest, reason: 'known', at: '2026-12-11T00:00:00Z' }];
     const again = (await r.check({ groups: [broken, testRules], accepted })).findings.find((f) => f.rule === 'integrity/check-failed');
     expect(again?.accepted).toBeDefined();
-    // A new script, in the change both times: only its mode differs.
+    // A new script, in the change both times: only its mode differs. Set in git's index, which
+    // holds the bit on every platform (chmod can't set it on Windows), and checked as commits.
+    const base = git(r.root, ['rev-parse', 'HEAD']).trim();
+    const commit = (exec: boolean) => {
+      git(r.root, ['add', '-A']);
+      git(r.root, ['update-index', exec ? '--chmod=+x' : '--chmod=-x', 'run.sh']);
+      git(r.root, ['commit', '-q', '--no-verify', '-m', exec ? 'exec' : 'plain']);
+      return git(r.root, ['rev-parse', 'HEAD']).trim();
+    };
     r.write({ 'run.sh': 'echo hi\n' });
-    chmodSync(path.join(r.root, 'run.sh'), 0o644);
-    const before = (await r.check({ groups: [broken, testRules], accepted })).findings.find((f) => f.rule === 'integrity/check-failed');
+    const plain = commit(false);
+    const exec = commit(true);
+    expect(git(r.root, ['ls-tree', plain, 'run.sh']).split(' ')[0]).toBe('100644');
+    expect(git(r.root, ['ls-tree', exec, 'run.sh']).split(' ')[0]).toBe('100755');
+    const failedIn = async (head: string, accepted: object[]) =>
+      (await runChecks(resolveSelection(r.root, { base, head }).cs, { groups: [broken, testRules], accepted: accepted as never })).report.findings.find((f) => f.rule === 'integrity/check-failed');
+    const before = await failedIn(plain, accepted);
     expect(before?.accepted).toBeUndefined();
     const run = [{ id: before!.id, digest: before!.digest, reason: 'known', at: '2026-12-11T00:00:00Z' }];
-    expect((await r.check({ groups: [broken, testRules], accepted: run })).findings.find((f) => f.rule === 'integrity/check-failed')?.accepted).toBeDefined();
-    chmodSync(path.join(r.root, 'run.sh'), 0o755);
-    const next = (await r.check({ groups: [broken, testRules], accepted: run })).findings.find((f) => f.rule === 'integrity/check-failed');
+    expect((await failedIn(plain, run))?.accepted).toBeDefined();
+    const next = await failedIn(exec, run);
     expect(next).toBeDefined();
     expect(next?.accepted).toBeUndefined();
   });

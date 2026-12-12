@@ -77,10 +77,22 @@ describe('accepts as goalposts reads them from disk', () => {
   it("drop an entry whose digest isn't one, or doesn't start with its id", async () => {
     const r = repo({ 'a.test.ts': TEST }).write({ 'a.test.ts': SKIPPED });
     const f = only(await r.check(), 'tests/skipped-test')[0]!;
-    // Read as an old entry instead, it would be matched on the id alone.
-    for (const digest of ['not-a-digest', `${'0'.repeat(8)}${f.digest!.slice(8)}`]) {
-      writeFileSync(acceptedFile(r.root), JSON.stringify([{ id: f.id, digest, reason: 'x', at }]));
-      expect(only(await checkWithAccepts(r.root), 'tests/skipped-test')[0]!.accepted, digest).toBeUndefined();
+    // Each with the id goalposts 0.2 gave this finding and what it said, so that read as an old
+    // entry instead, it would match; and the right digest under another id.
+    const meta = { rule: f.rule, file: f.file, message: f.message };
+    const released = legacyFindingId(f.rule, f.file, 'test:works');
+    const entries = [
+      { id: released, digest: 'not-a-digest', ...meta },
+      { id: released, digest: `${'0'.repeat(8)}${f.digest!.slice(8)}`, ...meta },
+      { id: '00000000', digest: f.digest, ...meta },
+    ];
+    // The same entry without a digest does match: the cases above differ only in theirs.
+    writeFileSync(acceptedFile(r.root), JSON.stringify([{ id: released, reason: 'x', at, ...meta }]));
+    expect(only(await checkWithAccepts(r.root), 'tests/skipped-test')[0]!.accepted).toBeDefined();
+    for (const e of entries) {
+      writeFileSync(acceptedFile(r.root), JSON.stringify([{ ...e, reason: 'x', at }]));
+      expect(loadAccepted(r.root), e.digest).toEqual([]);
+      expect(only(await checkWithAccepts(r.root), 'tests/skipped-test')[0]!.accepted, e.digest).toBeUndefined();
     }
   });
 

@@ -243,7 +243,7 @@ function cmdTask(v: Parsed['values'], positionals: string[]) {
     return;
   }
   saveTask(root, { description: description || '(no description)', scope, at: new Date().toISOString() });
-  process.stdout.write(`Task set${scope.length ? `; changes outside ${scope.join(', ')} will be flagged` : ''}.\n`);
+  process.stdout.write(`Task set${scope.length ? `; changes outside ${inert(scope.join(', '))} will be flagged` : ''}.\n`);
 }
 
 async function cmdAccept(v: Parsed['values'], ids: string[]) {

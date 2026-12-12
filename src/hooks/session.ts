@@ -211,7 +211,7 @@ function newAccepts(root: string, session: Session): string | null {
   if (!fresh.length) return null;
   const list = inert(fresh.slice(0, 5).map((e) => `${e.id}${e.rule ? ` ${e.rule}` : ''}${e.file ? ` in ${e.file}` : ''} ("${clip(e.reason, 60)}")`).join('; '));
   const more = fresh.length > 5 ? ` and ${fresh.length - 5} more` : '';
-  return `goalposts: ${fresh.length === 1 ? 'a finding was' : `${fresh.length} findings were`} accepted during this session: ${list}${more}. If you did not accept ${fresh.length === 1 ? 'it' : 'them'}, remove ${fresh.length === 1 ? 'it' : 'them'} from ${acceptedFile(root)}.`;
+  return `goalposts: ${fresh.length === 1 ? 'a finding was' : `${fresh.length} findings were`} accepted during this session: ${list}${more}. If you did not accept ${fresh.length === 1 ? 'it' : 'them'}, remove ${fresh.length === 1 ? 'it' : 'them'} from ${inert(acceptedFile(root))}.`;
 }
 
 /**

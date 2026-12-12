@@ -235,9 +235,10 @@ describe('the pull request workflow', () => {
         [
           '#!/bin/bash',
           'set -o pipefail',
-          'jqf=; prev=; for a in "$@"; do [ "$prev" = --jq ] && jqf=$a; prev=$a; done',
+          // Every page only with --paginate, as gh: without it, the first.
+          'jqf=; prev=; pag=; for a in "$@"; do [ "$prev" = --jq ] && jqf=$a; [ "$a" = --paginate ] && pag=1; prev=$a; done',
           'case "$2" in',
-          `  */issues/*/events) ${fixture.events === null ? 'exit 1' : `for f in "${dir}"/events-*; do jq -r "$jqf" "$f" | sed 's/^null$//' || exit 1; done`};;`,
+          `  */issues/*/events) ${fixture.events === null ? 'exit 1' : `for f in "${dir}"/events-*; do jq -r "$jqf" "$f" | sed 's/^null$//' || exit 1; [ -n "$pag" ] || break; done`};;`,
           `  */reviews) jq -r "$jqf" "${dir}/reviews";;`,
           '  */permission) echo write;;',
           '  */pulls/*) echo "$HEAD_SHA $BASE_REF";;',

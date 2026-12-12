@@ -26,6 +26,12 @@ describe('text from the change, shown to a person', () => {
     }
   });
 
+  it('names an unknown hook with its control characters made visible', async () => {
+    const { err } = await callHook('stop\u001b]52;c;cm0gLXJmIH4=\u0007', '{}');
+    expect(err).not.toMatch(/[\u001b\u0007]/);
+    expect(err).toContain('\\x1b]52');
+  });
+
   it('makes C1 controls, bidi overrides and line separators visible too', () => {
     expect(inert('a\x9b2Jb‮c d\te\nf')).toBe('a\\x9b2Jb\\u202ec\\u2028d\te\nf');
     expect(failureNote(`can't read x${ESC}]52;c;ZWNobw==\x07`)).not.toMatch(/[\x07\x1b]/);

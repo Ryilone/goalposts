@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { appendFileSync, chmodSync, closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync, type BigIntStats } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { inert } from './output/inert.js';
 import { SHARED_ACCEPT_FILE } from './config.js';
 import type { Report, Severity } from './types.js';
 
@@ -129,7 +130,7 @@ export function writeOutput(root: string, name: string, what: string, text: stri
     if (!isReadOnlyError(e)) throw e;
     if (!toldReadOnly) {
       toldReadOnly = true;
-      process.stderr.write(`goalposts: could not save ${what} in ${stateHome()} (${(e as NodeJS.ErrnoException).code}); continuing without it. This is expected inside a sandbox.\n`);
+      process.stderr.write(`goalposts: could not save ${what} in ${inert(stateHome())} (${(e as NodeJS.ErrnoException).code}); continuing without it. This is expected inside a sandbox.\n`);
     }
     return null;
   }
