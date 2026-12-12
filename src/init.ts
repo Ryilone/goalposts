@@ -3,9 +3,9 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse as parseJsonc } from 'jsonc-parser';
-import { CONFIG_FILE } from './config.js';
+import { CONFIG_FILE, foldCase } from './config.js';
 import { hooksFolder } from './git.js';
-import { isWithin, privateStateHome, stateHome, writeInside } from './store.js';
+import { canonicalPath, isWithin, privateStateHome, stateHome, writeInside } from './store.js';
 import { VERSION } from './version.js';
 
 export interface InitOptions {
@@ -446,8 +446,10 @@ const HUSKY_NOTE = "a commit runs the goalposts in the project's node_modules, w
 /** What to say about the command a Husky hook runs, which is committed and runs for everyone. */
 function huskyNote(cmd: string): string | undefined {
   if (/^(?:npx(?: --no-install)? )?goalposts$/.test(cmd.trim())) return HUSKY_NOTE;
-  // A path to a cli.js is this machine's; another command of the user's own (pnpm exec goalposts) may well run anywhere.
-  if (parseHookCommand(`${cmd} hook x`)?.runner !== 'node') return undefined;
+  // An absolute path to a cli.js is this machine's; a relative one (a copy committed with the
+  // project) or another command of the user's own (pnpm exec goalposts) may well run anywhere.
+  const c = parseHookCommand(`${cmd} hook x`);
+  if (c?.runner !== 'node' || !c.cli || !path.isAbsolute(c.cli)) return undefined;
   return `it runs ${cmd}, which is on this machine only: add goalposts to the project's devDependencies and use \`npx --no-install goalposts\` there (--command) so the hook runs for everyone`;
 }
 
@@ -457,14 +459,26 @@ function huskyCommand(text: string): string | undefined {
 }
 const GIT_HOOK_HEAD = '#!/bin/sh\n# Added by goalposts init: blocks commits that weaken tests or checks.\n';
 
+/**
+ * Whether git runs Husky's hooks here, or will once the project's install sets Husky up: there is a
+ * .husky folder and core.hooksPath is unset or is the folder Husky sets (.husky/_ from Husky 9,
+ * .husky before), compared as folders, so `.HUSKY/_` on macOS counts. Set to any other folder, even
+ * one inside .husky, git runs that folder's hooks and .husky/pre-commit would never run.
+ */
+function huskyInUse(root: string): boolean {
+  if (!existsSync(path.join(root, '.husky'))) return false;
+  const { hooksPath } = hooksFolder(root);
+  if (hooksPath === null) return true;
+  const target = path.resolve(root, hooksPath);
+  const same = (a: string, b: string) => canonicalPath(a) === canonicalPath(b) || ((process.platform === 'darwin' || process.platform === 'win32') && foldCase(a) === foldCase(b));
+  return [path.join(root, '.husky'), path.join(root, '.husky', '_')].some((d) => same(d, target));
+}
+
 function installGitHook(root: string, cmd: string, husky: boolean, steps: InitStep[]) {
   const line = `${cmd} check --staged`;
   // The hooks folder every worktree shares: a linked worktree's own git folder has none that runs.
   const { shared: git, hooksPath } = hooksFolder(root);
-  // Husky is in use, or will be once the project's install runs it, unless git is set to run hooks
-  // from somewhere else: then a .husky folder is left over, and a hook written there would never run.
-  const huskyActive = husky && (hooksPath === null || isWithin(path.join(root, '.husky'), path.resolve(root, hooksPath)));
-  if (huskyActive) {
+  if (husky) {
     const file = path.join(root, '.husky', 'pre-commit');
     const current = existsSync(file) ? readFileSync(file, 'utf8') : '';
     if (current.includes('goalposts')) {
@@ -667,7 +681,8 @@ export function runInit(root: string, opts: InitOptions): InitStep[] {
   let agentCmd = opts.command;
   let pinned: PinnedRuntime | undefined;
   // git runs .git/hooks/pre-commit as the user, outside any sandbox, so it runs the pinned copy too.
-  const husky = existsSync(path.join(root, '.husky'));
+  // A .husky folder git doesn't run hooks from is left over: the hook goes elsewhere and is pinned.
+  const husky = huskyInUse(root);
   // Pinned before anything is written, so a copy that can't be made leaves the repository as it was.
   if (!agentCmd && (opts.claude || opts.cursor || opts.codex || (opts.gitHook && !husky))) {
     pinned = pinRuntime(opts.packageRoot, root);

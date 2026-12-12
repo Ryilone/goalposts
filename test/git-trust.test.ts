@@ -727,6 +727,24 @@ describe('snapshots hold what is on disk', () => {
     }
   });
 
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('or for an untracked file the session started with, gone in between and back unreadable', () => {
+    const r = repo({ ...SOURCE });
+    r.write({ 'u.test.ts': TEST });
+    const start = snapshotWorktree(r.root, SESSION_SNAPSHOT);
+    // A snapshot in between without it: goalposts' index forgets it.
+    r.write({ 'u.test.ts': null });
+    snapshotWorktree(r.root, SESSION_SNAPSHOT);
+    r.write({ 'u.test.ts': SKIPPED });
+    const file = path.join(r.root, 'u.test.ts');
+    chmodSync(file, 0);
+    try {
+      // Skipped by an add that ignores errors, it would read as deleted.
+      expect(() => snapshotWorktree(r.root, { ...SESSION_SNAPSHOT, baseline: start })).toThrow(/u\.test\.ts/);
+    } finally {
+      chmodSync(file, 0o644);
+    }
+  });
+
   it('runs no filter from the global config but git-lfs', () => {
     const r = repo({ 'a.ts': '1\n', '.gitattributes': '*.ts filter=strip\n' }).write({ 'a.ts': '2\n' });
     const marker = markerFor(r, 'strip');

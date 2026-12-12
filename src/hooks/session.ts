@@ -209,7 +209,7 @@ export async function checkStop(ref: SessionRef, mode: string): Promise<StopResu
   };
 
   // Taken like the start of the session, so ignored configs and sparse entries count alike at both ends.
-  const head = snapshotWorktree(root, SESSION_SNAPSHOT);
+  const head = snapshotWorktree(root, { ...SESSION_SNAPSHOT, baseline: session.baseTree });
   if (head === session.baseTree) return done();
   const cs = buildChangeSet({ root, baseTree: session.baseTree, headTree: head, policyTree: session.policyTree, baseLabel: `session start (${session.startedAt.slice(0, 16).replace('T', ' ')})`, headLabel: 'working tree' });
   if (!cs.files.length) return done();

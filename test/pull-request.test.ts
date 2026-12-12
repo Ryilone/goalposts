@@ -4,7 +4,7 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import YAML from 'yaml';
 import { runChecks } from '../src/engine.js';
-import { git } from '../src/git.js';
+import { git, mergeTree } from '../src/git.js';
 import { runInit, workflowFor } from '../src/init.js';
 import { resolveSelection } from '../src/selection.js';
 import { VERSION } from '../src/version.js';
@@ -137,6 +137,8 @@ describe('--base and history that hides a removal', () => {
     writeFileSync(global, `[merge "text"]\n\tdriver = touch '${marker.replace(/\\/g, '/')}'; true\n`);
     vi.stubEnv('GIT_CONFIG_GLOBAL', global);
     try {
+      // git's own merge ran and found the conflict; with a git too old to merge, the fallback would pass this test without one.
+      expect(mergeTree(r.root, 'main', 'HEAD').kind).toBe('conflict');
       expect(resolveSelection(r.root, { base: 'main', head: 'HEAD' }).cs.baseLabel).toMatch(/branched at/);
       expect(existsSync(marker)).toBe(false);
     } finally {

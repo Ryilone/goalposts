@@ -409,8 +409,15 @@ function checkLefthook(f: FileChange, out: Draft[]) {
     out.push({ rule: 'config/guard-tampered', file: f.path, line: 1, message: `${f.status === 'added' ? 'Added' : 'Changed'} ${f.path}, which overrides the git hooks in the shared lefthook config and can skip or replace its checks.`, hint: 'Restore the file. Git hooks are set by the user, not the agent.', key: 'lefthook-local' });
     return;
   }
-  const was = new Set(lefthookSwitches(before));
-  const added = lefthookSwitches(after).filter((s) => !was.has(s));
+  // Counted, not just named: two identical jobs, one skipped, then both, is a new switch.
+  const was = new Map<string, number>();
+  for (const s of lefthookSwitches(before)) was.set(s, (was.get(s) ?? 0) + 1);
+  const added: string[] = [];
+  for (const s of lefthookSwitches(after)) {
+    const left = was.get(s) ?? 0;
+    if (left > 0) was.set(s, left - 1);
+    else added.push(s);
+  }
   if (added.length) out.push({ rule: 'config/guard-tampered', file: f.path, line: 1, message: `Added ${clip(added.join('; '), 80)} to ${f.path}, which can turn its git hooks off.`, hint: 'Restore the hook.', key: `lefthook-skip:${added.join('|')}` });
 }
 

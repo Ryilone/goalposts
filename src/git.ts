@@ -710,6 +710,12 @@ export interface SnapshotOptions {
    * sparse checkout keeps off the disk is left out at both ends, rather than taken as unchanged.
    */
   session?: boolean;
+  /**
+   * The snapshot this one is compared with, such as the session's start. A file in it that is on
+   * disk now but that git couldn't read (new files are added with errors ignored, as if not there
+   * yet) is an error, not a deletion, even when an earlier snapshot in between didn't have it.
+   */
+  baseline?: string;
 }
 
 /** What the agent hooks pass for the session start and Stop snapshots. */
@@ -881,6 +887,11 @@ export function snapshotWorktree(root: string, opts: SnapshotOptions = {}): stri
       const ignored = git(root, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--', '.', ...NOT_SEARCHED], { ...at, env: { GIT_LITERAL_PATHSPECS: '0' } }).split('\0');
       const read = ignored.filter((p) => p && readEvenIfIgnored(p));
       if (read.length) git(root, ['add', '--force', '--ignore-errors', '--pathspec-from-file=-', '--pathspec-file-nul'], { ...at, input: read.join('\0'), allowFail: true });
+    }
+    if (opts.baseline) {
+      const now = new Set(git(root, ['ls-files', '-z'], at).split('\0'));
+      const was = git(root, ['ls-tree', '-r', '-z', '--name-only', '--full-tree', opts.baseline], { store: storeFor(root, opts.baseline) }).split('\0');
+      for (const p of was) if (p && !now.has(p) && onDisk(root, p, folders) === 'file') assertReadable(root, p);
     }
     // Entries taken from a sparse checkout point at objects only the repository's store holds.
     const tree = git(root, ['write-tree', ...(away.length ? ['--missing-ok'] : [])], at).trim();

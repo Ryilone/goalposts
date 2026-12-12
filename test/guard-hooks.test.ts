@@ -417,6 +417,13 @@ describe('hook files as each agent reads them', () => {
     expect(await guard(r)).toEqual([['error', 'Added pre-commit.jobs["npm test"].skip: true to lefthook.yml, which can turn its git hooks off.']]);
   });
 
+  it('counts a skip added to a second job just like one already skipped', async () => {
+    const job = (skip: boolean) => `    - run: npm test${skip ? '\n      skip: true' : ''}\n`;
+    const r = repo({ 'lefthook.yml': `pre-commit:\n  jobs:\n${job(true)}${job(false)}` });
+    r.write({ 'lefthook.yml': `pre-commit:\n  jobs:\n${job(true)}${job(true)}` });
+    expect(await guard(r)).toEqual([['error', 'Added pre-commit.jobs["npm test"].skip: true to lefthook.yml, which can turn its git hooks off.']]);
+  });
+
   it("reads no switches in lefthook's own settings", async () => {
     const r = repo({ 'lefthook.yml': 'pre-commit:\n  commands:\n    test:\n      run: npm test\n' });
     r.write({ 'lefthook.yml': 'templates:\n  only: docs\npre-commit:\n  commands:\n    test:\n      run: npm test\n' });

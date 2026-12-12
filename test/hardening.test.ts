@@ -144,6 +144,37 @@ describe('agent hooks run a pinned copy of goalposts', () => {
     expect(readFileSync(path.join(r.root, '.husky', 'pre-commit'), 'utf8')).toMatch(/check --staged/);
   });
 
+  it('pins the hook and writes it where git runs hooks when a .husky folder is left over', () => {
+    const r = repo({ '.husky/.keep': '' });
+    r.write({ 'node_modules/.bin/goalposts': '#!/bin/sh\nexit 0\n' });
+    git(r.root, ['config', 'core.hooksPath', '.githooks']);
+    const steps = runInit(r.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) });
+    // The line to add runs the private copy, not the project's install.
+    expect(steps.find((s) => s.what === 'pre-commit hook')?.note).toMatch(/node ".+cli\.js" check --staged/);
+    expect(steps.some((s) => s.what === 'goalposts for hooks')).toBe(true);
+  });
+
+  it('counts only the folders Husky sets as Husky in use', () => {
+    const r = repo({ '.husky/.keep': '' });
+    // A folder inside .husky that isn't Husky's: git runs its hooks, not .husky/pre-commit.
+    git(r.root, ['config', 'core.hooksPath', '.husky/custom']);
+    const steps = runInit(r.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) });
+    expect(steps.find((s) => s.what === 'pre-commit hook')).toMatchObject({ status: 'skipped', path: '.husky/custom' });
+    expect(existsSync(path.join(r.root, '.husky', 'pre-commit'))).toBe(false);
+    if (process.platform === 'darwin' || process.platform === 'win32') {
+      // Husky's folder in another letter case is the same folder there.
+      mkdirSync(path.join(r.root, '.husky', '_'));
+      git(r.root, ['config', 'core.hooksPath', '.HUSKY/_']);
+      runInit(r.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) });
+      expect(readFileSync(path.join(r.root, '.husky', 'pre-commit'), 'utf8')).toMatch(/check --staged/);
+    }
+  });
+
+  it("doesn't call a Husky hook that runs a copy committed with the project machine-specific", () => {
+    const r = repo({ '.husky/pre-commit': 'node "./tools/goalposts/cli.js" check --staged\n' });
+    expect(runInit(r.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) }).find((s) => s.what === 'pre-commit hook')?.note).toBeUndefined();
+  });
+
   it('describes the command the Husky hook already runs', () => {
     const r = repo({ '.husky/pre-commit': 'pnpm exec goalposts check --staged\n' });
     r.write({ 'node_modules/.bin/goalposts': '#!/bin/sh\nexit 0\n' });
