@@ -13,7 +13,7 @@ import { resolveSelection } from '../src/selection.js';
 import { runChecks } from '../src/engine.js';
 import { addAccepted, appendHistory, isReadOnlyError, isWithin, loadAccepted, loadLastReport, privateStateHome, readHistory, saveLastReport, stateHome, trustedDir, UnsafePathError, writeInside, writeUserFile } from '../src/store.js';
 import { relativeToRoot } from '../src/hooks/session.js';
-import { fakeInstall, link, repo, tempDir } from './helpers.js';
+import { fakeInstall, link, repo, rules, tempDir } from './helpers.js';
 
 const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
 const SKIPPED = TEST.replace("it('works'", "it.skip('works'");
@@ -153,6 +153,13 @@ describe('agent hooks run a pinned copy of goalposts', () => {
     // The line to add runs the private copy, not the project's install.
     expect(steps.find((s) => s.what === 'pre-commit hook')?.note).toMatch(/node ".+cli\.js" check --staged/);
     expect(steps.some((s) => s.what === 'goalposts for hooks')).toBe(true);
+  });
+
+  it('takes only a .husky folder for Husky, not a file by that name', () => {
+    const r = repo({ '.husky': 'not a folder\n' });
+    const steps = runInit(r.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) });
+    expect(steps.find((s) => s.what === 'pre-commit hook')?.path).not.toBe('.husky/pre-commit');
+    expect(readFileSync(path.join(r.root, '.husky'), 'utf8')).toBe('not a folder\n');
   });
 
   it('counts only the folders Husky sets as Husky in use', () => {
@@ -453,6 +460,15 @@ describe('writes in the repository never follow a link', () => {
     expect(readFileSync(path.join(r.root, 'summary.md'), 'utf8')).toBe('key=1\n');
   });
 
+  it.skipIf(process.platform === 'win32')('reads a tracked file replaced by a FIFO as deleted, rather than failing the check', async () => {
+    const r = repo({ 'a.test.ts': TEST, 'b.ts': '1\n' });
+    // Once goalposts' own index holds it, as from a session's start.
+    await r.check();
+    rmSync(path.join(r.root, 'a.test.ts'));
+    execFileSync('mkfifo', [path.join(r.root, 'a.test.ts')]);
+    expect(rules(await r.check())).toContain('tests/deleted-test-file');
+  });
+
   it('refuses a summary file that is a folder or a FIFO, at once', () => {
     const r = repo({ 'a.ts': '1\n' });
     mkdirSync(path.join(r.root, 'out'));
@@ -635,6 +651,11 @@ describe('the state folder', () => {
       process.env.GOALPOSTS_STATE_HOME = link;
       expect(() => privateStateHome()).toThrow(/is a link to a folder other accounts can open/);
       expect(statSync(shared).mode & 0o777).toBe(0o755);
+      // Written with a trailing slash, which would look through the link.
+      process.env.GOALPOSTS_STATE_HOME = `${link}/`;
+      expect(() => privateStateHome()).toThrow(/is a link to a folder other accounts can open/);
+      expect(statSync(shared).mode & 0o777).toBe(0o755);
+      process.env.GOALPOSTS_STATE_HOME = link;
       // Once the user closes it, it is used.
       chmodSync(shared, 0o700);
       expect(privateStateHome()).toBe(link);

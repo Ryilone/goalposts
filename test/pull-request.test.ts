@@ -221,7 +221,7 @@ describe('the pull request workflow', () => {
   const hasJq = spawnSync('jq', ['--version']).status === 0;
   it.skipIf(process.platform === 'win32' || !hasJq)('counts only approvals given since the base branch last changed', () => {
     const gate = steps.find((s) => /Pass only if nothing was weakened/.test((s as { name?: string }).name ?? ''))!;
-    /** Runs the step with a fake gh that answers each endpoint with raw API pages, through the step's own --jq filter. */
+    /** Runs the step with a fake gh that answers each endpoint with raw API pages, through the step's own --jq filter, printing null as gh does: as nothing. */
     const run = (fixture: { events: object[][] | null; reviews: object[] }) => {
       const dir = tempDir();
       const bin = path.join(dir, 'bin');
@@ -234,9 +234,10 @@ describe('the pull request workflow', () => {
         path.join(bin, 'gh'),
         [
           '#!/bin/bash',
+          'set -o pipefail',
           'jqf=; prev=; for a in "$@"; do [ "$prev" = --jq ] && jqf=$a; prev=$a; done',
           'case "$2" in',
-          `  */issues/*/events) ${fixture.events === null ? 'exit 1' : `for f in "${dir}"/events-*; do jq -r "$jqf" "$f" || exit 1; done`};;`,
+          `  */issues/*/events) ${fixture.events === null ? 'exit 1' : `for f in "${dir}"/events-*; do jq -r "$jqf" "$f" | sed 's/^null$//' || exit 1; done`};;`,
           `  */reviews) jq -r "$jqf" "${dir}/reviews";;`,
           '  */permission) echo write;;',
           '  */pulls/*) echo "$HEAD_SHA $BASE_REF";;',
@@ -260,6 +261,10 @@ describe('the pull request workflow', () => {
     // When the events can't be read, or don't read as times, no approval counts.
     expect(run({ events: null, reviews: [approval('2026-12-11T12:00:00Z')] })).toBe(1);
     expect(run({ events: [[event('base_ref_changed', 'yesterday')]], reviews: [approval('2026-12-11T12:00:00Z')] })).toBe(1);
+    // Nor when one has no time (gh prints null as an empty line), or a day that doesn't exist.
+    for (const at of [null, '', '2026-02-30T10:00:00Z']) {
+      expect(run({ events: [[event('base_ref_changed', '2026-12-11T09:00:00Z'), { event: 'base_ref_changed', created_at: at }]], reviews: [approval('2026-12-11T12:00:00Z')] }), String(at)).toBe(1);
+    }
   });
 
   it('is what init writes, pinned to this version', () => {

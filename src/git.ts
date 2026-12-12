@@ -448,7 +448,7 @@ const flipCase = (s: string) => s.replace(/[a-z]/gi, (c) => (c === c.toLowerCase
  * flipped is the same folder only when case is folded; folders can't be hard-linked to fake that.
  * Nothing is written.
  */
-function foldsCase(root: string): boolean {
+export function foldsCase(root: string): boolean {
   for (const p of [path.join(root, '.git'), root]) {
     const flipped = path.join(path.dirname(p), flipCase(path.basename(p)));
     if (flipped === p) continue;
@@ -809,7 +809,8 @@ const GONE = new Set(['ENOENT', 'ENOTDIR']);
  * other error is thrown: git skips a file it can't look at and keeps its old entry, so `chmod 000`
  * on the folder of an edited test would leave the edit out. `folders` caches the folders on the way.
  */
-function onDisk(root: string, p: string, folders = new Map<string, 'dir' | 'link' | null>()): 'file' | 'dir' | 'beyond-link' | null {
+/** 'special': a FIFO, socket or device, which git can't record. A link counts as a file. */
+function onDisk(root: string, p: string, folders = new Map<string, 'dir' | 'link' | null>()): 'file' | 'dir' | 'special' | 'beyond-link' | null {
   const parts = p.split('/');
   for (let i = 1; i < parts.length; i++) {
     const dir = parts.slice(0, i).join('/');
@@ -823,7 +824,7 @@ function onDisk(root: string, p: string, folders = new Map<string, 'dir' | 'link
     if (kind === 'link') return 'beyond-link';
   }
   const st = lstatOrNull(root, p);
-  return !st ? null : st.isDirectory() ? 'dir' : 'file';
+  return !st ? null : st.isDirectory() ? 'dir' : st.isFile() || st.isSymbolicLink() ? 'file' : 'special';
 }
 
 function lstatOrNull(root: string, p: string) {
@@ -920,12 +921,17 @@ export function snapshotWorktree(root: string, opts: SnapshotOptions = {}): stri
     // Every path either index holds is looked at first, since `add -u` passes over one it can't
     // look at. A file only goalposts' index held, untracked at the last snapshot, is added below
     // with errors ignored, as new files are, so that one has to open as well, or it would read as deleted.
+    // A tracked file now a FIFO, socket or device holds nothing git can record, and `add -u` would
+    // fail on it (and the check with it): it reads as deleted.
     const toForce: string[] = [];
+    const special: string[] = [];
     for (const p of trackedPaths) {
       const kind = onDisk(root, p, folders);
       if (!ownPaths.has(p) && kind === 'file') toForce.push(p);
+      if (kind === 'special') special.push(p);
     }
     for (const p of untracked) if (onDisk(root, p, folders) === 'file') assertReadable(root, p);
+    if (special.length) git(root, ['update-index', '-z', '--force-remove', '--stdin'], { ...at, input: nul(special) });
     git(root, ['add', '-u'], at);
     if (toForce.length) git(root, ['add', '--force', '--pathspec-from-file=-', '--pathspec-file-nul'], { ...at, input: toForce.join('\0') });
     // New files: one git can't read is left out, as a file not there yet.

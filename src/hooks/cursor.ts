@@ -1,10 +1,9 @@
-import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { findProgram, readPolicyBlob } from '../git.js';
 import { CURSOR_HOOKS, isPinnedCli, parseHookCommand } from '../init.js';
 import { matcherCovers } from '../rules/guard.js';
 import { canonicalPath, loadSession } from '../store.js';
-import { anonymousId, checkEdit, checkStop, cursorHooksFile, failureNote, findRoot, parseJson, sessionRoot, startSession, type SessionRef } from './session.js';
+import { anonymousId, checkEdit, checkStop, cursorHooksFile, readRepoFile, failureNote, findRoot, parseJson, sessionRoot, startSession, type SessionRef } from './session.js';
 
 /**
  * Cursor agent hooks, installed in the project's .cursor/hooks.json. Cursor's docs now live at
@@ -217,8 +216,11 @@ export function hasCursorHook(root: string, hook: string, sessionId: string | un
     // A record from before policy pins: the last commit's file, never the working tree's in its snapshot.
     const rules = session?.policyTree ?? 'HEAD';
     const trusted = readPolicyBlob(root, rules, rel);
-    const file = path.join(root, rel);
-    if (trusted === null || !existsSync(file) || readFileSync(file, 'utf8') !== trusted) return false;
+    if (trusted === null) return false;
+    // A plain file in the repository, byte for byte the same: not a link, a FIFO (which would hang
+    // the hook), or more than the edit check reads.
+    const working = readRepoFile(root, path.join(root, rel));
+    if (!working || !working.bytes.equals(Buffer.from(trusted, 'utf8'))) return false;
     // Cursor requires a schema version; a document without one may not be read at all.
     const doc = JSON.parse(trusted) as unknown;
     if (!isRecord(doc) || !Number.isInteger(doc.version) || (doc.version as number) < 1 || !isRecord(doc.hooks)) return false;

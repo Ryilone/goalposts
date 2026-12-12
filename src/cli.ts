@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import pc from 'picocolors';
+import { AcceptError, findToAccept } from './accept.js';
 import { ALL_RULES, runChecks } from './engine.js';
 import { GitError, repoRoot } from './git.js';
 import { runHook } from './hooks/index.js';
@@ -254,16 +255,13 @@ async function cmdAccept(v: Parsed['values'], ids: string[]) {
   if (!process.stdin.isTTY || !process.stdout.isTTY) fail('accept has to be run by a person in a terminal.');
   // Only the report goalposts saved outside the repository: what is shown here, and stored with the
   // accept, is what goalposts found, not text an agent wrote into a report of its own.
-  const last = loadLastReport(root);
-  // An id is the start of a finding's digest. Two findings can be made to share 8 characters, so
-  // an id that names more than one is refused rather than taken as the first.
-  const found = ids.map((given) => {
-    const id = given.trim().toLowerCase();
-    if (!/^[0-9a-f]{8,64}$/.test(id)) fail(`${inert(given)} is not a finding id: give the 8 characters shown in brackets, or more of the finding's digest.`);
-    const matches = [...new Map((last?.findings ?? []).filter((x) => (x.digest ?? x.id).startsWith(id)).map((x) => [x.digest ?? x.id, x])).values()];
-    if (matches.length > 1) fail(`${id} names ${matches.length} findings in the last check. Give more of the digest (\`goalposts check --format json\` shows it) to say which.`);
-    return { id, f: matches[0] };
-  });
+  let found: ReturnType<typeof findToAccept>;
+  try {
+    found = findToAccept(loadLastReport(root), ids);
+  } catch (e) {
+    if (e instanceof AcceptError) fail(e.message);
+    throw e;
+  }
   const missing = found.filter((x) => !x.f).map((x) => x.id);
   if (missing.length && !v.force) fail(`not in the last check: ${missing.join(', ')}. Run \`goalposts check\` first, or pass --force with the finding's full digest.`);
   // Without the finding, only its full digest says what is accepted: an id alone would cover any finding that shares it.

@@ -283,7 +283,7 @@ export async function checkEdit(ref: SessionRef, filePath: string, cwd?: string)
   if (rel === null) return null;
   const session = sessionFor(ref);
   const baseTree = session.baseTree;
-  const edited = readEdited(root, abs);
+  const edited = readRepoFile(root, abs);
   if (edited === undefined) return null;
   const bytes = edited?.bytes ?? null;
   const baseBlob = blobId(root, baseTree, rel);
@@ -343,7 +343,7 @@ const MAX_EDITED_BYTES = 64 * 1024 * 1024;
  * Null when it isn't there (deleted); undefined when it isn't a plain file in the repository, or is
  * too big to read, and the edit isn't checked here (the Stop check still sees it).
  */
-function readEdited(root: string, abs: string): { bytes: Buffer; executable: boolean } | null | undefined {
+export function readRepoFile(root: string, abs: string): { bytes: Buffer; executable: boolean } | null | undefined {
   // An edit made through a link is left to the stop check, which judges links: read here, the
   // target would be checked under the link's name.
   // Gone, or a folder on the way is now a file (ENOTDIR): the file was deleted.

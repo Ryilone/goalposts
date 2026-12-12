@@ -26,6 +26,8 @@ function lineOf(text: string | null, needle: string): number {
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v);
 
+const withoutMerge = (tags: YAML.Tags) => tags.filter((t) => (typeof t === 'string' ? t !== 'merge' : t.tag !== 'tag:yaml.org,2002:merge'));
+
 function parseTidy(text: string | null): Obj | null | 'broken' {
   if (text === null) return null;
   try {
@@ -33,7 +35,8 @@ function parseTidy(text: string | null): Obj | null | 'broken' {
     // reader) reads the first document that isn't empty and nothing after it, not even to find
     // errors: a setting moved into a second document is dropped. A merge key (`<<`) is an unknown
     // key it refuses, so it is left as one here, and the settings it would bring in aren't read.
-    const docs = YAML.parseAllDocuments(stripBom(text), { logLevel: 'error' });
+    // Not even under %YAML 1.1, whose schema brings merge keys in with it whatever `merge` says.
+    const docs = YAML.parseAllDocuments(stripBom(text), { logLevel: 'error', merge: false, customTags: withoutMerge });
     for (const d of Array.isArray(docs) ? docs : [docs]) {
       if (d.errors.length) return 'broken';
       const v: unknown = d.toJS();

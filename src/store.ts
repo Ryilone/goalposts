@@ -25,7 +25,8 @@ export function canonicalPath(p: string): string {
 
 /** Where per-user state lives: GOALPOSTS_STATE_HOME, else the platform's local state folder. */
 export function stateHome(): string {
-  if (process.env.GOALPOSTS_STATE_HOME) return process.env.GOALPOSTS_STATE_HOME;
+  // Resolved, which drops a trailing slash: with one, the checks below would look at a link's target, not the link.
+  if (process.env.GOALPOSTS_STATE_HOME) return path.resolve(process.env.GOALPOSTS_STATE_HOME);
   if (process.platform === 'win32') return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'goalposts');
   return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state'), 'goalposts');
 }
@@ -67,7 +68,15 @@ export function privateStateHome(): string {
       if (st.uid !== uid) throw new StateHomeError(`the state folder ${home} belongs to another account, which could read the snapshots goalposts keeps there; ${fix}`);
       if (st.mode & 0o077) {
         if (link) throw new StateHomeError(`the state folder ${home} is a link to a folder other accounts can open; make that folder private (chmod 700) or ${fix}`);
-        chmodSync(home, st.mode & 0o700);
+        // Through the folder opened without following a link, once it is known to be the one checked.
+        const fd = openSync(home, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+        try {
+          const now = fstatSync(fd);
+          if (now.dev !== st.dev || now.ino !== st.ino) throw new StateHomeError(`the state folder ${home} changed while goalposts checked it; ${fix}`);
+          fchmodSync(fd, now.mode & 0o700);
+        } finally {
+          closeSync(fd);
+        }
       }
     }
     privateHome = home;

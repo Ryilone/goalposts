@@ -1,10 +1,10 @@
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseJsonText } from './rules/types.js';
 import { CONFIG_FILE, foldCase } from './config.js';
-import { hooksFolder } from './git.js';
+import { foldsCase, hooksFolder } from './git.js';
 import { canonicalPath, isWithin, privateStateHome, stateHome, writeInside } from './store.js';
 import { VERSION } from './version.js';
 
@@ -467,12 +467,36 @@ const GIT_HOOK_HEAD = '#!/bin/sh\n# Added by goalposts init: blocks commits that
  * one inside .husky, git runs that folder's hooks and .husky/pre-commit would never run.
  */
 function huskyInUse(root: string): boolean {
-  if (!existsSync(path.join(root, '.husky'))) return false;
+  const husky = path.join(root, '.husky');
+  try {
+    // A folder: not a file, or a link, by that name.
+    if (!lstatSync(husky).isDirectory()) return false;
+  } catch {
+    return false;
+  }
   const { hooksPath } = hooksFolder(root);
   if (hooksPath === null) return true;
   const target = path.resolve(root, hooksPath);
-  const same = (a: string, b: string) => canonicalPath(a) === canonicalPath(b) || ((process.platform === 'darwin' || process.platform === 'win32') && foldCase(a) === foldCase(b));
-  return [path.join(root, '.husky'), path.join(root, '.husky', '_')].some((d) => same(d, target));
+  return [husky, path.join(husky, '_')].some((d) => sameFolder(root, d, target));
+}
+
+/**
+ * Whether two paths name one folder: by the folder itself when both are there (one there and the
+ * other not can't be the same); by name when neither is, in another letter case only where this
+ * file system folds it, as macOS and Windows volumes need not.
+ */
+function sameFolder(root: string, a: string, b: string): boolean {
+  const id = (p: string) => {
+    try {
+      const st = statSync(p);
+      return st.isDirectory() ? `${st.dev}:${st.ino}` : null;
+    } catch {
+      return null;
+    }
+  };
+  const [ia, ib] = [id(a), id(b)];
+  if (ia !== null || ib !== null) return ia === ib;
+  return canonicalPath(a) === canonicalPath(b) || (foldsCase(root) && foldCase(a) === foldCase(b));
 }
 
 function installGitHook(root: string, cmd: string, husky: boolean, steps: InitStep[]) {
@@ -618,8 +642,9 @@ jobs:
           esac
           # Only reviews given since the base branch last changed: one from before approved the
           # comparison with another base, whose findings can be far fewer. GitHub lists the change
-          # (base_ref_changed) among the issue events, not in the timeline.
-          if ! changed=$(gh api "repos/$REPO/issues/$PR/events" --paginate --jq '.[] | select(.event == "base_ref_changed") | .created_at') \\
+          # (base_ref_changed) among the issue events, not in the timeline. Each one's time is checked
+          # in the query (gh prints a missing one as an empty line): a real time, or "invalid".
+          if ! changed=$(gh api "repos/$REPO/issues/$PR/events" --paginate --jq '.[] | select(.event == "base_ref_changed") | .created_at | if type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$") and ((try (fromdateiso8601 | todateiso8601) catch "") == .) then . else "invalid" end') \\
             || printf '%s\\n' "$changed" | grep -qvE '^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?$'; then
             echo "::error title=goalposts::Could not read when this pull request's base branch last changed; re-run this check."
             exit 1

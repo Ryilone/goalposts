@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
@@ -160,6 +160,32 @@ describe('Claude Code hooks run by Cursor', () => {
       expect(await claude.stop(cursorStop(r.root))).toBe('');
       // Claude Code itself is unaffected.
       expect(JSON.parse(await claude.stop(JSON.stringify({ session_id: 'cc', cwd: r.root }))).decision).toBe('block');
+    } finally {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it.skipIf(PROJECT_IN_TEMP || process.platform === 'win32')('do not step aside when the Cursor hooks file is a link or a FIFO, and never wait on one', async () => {
+    goalpostsOnPath();
+    try {
+      const r = repo({ 'a.test.ts': TEST });
+      runInit(r.root, { claude: true, cursor: true, command: 'goalposts' });
+      r.commit('hooks');
+      await cursor.sessionStart(JSON.stringify({ ...cursorCommon(r.root, 'sessionStart'), session_id: 'c1' }));
+      const file = path.join(r.root, '.cursor', 'hooks.json');
+      const same = readFileSync(file);
+      // A link to a copy outside the repository, byte for byte the same.
+      const outside = path.join(tempDir(), 'hooks.json');
+      writeFileSync(outside, same);
+      rmSync(file);
+      symlinkSync(outside, file);
+      r.write({ 'a.test.ts': SKIPPED });
+      expect(JSON.parse(await claude.stop(cursorStop(r.root))).decision).toBe('block');
+      // A FIFO with no writer: opened without waiting, and not stepped aside for.
+      rmSync(file);
+      execFileSync('mkfifo', [file]);
+      expect(JSON.parse(await claude.stop(cursorStop(r.root))).decision).toBe('block');
     } finally {
       vi.unstubAllEnvs();
       vi.restoreAllMocks();
