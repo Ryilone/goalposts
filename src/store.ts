@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { appendFileSync, closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { appendFileSync, closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync, type BigIntStats } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SHARED_ACCEPT_FILE } from './config.js';
@@ -146,15 +146,32 @@ export function writeInside(base: string, rel: string, content: string, opts: { 
   };
   // An existing file is appended to where it is, never read and copied: a folder swapped for a
   // moment can then at worst lead the write elsewhere, never copy another file's text into this
-  // one. O_APPEND also keeps two runs appending at once from losing either's text.
-  if (opts.append && existingMode !== undefined) {
+  // one. O_APPEND also keeps two runs appending at once from losing either's text. A missing file
+  // is created in place, exclusively: written through a temp file and renamed, the second of two
+  // runs creating it at once would replace the first one's text.
+  if (opts.append) {
     const file = path.join(base, ...parts);
-    const seen = lstatSync(file, { bigint: true });
-    if (seen.isSymbolicLink()) throw linkAt(file);
-    const fd = openSync(file, fsConstants.O_WRONLY | fsConstants.O_APPEND | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+    const flags = fsConstants.O_WRONLY | fsConstants.O_APPEND | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+    let fd: number;
+    let seen: BigIntStats | undefined;
+    if (existingMode !== undefined) {
+      seen = lstatSync(file, { bigint: true });
+      if (seen.isSymbolicLink()) throw linkAt(file);
+      fd = openSync(file, flags);
+    } else {
+      mkdirSync(path.join(base, ...dirs), { recursive: true });
+      foldersInPlace();
+      try {
+        fd = openSync(file, flags | fsConstants.O_CREAT | fsConstants.O_EXCL, opts.mode ?? 0o666);
+      } catch (e) {
+        // Another run made it first: append to that one.
+        if ((e as NodeJS.ErrnoException).code === 'EEXIST') return writeInside(base, rel, content, { ...opts, baseId });
+        throw e;
+      }
+    }
     try {
       const opened = fstatSync(fd, { bigint: true });
-      if (!opened.isFile() || !sameFile(opened, seen)) throw moved();
+      if (!opened.isFile() || (seen && !sameFile(opened, seen))) throw moved();
       // A hard link could be to any file of the user's, which this would add text to.
       if (opened.nlink > 1n) throw new UnsafePathError(`refusing to append to ${shown}: it is hard-linked to another file. Remove it and run the command again.`);
       foldersInPlace();

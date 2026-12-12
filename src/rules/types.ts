@@ -30,7 +30,8 @@ export interface RuleGroup {
  * runs out and the whole check fails; such a document is thrown as unreadable instead.
  */
 export function parseYaml(text: string, options?: YAML.ParseOptions & YAML.DocumentOptions & YAML.SchemaOptions & YAML.ToJSOptions): unknown {
-  const v: unknown = YAML.parse(text, options);
+  // Merge keys (`<<: *base`) are resolved, as the Go, Ruby and other loaders that read these files do.
+  const v: unknown = YAML.parse(text, { merge: true, ...options });
   assertAcyclic(v, new Set(), 0);
   return v;
 }

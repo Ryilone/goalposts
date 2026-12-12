@@ -1,4 +1,4 @@
-import { hasCursorHook, isCursorInput } from './cursor.js';
+import { hasCursorHook, hostRoot, isCursorInput, rootFor } from './cursor.js';
 import { checkEdit, checkStop, failureNote, findRoot, parseJson, sessionRoot, startSession, type SessionRef } from './session.js';
 
 /**
@@ -31,10 +31,15 @@ interface HookInput {
  * recorded, under that folder, the repository it started in is the one (see sessionRoot).
  */
 function refFor(input: Partial<HookInput>, cursorHook: string, fresh = false): SessionRef | null {
-  const workspace = Array.isArray(input.workspace_roots) && typeof input.workspace_roots[0] === 'string' ? input.workspace_roots[0] : undefined;
-  const hostDir = process.env.CLAUDE_PROJECT_DIR || workspace;
+  // Under Cursor, its workspace folder is picked as Cursor's own hooks pick it: the innermost one
+  // the hook runs in, not simply the first, which with one repository open inside another is the outer one.
+  const cursor = isCursorInput(input);
+  const project = process.env.CLAUDE_PROJECT_DIR || undefined;
+  const hostDir = project ?? (cursor ? hostRoot(input) : undefined);
   const id = input.session_id || input.conversation_id || 'default';
-  const root = sessionRoot('claude-code', id, hostDir, () => findRoot(process.env.CLAUDE_PROJECT_DIR, workspace, input.cwd), { fresh });
+  // findRoot with nothing given looks in the hook's own folder, so only a folder that is set is passed.
+  const find = () => (project ? findRoot(project) : null) ?? (cursor ? rootFor(input) : findRoot(input.cwd));
+  const root = sessionRoot('claude-code', id, hostDir, find, { fresh });
   if (!root) return null;
   if (isCursorInput(input) && hasCursorHook(root, cursorHook, id)) return null;
   return { root, id, agent: 'claude-code', hostDir };

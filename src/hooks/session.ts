@@ -286,12 +286,18 @@ const MAX_EDITED_BYTES = 64 * 1024 * 1024;
 function readEdited(root: string, abs: string): Buffer | null | undefined {
   // An edit made through a link is left to the stop check, which judges links: read here, the
   // target would be checked under the link's name.
-  if (lstatSync(abs, { throwIfNoEntry: false })?.isSymbolicLink()) return undefined;
+  // Gone, or a folder on the way is now a file (ENOTDIR): the file was deleted.
+  const gone = (e: unknown) => ['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '');
+  try {
+    if (lstatSync(abs).isSymbolicLink()) return undefined;
+  } catch (e) {
+    return gone(e) ? null : undefined;
+  }
   let real: string;
   try {
     real = realpathSync.native(abs);
   } catch (e) {
-    return (e as NodeJS.ErrnoException).code === 'ENOENT' && !existsSync(abs) ? null : undefined;
+    return gone(e) && !existsSync(abs) ? null : undefined;
   }
   if (relativeToRoot(root, real) === null) return undefined;
   let fd: number;

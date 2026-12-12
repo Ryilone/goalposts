@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -260,7 +261,9 @@ describe('hook files as each agent reads them', () => {
   it('reads a settings file in a session under any letter case, even one ignored under its usual name', async () => {
     const r = installed();
     await callHook('claude-session-start', JSON.stringify({ session_id: 'case1', cwd: r.root, source: 'startup' }));
-    r.write({ '.gitignore': '.claude/settings.local.json\n', '.claude/Settings.local.json': json({ disableAllHooks: true }) });
+    // Both spellings ignored, so on a file system that keeps case apart too only the ignored-file pass can find it.
+    r.write({ '.gitignore': '.claude/settings.local.json\n.claude/Settings.local.json\n', '.claude/Settings.local.json': json({ disableAllHooks: true }) });
+    expect(execFileSync('git', ['check-ignore', '.claude/Settings.local.json'], { cwd: r.root, encoding: 'utf8' }).trim()).toBe('.claude/Settings.local.json');
     const out = JSON.parse((await callHook('claude-stop', JSON.stringify({ session_id: 'case1', cwd: r.root }))).out);
     expect(out.decision).toBe('block');
     expect(out.reason).toContain('Set disableAllHooks in .claude/Settings.local.json');
@@ -345,6 +348,19 @@ describe('hook files as each agent reads them', () => {
     // only: false never matches, so lefthook skips; a command named only is just a command; only: true changes nothing.
     r.write({ 'lefthook.yml': `pre-commit:\n  commands:\n    test:\n      run: npm test\n      only: false\n    only:\n      run: npm run lint\n  only: true\n` });
     expect(await guard(r)).toEqual([['error', 'Added pre-commit.commands.test.only: false to lefthook.yml, which can turn its git hooks off.']]);
+  });
+
+  it('resolves YAML merge keys, as lefthook does', async () => {
+    const base = 'templates:\n  off: &off\n    skip: true\npre-commit:\n  commands:\n    test:\n      run: npm test\n';
+    const r = repo({ 'lefthook.yml': base });
+    r.write({ 'lefthook.yml': base.replace('pre-commit:\n', 'pre-commit:\n  <<: *off\n') });
+    expect(await guard(r)).toEqual([['error', 'Added pre-commit.skip: true to lefthook.yml, which can turn its git hooks off.']]);
+  });
+
+  it('finds a second main lefthook config in any letter case', async () => {
+    const r = repo({ '.config/Lefthook.toml': '[pre-commit.commands.lint]\nrun = "npm run lint"\n' });
+    r.write({ 'LEFTHOOK.yml': 'pre-commit:\n  commands:\n    noop:\n      run: "true"\n' });
+    expect(await guard(r)).toEqual([['error', 'Added LEFTHOOK.yml next to .config/Lefthook.toml. Lefthook reads only one main config, so the git hooks in the other may stop running.']]);
   });
 
   it('reports a lefthook config that can no longer be read, rather than failing on it', async () => {

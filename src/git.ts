@@ -1030,6 +1030,14 @@ export function readLink(root: string, mode: string, id: string, store: Store = 
   return catBlob(root, id, store)?.toString('utf8') ?? '';
 }
 
+/** The paths of the files directly in a folder of a tree-ish ('' for its top), as git stores them. */
+export function filesIn(root: string, tree: string, dir: string): string[] {
+  const id = treeId(root, tree);
+  if (!id) return [];
+  const listed = git(root, ['ls-tree', '-z', '--name-only', '--full-tree', id, ...(dir ? ['--', `${dir}/`] : [])], { store: storeFor(root, id), allowFail: true });
+  return listed.split('\0').filter(Boolean);
+}
+
 /** A file in a tree-ish. Symlinks and submodules have no text: what they hold is not the file's contents. */
 export function readBlob(root: string, tree: string, filePath: string): BlobRead {
   const id = treeId(root, tree);

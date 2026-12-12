@@ -444,27 +444,40 @@ function installCodex(root: string, cmd: string, steps: InitStep[]) {
 const HUSKY_NOTE = "a commit runs the goalposts in the project's node_modules, which an agent can change: look over that folder before committing after an agent session";
 
 /** What to say about the command a Husky hook runs, which is committed and runs for everyone. */
-function huskyNote(cmd: string): string {
+function huskyNote(cmd: string): string | undefined {
   if (/^(?:npx(?: --no-install)? )?goalposts$/.test(cmd.trim())) return HUSKY_NOTE;
+  // A path to a cli.js is this machine's; another command of the user's own (pnpm exec goalposts) may well run anywhere.
+  if (parseHookCommand(`${cmd} hook x`)?.runner !== 'node') return undefined;
   return `it runs ${cmd}, which is on this machine only: add goalposts to the project's devDependencies and use \`npx --no-install goalposts\` there (--command) so the hook runs for everyone`;
+}
+
+/** The command a Husky hook already runs goalposts with, as written in it. */
+function huskyCommand(text: string): string | undefined {
+  return text.split('\n').map((l) => /^(.*\S)\s+check\b/.exec(l.trim())?.[1]).find((c) => c !== undefined && c.includes('goalposts'));
 }
 const GIT_HOOK_HEAD = '#!/bin/sh\n# Added by goalposts init: blocks commits that weaken tests or checks.\n';
 
 function installGitHook(root: string, cmd: string, husky: boolean, steps: InitStep[]) {
   const line = `${cmd} check --staged`;
-  if (husky) {
+  // The hooks folder every worktree shares: a linked worktree's own git folder has none that runs.
+  const { shared: git, hooksPath } = hooksFolder(root);
+  // Husky is in use, or will be once the project's install runs it, unless git is set to run hooks
+  // from somewhere else: then a .husky folder is left over, and a hook written there would never run.
+  const huskyActive = husky && (hooksPath === null || isWithin(path.join(root, '.husky'), path.resolve(root, hooksPath)));
+  if (huskyActive) {
     const file = path.join(root, '.husky', 'pre-commit');
     const current = existsSync(file) ? readFileSync(file, 'utf8') : '';
     if (current.includes('goalposts')) {
-      steps.push({ what: 'pre-commit hook', path: '.husky/pre-commit', status: 'unchanged', note: huskyNote(cmd) });
+      // Said of the command the hook runs, which may not be the one init would write today.
+      const note = huskyNote(huskyCommand(current) ?? cmd);
+      steps.push({ what: 'pre-commit hook', path: '.husky/pre-commit', status: 'unchanged', ...(note ? { note } : {}) });
       return;
     }
     writeInside(root, '.husky/pre-commit', `${current}${current && !current.endsWith('\n') ? '\n' : ''}${line}\n`, { mode: 0o755 });
-    steps.push({ what: 'pre-commit hook', path: '.husky/pre-commit', status: current ? 'updated' : 'created', note: huskyNote(cmd) });
+    const note = huskyNote(cmd);
+    steps.push({ what: 'pre-commit hook', path: '.husky/pre-commit', status: current ? 'updated' : 'created', ...(note ? { note } : {}) });
     return;
   }
-  // The hooks folder every worktree shares: a linked worktree's own git folder has none that runs.
-  const { shared: git, hooksPath } = hooksFolder(root);
   if (hooksPath !== null) {
     steps.push({ what: 'pre-commit hook', path: hooksPath, status: 'skipped', note: `git runs hooks from ${hooksPath} (core.hooksPath), not .git/hooks; add this line to the pre-commit hook there: ${line}` });
     return;

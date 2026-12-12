@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -497,6 +497,27 @@ describe('Cursor workspaces with several repositories', () => {
   };
   const input = (roots: string[], event: string, extra: object = {}) => JSON.stringify({ ...cursorCommon(roots[0]!, event, 'multi1'), workspace_roots: roots, session_id: 'multi1', ...extra });
 
+  it('has the Claude-format hooks pick the same repository as Cursor\'s own', async () => {
+    const outer = repo({ 'a.test.ts': TEST });
+    const sub = path.join(outer.root, 'sub');
+    mkdirSync(sub);
+    writeFileSync(path.join(sub, 'b.test.ts'), TEST);
+    gitIn(sub, 'init', '-q', '-b', 'main');
+    gitIn(sub, 'add', '-A');
+    gitIn(sub, 'commit', '-q', '-m', 'base');
+    const roots = [outer.root, sub];
+    vi.stubEnv('CLAUDE_PROJECT_DIR', '');
+    try {
+      await asProject(sub, () => claude.sessionStart(input(roots, 'sessionStart', { source: 'startup' })));
+      writeFileSync(path.join(sub, 'b.test.ts'), SKIPPED);
+      // Run in the inner project, the check is of the inner repository, not workspace_roots[0].
+      const out = await asProject(sub, () => claude.stop(input(roots, 'stop')));
+      expect(JSON.parse(out).reason).toContain('is now skipped');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('keeps one record per repository, with one open inside another', async () => {
     const outer = repo({ 'a.test.ts': TEST });
     const sub = path.join(outer.root, 'sub');
@@ -532,6 +553,16 @@ describe('edited files that are not plain files', () => {
     const res = await callHook('claude-post-edit', JSON.stringify({ session_id: 'fifo1', cwd: r.root, tool_name: 'Write', tool_input: { file_path: pipe }, tool_response: {} }));
     expect(res).toMatchObject({ code: 0, err: '' });
   }, 10_000);
+
+  it('takes a file whose folder became a file as deleted', async () => {
+    const r = repo({ 'dir/a.test.ts': TEST, 'b.ts': 'b\n' });
+    await callHook('claude-session-start', JSON.stringify({ session_id: 'gone1', cwd: r.root, source: 'startup' }));
+    rmSync(path.join(r.root, 'dir'), { recursive: true });
+    writeFileSync(path.join(r.root, 'dir'), 'now a file\n');
+    const res = await callHook('claude-post-edit', JSON.stringify({ session_id: 'gone1', cwd: r.root, tool_name: 'Write', tool_input: { file_path: path.join(r.root, 'dir', 'a.test.ts') }, tool_response: {} }));
+    expect(res.err).toBe('');
+    expect(res.out).toContain('dir/a.test.ts');
+  });
 });
 
 describe("a session's rules come from the last commit", () => {

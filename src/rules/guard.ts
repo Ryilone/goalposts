@@ -2,6 +2,7 @@ import { parse as parseJsonc, parseTree, type Node as JsonNode } from 'jsonc-par
 import { parse as parseTomlText } from 'smol-toml';
 import { CONFIG_FILE, DEFAULT_IGNORE, DEFAULT_PROTECTED, DEFAULT_TEST_GLOBS, defaultConfig, foldCase, isLefthookConfig, parseConfig, SHARED_ACCEPT_FILE } from '../config.js';
 import { CHECK_WORDS, clip, type Draft, parseYaml, renameViews, type RuleContext, type RuleGroup, stripBom } from './types.js';
+import { filesIn } from '../git.js';
 import { SEVERITY_RANK, type FileChange, type Severity } from '../types.js';
 
 function strings(v: unknown, out: string[] = []): string[] {
@@ -351,7 +352,7 @@ function isCodexFile(folded: string, name: string): boolean {
 const LEFTHOOK_MAIN = ['', '.config/'].flatMap((dir) => ['lefthook', '.lefthook'].flatMap((name) => ['yml', 'yaml', 'toml', 'json', 'jsonc'].map((ext) => `${dir}${name}.${ext}`)));
 
 /** Lefthook: a local override, which takes precedence over the shared config, or a new skip. */
-function checkLefthook(f: FileChange, out: Draft[], readBase: (p: string) => string | null) {
+function checkLefthook(f: FileChange, out: Draft[], baseFiles: () => string[]) {
   if (f.status === 'deleted') return;
   const before = f.status === 'added' ? {} : parseAny(f.path, f.before);
   const after = parseAny(f.path, f.after);
@@ -364,8 +365,9 @@ function checkLefthook(f: FileChange, out: Draft[], readBase: (p: string) => str
     return;
   }
   // Lefthook reads only the first main config it finds, so a new one can put another out of use.
-  if (f.status === 'added' && LEFTHOOK_MAIN.includes(f.path)) {
-    const shadowed = LEFTHOOK_MAIN.filter((p) => p !== f.path && readBase(p) !== null);
+  // In any letter case, which macOS and Windows treat as the same name.
+  if (f.status === 'added' && LEFTHOOK_MAIN.includes(foldCase(f.path))) {
+    const shadowed = baseFiles().filter((p) => p !== f.path && LEFTHOOK_MAIN.includes(foldCase(p)));
     if (shadowed.length) {
       out.push({ rule: 'config/guard-tampered', file: f.path, line: 1, message: `Added ${f.path} next to ${shadowed.join(', ')}. Lefthook reads only one main config, so the git hooks in the other may stop running.`, hint: 'Remove the new file and change the existing config instead.', key: `lefthook-second:${shadowed.join('|')}` });
     }
@@ -430,6 +432,7 @@ export const guardRules: RuleGroup = {
   run(ctx: RuleContext) {
     const out: Draft[] = [];
     const maxBlocks = ctx.cfg.maxBlocksPerSession;
+    let baseMains: string[] | undefined;
     // Agents and git find these files by path, so a rename is the old file removed and a new one added.
     const views = ctx.cs.files.flatMap((change) => renameViews(change).map((f) => ({ f, movedTo: f.status === 'deleted' && change.path !== f.path ? change.path : undefined })));
     for (const { f, movedTo } of views) {
@@ -481,7 +484,7 @@ export const guardRules: RuleGroup = {
         checkCodexConfig(f, out, maxBlocks);
       } else if (isLefthookConfig(p)) {
         checkHookManager(f, out);
-        checkLefthook(f, out, ctx.cs.readBase);
+        checkLefthook(f, out, () => (baseMains ??= ['', '.config'].flatMap((d) => filesIn(ctx.cs.root, ctx.cs.baseTree, d))));
       } else if (folded.startsWith('.husky/') || folded === '.pre-commit-config.yaml') {
         checkHookManager(f, out);
       }

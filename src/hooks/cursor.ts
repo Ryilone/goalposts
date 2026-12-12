@@ -53,7 +53,7 @@ const workspaceRoots = (input: Partial<CursorInput>) => (Array.isArray(input.wor
  * run from their project's root, so with /repo and /repo/sub open, sub's hooks are sub's), else the
  * first. Both come from Cursor, not from the agent. The session's start is recorded under it.
  */
-function hostRoot(input: Partial<CursorInput>): string | undefined {
+export function hostRoot(input: Partial<CursorInput>): string | undefined {
   const roots = workspaceRoots(input);
   const here = canonicalPath(process.cwd());
   const depth = (r: string) => {
@@ -69,7 +69,7 @@ function hostRoot(input: Partial<CursorInput>): string | undefined {
  * another workspace root's (one git can't read is passed over: it isn't this hook's), then
  * CURSOR_PROJECT_DIR, then the payload's cwd, which can follow the agent's `cd`.
  */
-function rootFor(input: Partial<CursorInput>): string | null {
+export function rootFor(input: Partial<CursorInput>): string | null {
   const mine = hostRoot(input);
   const roots = workspaceRoots(input);
   if (mine !== undefined && roots.includes(mine)) {

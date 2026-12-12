@@ -1,6 +1,6 @@
 import { execSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import * as claude from '../src/hooks/claude.js';
@@ -130,6 +130,31 @@ describe('agent hooks run a pinned copy of goalposts', () => {
     const steps = runInit(r.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) });
     expect(readFileSync(path.join(r.root, '.husky', 'pre-commit'), 'utf8')).toMatch(/^node ".+cli\.js" check --staged\n$/);
     expect(steps.find((s) => s.what === 'pre-commit hook')?.note).toMatch(/on this machine only/);
+  });
+
+  it('leaves a .husky folder alone when git runs hooks from somewhere else', () => {
+    const r = repo({ '.husky/.keep': '' });
+    git(r.root, ['config', 'core.hooksPath', '.githooks']);
+    const steps = runInit(r.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) });
+    expect(steps.find((s) => s.what === 'pre-commit hook')).toMatchObject({ status: 'skipped', path: '.githooks' });
+    expect(existsSync(path.join(r.root, '.husky', 'pre-commit'))).toBe(false);
+    // Husky's own setting, .husky/_, is Husky in use.
+    git(r.root, ['config', 'core.hooksPath', '.husky/_']);
+    runInit(r.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) });
+    expect(readFileSync(path.join(r.root, '.husky', 'pre-commit'), 'utf8')).toMatch(/check --staged/);
+  });
+
+  it('describes the command the Husky hook already runs', () => {
+    const r = repo({ '.husky/pre-commit': 'pnpm exec goalposts check --staged\n' });
+    r.write({ 'node_modules/.bin/goalposts': '#!/bin/sh\nexit 0\n' });
+    const own = runInit(r.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) }).find((s) => s.what === 'pre-commit hook');
+    // A command of the user's own is theirs to judge.
+    expect(own).toMatchObject({ status: 'unchanged' });
+    expect(own?.note).toBeUndefined();
+    const pinned = repo({ '.husky/pre-commit': 'node "/home/me/goalposts/dist/cli.js" check --staged\n' });
+    pinned.write({ 'node_modules/.bin/goalposts': '#!/bin/sh\nexit 0\n' });
+    // init would write npx now, but the hook runs a path on one machine.
+    expect(runInit(pinned.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) }).find((s) => s.what === 'pre-commit hook')?.note).toMatch(/on this machine only/);
   });
 
   it('puts the pre-commit hook where a linked worktree runs it, and leaves core.hooksPath to the user', () => {
@@ -359,8 +384,19 @@ describe('writes in the repository never follow a link', () => {
     const r = repo({ 'a.ts': 'a\n' });
     const summary = path.join(tempDir(), 'summary.md');
     writeFileSync(summary, 'earlier step\n');
+    const before = statSync(summary);
     writeUserFile(r.root, summary, 'goalposts\n', { append: true });
     expect(readFileSync(summary, 'utf8')).toBe('earlier step\ngoalposts\n');
+    // Appended where it is: the same file, not a copy renamed over it.
+    expect(statSync(summary).ino).toBe(before.ino);
+    // A missing one is made in place, by the first run to get there.
+    const fresh = path.join(tempDir(), 'new-summary.md');
+    writeUserFile(r.root, fresh, 'one\n', { append: true });
+    const made = statSync(fresh);
+    writeUserFile(r.root, fresh, 'two\n', { append: true });
+    expect(readFileSync(fresh, 'utf8')).toBe('one\ntwo\n');
+    expect(statSync(fresh).ino).toBe(made.ino);
+    expect(readdirSync(path.dirname(fresh))).toEqual(['new-summary.md']);
 
     // The agent links the summary's name in the repository to a file of the user's.
     const victim = path.join(tempDir(), '.bashrc');
