@@ -36,7 +36,8 @@ export function formatSarif(r: Report): string {
             locations: [
               {
                 physicalLocation: {
-                  artifactLocation: { uri: f.file },
+                  // Valid Unicode for the upload: a byte of a name that isn't UTF-8 (a lone surrogate, see decodeLossless) as U+FFFD.
+                  artifactLocation: { uri: f.file.replace(/[\udc80-\udcff]/g, '\ufffd') },
                   // Deleted lines have no place in the new file; point at its first line.
                   region: { startLine: f.side === 'old' ? 1 : Math.max(1, f.line ?? 1) },
                 },

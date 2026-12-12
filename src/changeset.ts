@@ -112,10 +112,10 @@ const overLines = (limit: number) => tooLarge(`more than ${limit.toLocaleString(
 const MAX_PATH_CHARS = 16_000;
 
 /**
- * A path git wrote with U+FFFD in it: a name that isn't UTF-8 comes back that way, so it no longer
- * names its file, and two names can come back the same (x<FF>.ts and a real x\uFFFD.ts).
+ * A path that isn't UTF-8 (see decodeLossless), which no longer names its file when passed back to
+ * git as text; or one with U+FFFD in it, kept to its blobs too.
  */
-const lossy = (p: string | undefined) => p !== undefined && p.includes('\uFFFD');
+const lossy = (p: string | undefined) => p !== undefined && /[\uFFFD\uDC80-\uDCFF]/.test(p);
 
 export function buildChangeSet(opts: BuildOptions): ChangeSet {
   const { root, baseTree, headTree } = opts;

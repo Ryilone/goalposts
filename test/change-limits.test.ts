@@ -4,7 +4,9 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { buildChangeSet, ChangeTooLargeError, singleFileChange } from '../src/changeset.js';
 import { callHook } from '../src/hooks/index.js';
-import { git, pinPaths, readBlob, readPolicyBlob, resolveTree } from '../src/git.js';
+import { filesIn, git, pinPaths, readBlob, readPolicyBlob, resolveTree, stagedTree } from '../src/git.js';
+import { runChecks } from '../src/engine.js';
+import { formatPretty } from '../src/output/text.js';
 import { repo, tempDir } from './helpers.js';
 
 /** Every git command line run, to see what was read: spawnSync, passed straight through. */
@@ -169,8 +171,9 @@ describe('file names that are not UTF-8', () => {
       ['100644', blob(Buffer.concat([PNG, Buffer.from('2')])), 'logo.png'],
     ]);
     const cs = buildChangeSet({ root: r.root, baseTree: base, headTree: head, baseLabel: 'a', headLabel: 'b' });
-    const added = cs.files.filter((f) => f.path === real).map((f) => [...f.addedLines]).sort();
-    expect(added).toEqual([[1], [12]]);
+    // Read apart, the byte that isn't UTF-8 as a lone surrogate (see decodeLossless).
+    expect(cs.files.find((f) => f.path === real)?.addedLines).toEqual(new Set([12]));
+    expect(cs.files.find((f) => f.path === 'x\udcff.ts')?.addedLines).toEqual(new Set([1]));
   });
 
   it("still get their lines when a path's section can't be found by name", async () => {
@@ -191,7 +194,7 @@ describe('file names that are not UTF-8', () => {
     };
     const cs = buildChangeSet({ root: r.root, baseTree: base, headTree: withPng(leaf(SKIPPED)), baseLabel: 'a', headLabel: 'b' });
     const changed = cs.files.find((f) => f.path.startsWith('tests/'))!;
-    expect(changed.path).toContain('�');
+    expect(changed.path).toBe('tests/\udcff.test.ts');
     expect([...changed.addedLines]).toEqual([2]);
   });
 });
@@ -223,5 +226,38 @@ describe('rules and base versions too large to read', () => {
     spawned.argv.length = 0;
     expect(readBlob(r.root, t, 'big.txt')).toEqual({ text: null, binary: true, mode: '100644' });
     expect(read(big)).toBe(false);
+  });
+});
+
+describe('a name that is not UTF-8', () => {
+  it('is kept apart from a name with U+FFFD in it, through to the findings and how they are shown', async () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const { blob, tree } = objects(r.root);
+    const raw = Buffer.from([0x78, 0xff, 0x2e, 0x74, 0x65, 0x73, 0x74, 0x2e, 0x74, 0x73]); // x<FF>.test.ts
+    const lookalike = 'x�.test.ts';
+    const side = (text: string) => tree([['100644', blob('a\n'), 'a.ts'], ['100644', blob(text), raw], ['100644', blob(text), lookalike]]);
+    const cs = buildChangeSet({ root: r.root, baseTree: side(TEST), headTree: side(SKIPPED), baseLabel: 'a', headLabel: 'b' });
+    expect(new Set(cs.files.map((f) => f.path)).size).toBe(2);
+    const { report } = await runChecks(cs);
+    const skipped = report.findings.filter((f) => f.rule === 'tests/skipped-test');
+    expect(skipped).toHaveLength(2);
+    expect(new Set(skipped.map((f) => f.digest)).size).toBe(2);
+    // An accept of the look-alike's finding covers it alone.
+    const mine = skipped.find((f) => f.file === lookalike)!;
+    const again = (await runChecks(cs, { accepted: [{ id: mine.id, digest: mine.digest, reason: 'x', at: '2026-12-12T00:00:00Z' }] })).report.findings.filter((f) => f.rule === 'tests/skipped-test');
+    expect(again.map((f) => Boolean(f.accepted)).sort()).toEqual([false, true]);
+    // Shown with the byte that isn't UTF-8 as itself.
+    expect(formatPretty(report)).toContain('x\\xff.test.ts');
+  });
+
+  it('keeps its own entry in the staged tree', () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const { blob } = objects(r.root);
+    const id = blob(TEST);
+    const raw = Buffer.from([0x78, 0xff, 0x2e, 0x74, 0x73]);
+    const input = Buffer.concat([Buffer.from(`100644 ${id} 0\t`), raw, Buffer.from(`\u0000100644 ${id} 0\tx\uFFFD.ts\u0000`)]);
+    expect(spawnSync('git', ['update-index', '-z', '--add', '--index-info'], { cwd: r.root, input }).status).toBe(0);
+    const staged = stagedTree(r.root);
+    expect(filesIn(r.root, staged, '')).toHaveLength(3);
   });
 });

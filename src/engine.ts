@@ -101,7 +101,9 @@ function bindingOf(f: FileChange | undefined): string {
 /** Every file of a change by its versions on both sides. */
 function changeDigest(cs: ChangeSet): string {
   const h = createHash('sha1');
-  for (const f of cs.files) h.update(`${f.status}\0${f.oldPath ?? ''}\0${f.path}\0${contentOf(f)}\n`);
+  // As JSON, which keeps a name that isn't UTF-8 (a lone surrogate, see decodeLossless) apart from
+  // one with U+FFFD in it: hashed as UTF-8, both would be the same bytes.
+  for (const f of cs.files) h.update(`${JSON.stringify([f.status, f.oldPath ?? '', f.path, contentOf(f)])}\n`);
   return h.digest('hex');
 }
 

@@ -285,6 +285,49 @@ export function git(cwd: string, args: string[], opts: GitOptions = {}): string 
   return r.stdout;
 }
 
+/**
+ * Text git printed, decoded so that no two byte strings read the same. A path is bytes to git, and
+ * one that isn't UTF-8 decodes with U+FFFD in it, the same as a real name with U+FFFD in it
+ * (x<FF>.ts and x\uFFFD.ts). Each byte that isn't part of valid UTF-8 becomes a lone surrogate,
+ * U+DC80 + the byte (Python's surrogateescape), which no real name decodes to.
+ */
+export function decodeLossless(buf: Buffer): string {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+  } catch {
+    // Some byte isn't UTF-8: decoded one sequence at a time below.
+  }
+  let out = '';
+  let i = 0;
+  while (i < buf.length) {
+    const b = buf[i]!;
+    const n = b < 0x80 ? 1 : b >= 0xc2 && b <= 0xdf ? 2 : b >= 0xe0 && b <= 0xef ? 3 : b >= 0xf0 && b <= 0xf4 ? 4 : 0;
+    let ok = n > 0 && i + n <= buf.length;
+    for (let k = 1; ok && k < n; k++) ok = (buf[i + k]! & 0xc0) === 0x80;
+    // Overlong forms, UTF-16 surrogates and code points past U+10FFFF aren't UTF-8 either.
+    if (ok && n === 3) ok = !(b === 0xe0 && buf[i + 1]! < 0xa0) && !(b === 0xed && buf[i + 1]! >= 0xa0);
+    if (ok && n === 4) ok = !(b === 0xf0 && buf[i + 1]! < 0x90) && !(b === 0xf4 && buf[i + 1]! >= 0x90);
+    if (ok) {
+      out += buf.toString('utf8', i, i + n);
+      i += n;
+    } else {
+      out += String.fromCharCode(0xdc00 + b);
+      i++;
+    }
+  }
+  return out;
+}
+
+/** git's output decoded losslessly (see decodeLossless), for output that names paths. */
+function gitPaths(cwd: string, args: string[], opts: GitOptions = {}): string {
+  const { argv, env } = spawnArgs(cwd, args, opts);
+  const r = spawnSync(gitPath(cwd), argv, { cwd, env, input: opts.input, maxBuffer: MAX_BUFFER, timeout: GIT_TIMEOUT_MS, killSignal: 'SIGKILL' });
+  if ((r.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') throw new GitError(`git ${args.join(' ')} took longer than ${GIT_TIMEOUT_MS / 1000} s`);
+  if (r.error) throw new GitError(`could not run git: ${r.error.message}`);
+  if (r.status !== 0) throw new GitError(`git ${args.join(' ')} failed: ${r.stderr.toString('utf8').trim()}`);
+  return decodeLossless(r.stdout);
+}
+
 /** Runs git with its input or output on an open file, for data too large to hold in memory. */
 function runWithFile(cwd: string, args: string[], opts: GitOptions, fd: { stdin?: number; stdout?: number }): { status: number | null; stderr: string } {
   const { argv, env } = spawnArgs(cwd, args, opts);
@@ -964,14 +1007,16 @@ export function snapshotWorktree(root: string, opts: SnapshotOptions = {}): stri
 
 /** Tree id of what is currently staged. */
 export function stagedTree(root: string): string {
-  const entries = listIndex(root, {});
+  // As the bytes git listed, which are what --index-info reads: a name that isn't UTF-8, decoded
+  // and written back, would be another name, and could become the same as one beside it.
+  const entries = gitBuffer(root, ['ls-files', '-z', '--stage']);
   if (!entries) throw new GitError("can't read the repository's index");
   const index = path.join(shadowGit(root).dir, `staged-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
   try {
     // Every tree is written to goalposts' store; the staged blobs stay in the repository's and are
     // copied when a diff needs them.
     const at: GitOptions = { store: 'own', index };
-    git(root, ['update-index', '-z', '--index-info'], { ...at, input: entries.map((e) => `${e.mode} ${e.id} ${e.stage}\t${e.path}\0`).join('') });
+    git(root, ['update-index', '-z', '--index-info'], { ...at, input: entries });
     const tree = git(root, ['write-tree', '--missing-ok'], at).trim();
     wroteObjects();
     completeTrees.add(`${root}\0${tree}`);
@@ -1009,13 +1054,13 @@ const blobsCopied = new Set<string>();
  * them, and so do patches.
  */
 export function diffRaw(root: string, a: string, b: string, store: Store = comparable(root, a, b)): RawChange[] {
-  if (store === 'shared') return parseRaw(git(root, ['diff-tree', '-r', '-z', '-M', '--raw', '--no-abbrev', '--no-commit-id', a, b], { store }));
-  const plain = parseRaw(git(root, ['diff-tree', '-r', '-z', '--raw', '--no-abbrev', '--no-commit-id', a, b], { store }));
+  if (store === 'shared') return parseRaw(gitPaths(root, ['diff-tree', '-r', '-z', '-M', '--raw', '--no-abbrev', '--no-commit-id', a, b], { store }));
+  const plain = parseRaw(gitPaths(root, ['diff-tree', '-r', '-z', '--raw', '--no-abbrev', '--no-commit-id', a, b], { store }));
   importChangedBlobs(root, plain);
   blobsCopied.add(`${root}\0${a}\0${b}`);
   // A rename needs a deletion and an addition to pair.
   if (!plain.some((e) => e.status === 'A') || !plain.some((e) => e.status === 'D')) return plain;
-  return parseRaw(git(root, ['diff-tree', '-r', '-z', '-M', '--raw', '--no-abbrev', '--no-commit-id', a, b], { store }));
+  return parseRaw(gitPaths(root, ['diff-tree', '-r', '-z', '-M', '--raw', '--no-abbrev', '--no-commit-id', a, b], { store }));
 }
 
 function parseRaw(out: string): RawChange[] {
