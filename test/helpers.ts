@@ -1,7 +1,7 @@
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach } from 'vitest';
+import { afterAll, afterEach } from 'vitest';
 import { runChecks, type CheckOptions } from '../src/engine.js';
 import { git } from '../src/git.js';
 import { resolveSelection } from '../src/selection.js';
@@ -9,8 +9,11 @@ import type { Finding, Report } from '../src/types.js';
 
 const made: string[] = [];
 
-// Trusted state goes to a per-run folder, never the real ~/.local/state.
-process.env.GOALPOSTS_STATE_HOME ??= mkdtempSync(path.join(tmpdir(), 'goalposts-state-'));
+// Trusted state goes to a folder of each test file's own, never the real one, even when the shell
+// running the tests sets GOALPOSTS_STATE_HOME, and is removed when the file's tests are done.
+const stateFolder = mkdtempSync(path.join(tmpdir(), 'goalposts-state-'));
+process.env.GOALPOSTS_STATE_HOME = stateFolder;
+afterAll(() => rmSync(stateFolder, { recursive: true, force: true }));
 // Hooks fall back to these when the payload has no usable folder; a test run inside an agent must not inherit them.
 delete process.env.CLAUDE_PROJECT_DIR;
 delete process.env.CURSOR_PROJECT_DIR;
