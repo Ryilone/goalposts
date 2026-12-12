@@ -104,6 +104,9 @@ function asStringArray(v: unknown): string[] | undefined {
   return Array.isArray(v) && v.every((x) => typeof x === 'string') ? (v as string[]) : undefined;
 }
 
+/** The problem parseConfig reports for a config it can't read at all. */
+export const CONFIG_UNREADABLE = `${CONFIG_FILE} is not valid JSON; using defaults`;
+
 export function parseConfig(text: string, problems: string[]): Partial<Config> {
   const errors: { error: number; offset: number }[] = [];
   let raw: Record<string, unknown> | undefined;
@@ -114,7 +117,7 @@ export function parseConfig(text: string, problems: string[]): Partial<Config> {
     raw = undefined;
   }
   if (errors.length || !raw || typeof raw !== 'object') {
-    problems.push(`${CONFIG_FILE} is not valid JSON; using defaults`);
+    problems.push(CONFIG_UNREADABLE);
     return {};
   }
   const out: Partial<Config> = {};

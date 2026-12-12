@@ -1,7 +1,7 @@
 import { parse as parseJsonc, parseTree, type Node as JsonNode, type ParseError } from 'jsonc-parser';
 import { parse as parseTomlText } from 'smol-toml';
-import { CONFIG_FILE, DEFAULT_IGNORE, DEFAULT_PROTECTED, DEFAULT_TEST_GLOBS, defaultConfig, foldCase, isLefthookConfig, parseConfig, SHARED_ACCEPT_FILE } from '../config.js';
-import { CHECK_WORDS, clip, type Draft, nowLink, parseYaml, renameViews, type RuleContext, type RuleGroup, stripBom } from './types.js';
+import { CONFIG_FILE, CONFIG_UNREADABLE, DEFAULT_IGNORE, DEFAULT_PROTECTED, DEFAULT_TEST_GLOBS, defaultConfig, foldCase, isLefthookConfig, parseConfig, SHARED_ACCEPT_FILE } from '../config.js';
+import { CHECK_WORDS, clip, type Draft, nowLink, parseJsonText, parseYaml, renameViews, type RuleContext, type RuleGroup, stripBom } from './types.js';
 import { filesIn } from '../git.js';
 import { acceptKey, asEntries, type AcceptedEntry } from '../store.js';
 import { SEVERITY_RANK, type FileChange, type Severity } from '../types.js';
@@ -448,7 +448,11 @@ const rank = (s: Severity | 'off') => (s === 'off' ? -1 : SEVERITY_RANK[s]);
 /** What a new config would relax compared with the defaults it replaces. */
 function relaxedSettings(text: string | null, ruleDefaults: Map<string, Severity>): string[] {
   if (text === null) return [];
-  const cfg = parseConfig(text, []);
+  const problems: string[] = [];
+  const cfg = parseConfig(text, problems);
+  // Read with the defaults here, but a parser with a deeper stack, or a later goalposts, may read
+  // it: what it would change can't be checked.
+  if (problems.includes(CONFIG_UNREADABLE)) return ["can't be read as JSON, so goalposts can't tell what it would change"];
   const out: string[] = [];
   // Some rules raise their own findings above their listed severity (a blanket eslint-disable is an
   // error under a warning rule), so any override below error can hide something.
@@ -472,7 +476,15 @@ function relaxedSettings(text: string | null, ruleDefaults: Map<string, Severity
  * with another finding's digest.
  */
 function acceptedEntries(text: string | null): Map<string, AcceptedEntry> {
-  const v: unknown = text === null ? [] : parseJsonc(stripBom(text), [], { allowTrailingComma: true });
+  if (text === null) return new Map();
+  // First as goalposts loads them (JSON.parse, which reads any depth), then leniently, so that
+  // comments or a trailing comma don't hide an entry from a looser reader.
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    v = parseJsonText(stripBom(text), [], { allowTrailingComma: true });
+  }
   return new Map(asEntries(v).map((e) => [acceptKey(e), e]));
 }
 

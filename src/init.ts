@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parse as parseJsonc } from 'jsonc-parser';
+import { parseJsonText } from './rules/types.js';
 import { CONFIG_FILE, foldCase } from './config.js';
 import { hooksFolder } from './git.js';
 import { canonicalPath, isWithin, privateStateHome, stateHome, writeInside } from './store.js';
@@ -314,8 +314,9 @@ function installClaude(root: string, cmd: string, steps: InitStep[]) {
   let settings: Record<string, unknown> = {};
   const existed = existsSync(file);
   if (existed) {
-    const parsed = parseJsonc(readFileSync(file, 'utf8'), [], { allowTrailingComma: true });
-    if (!parsed || typeof parsed !== 'object') {
+    const errors: unknown[] = [];
+    const parsed = parseJsonText(readFileSync(file, 'utf8'), errors, { allowTrailingComma: true });
+    if (errors.length || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       steps.push({ what: 'Claude Code hooks', path: rel, status: 'skipped', note: 'could not parse the existing file; add the hooks by hand (see README)' });
       return;
     }
@@ -349,8 +350,8 @@ function installClaude(root: string, cmd: string, steps: InitStep[]) {
 /** Reads a JSON settings file: {} when there is none, null when it cannot be parsed (so it is never overwritten). */
 function readSettings(file: string): Record<string, unknown> | null {
   if (!existsSync(file)) return {};
-  const errors: { error: number; offset: number; length: number }[] = [];
-  const parsed: unknown = parseJsonc(readFileSync(file, 'utf8'), errors, { allowTrailingComma: true });
+  const errors: unknown[] = [];
+  const parsed = parseJsonText(readFileSync(file, 'utf8'), errors, { allowTrailingComma: true });
   return !errors.length && parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
 }
 

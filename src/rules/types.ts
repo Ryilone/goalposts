@@ -1,5 +1,6 @@
 import type { Config, Matchers } from '../config.js';
 import { isLinkMode, type ChangeSet, type FileChange, type Finding, type RuleMeta, type Severity } from '../types.js';
+import { parse as parseJsonc, type ParseOptions as JsoncParseOptions } from 'jsonc-parser';
 import YAML from 'yaml';
 
 export interface RuleContext {
@@ -66,6 +67,19 @@ export function maxOf(xs: readonly number[], empty = -Infinity): number {
   let m = empty;
   for (const x of xs) if (x > m || Number.isNaN(x)) m = x;
   return m;
+}
+
+/**
+ * jsonc-parser's parse, with a document nested deeper than its stack allows read as a parse error
+ * (pushed to `errors`) rather than thrown: thrown, it would take the whole group's findings with it.
+ */
+export function parseJsonText(text: string, errors: unknown[], options?: JsoncParseOptions): unknown {
+  try {
+    return parseJsonc(text, errors as never, options);
+  } catch {
+    errors.push({ error: 0, offset: 0, length: 0 });
+    return undefined;
+  }
 }
 
 /** Drops a leading byte order mark. tsc, npm, ESLint and Node accept one, but jsonc-parser does not. */

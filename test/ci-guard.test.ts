@@ -140,6 +140,13 @@ describe('trust boundary', () => {
     expect(guard[0]!.message).not.toContain('no/such-rule');
   });
 
+  it('flags a new config goalposts can only read as the defaults', async () => {
+    // Too deep for this parser's stack, which a reader with a deeper one may not be.
+    const deep = `{ "rules": { "tests/*": "off" }, "x": ${'['.repeat(20_000)}${']'.repeat(20_000)} }\n`;
+    const guard = only(await repo({ 'a.ts': 'a\n' }).write({ 'goalposts.config.json': deep }).check(), 'config/guard-tampered');
+    expect(guard.map((f) => f.message)).toEqual(["Added goalposts.config.json, which can't be read as JSON, so goalposts can't tell what it would change. It is not used for this change but would apply to every later one."]);
+  });
+
   it('does not flag the config that init writes', async () => {
     const r = repo({ 'a.ts': 'a\n' });
     runInit(r.root, { command: 'goalposts' });

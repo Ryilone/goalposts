@@ -32,6 +32,29 @@ describe('files made to break the checks', () => {
     expect(rules(await r.check())).toEqual(['config/unreadable']);
   });
 
+  it('reads composer.json and an Xcode test plan nested past the parser as unreadable, keeping the other config findings', async () => {
+    const deep = `${'['.repeat(100_000)}${']'.repeat(100_000)}`;
+    const composer = '{ "scripts": { "test": "phpunit" } }\n';
+    const plan = '{ "testTargets": [{ "target": { "name": "AppTests" } }] }\n';
+    const tsconfig = '{ "compilerOptions": { "strict": true } }\n';
+    const r = repo({ 'composer.json': composer, 'App.xctestplan': plan, 'tsconfig.json': tsconfig });
+    r.write({ 'composer.json': `{ "scripts": { "test": "phpunit" }, "x": ${deep} }\n`, 'App.xctestplan': `{ "testTargets": [], "x": ${deep} }\n`, 'tsconfig.json': '{ "compilerOptions": { "strict": false } }\n' });
+    const report = await r.check();
+    expect(rules(report)).not.toContain('integrity/check-failed');
+    expect(report.findings.filter((f) => f.rule === 'config/unreadable').map((f) => f.file).sort()).toEqual(['App.xctestplan', 'composer.json']);
+    expect(rules(report)).toContain('config/tsconfig-loosened');
+  });
+
+  it('compares shared accepts nested past the lenient parser as goalposts reads them', async () => {
+    const r = repo({ 'goalposts.accepted.json': '[]\n' });
+    const entry = { id: 'abcdef12', digest: `abcdef12${'0'.repeat(32)}`, rule: 'tests/skipped-test', file: 'a.test.ts', message: 'm', reason: 'r', at: '2026-12-11T00:00:00Z' };
+    // JSON.parse, which loads them, reads any depth: the new entry is in effect.
+    r.write({ 'goalposts.accepted.json': `[${JSON.stringify(entry)}, ${'['.repeat(100_000)}${']'.repeat(100_000)}]\n` });
+    const report = await r.check();
+    expect(rules(report)).not.toContain('integrity/check-failed');
+    expect(report.findings.filter((f) => f.rule === 'config/guard-tampered').map((f) => f.message).join('\n')).toContain('abcdef12');
+  });
+
   it("keeps the other groups' findings when one group fails", async () => {
     const r = repo({ 'a.test.ts': TEST }).write({ 'a.test.ts': SKIPPED });
     const broken: RuleGroup = { name: 'lint', rules: [{ id: 'lint/x', title: 'x', severity: 'error', description: 'x' }], run: () => { throw new RangeError('Maximum call stack size exceeded'); } };

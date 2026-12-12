@@ -175,6 +175,14 @@ describe('agent hooks run a pinned copy of goalposts', () => {
     expect(runInit(r.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) }).find((s) => s.what === 'pre-commit hook')?.note).toBeUndefined();
   });
 
+  it('leaves agent settings nested past the parser alone, and says so', () => {
+    const deep = `{ "x": ${'['.repeat(100_000)}${']'.repeat(100_000)} }\n`;
+    const r = repo({ '.claude/settings.json': deep, '.cursor/hooks.json': deep });
+    const steps = runInit(r.root, { claude: true, cursor: true, command: 'goalposts' });
+    expect(steps.filter((s) => s.what === 'Claude Code hooks' || s.what === 'Cursor hooks').map((s) => s.status)).toEqual(['skipped', 'skipped']);
+    expect(readFileSync(path.join(r.root, '.claude', 'settings.json'), 'utf8')).toBe(deep);
+  });
+
   it('describes the command the Husky hook already runs', () => {
     const r = repo({ '.husky/pre-commit': 'pnpm exec goalposts check --staged\n' });
     r.write({ 'node_modules/.bin/goalposts': '#!/bin/sh\nexit 0\n' });

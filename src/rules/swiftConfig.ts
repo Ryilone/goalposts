@@ -1,8 +1,7 @@
-import { parse as parseJsonc } from 'jsonc-parser';
 import { readSwift } from '../lang/swift.js';
 import type { FileChange } from '../types.js';
 import type { ConfigReader } from './langConfig.js';
-import { clip, type Draft, nowLink, parseYaml as readYaml, renameViews, type RuleContext, stripBom, unreadableDraft } from './types.js';
+import { clip, type Draft, nowLink, parseJsonText, parseYaml as readYaml, renameViews, type RuleContext, stripBom, unreadableDraft } from './types.js';
 
 /**
  * Swift tool settings: SwiftLint's `.swiftlint.yml`, compiler settings in `Package.swift`, and the
@@ -175,7 +174,7 @@ function compareTestables(f: FileChange, b: Map<string, Testable>, a: Map<string
 function parseJson(text: string | null): Obj | null | 'broken' {
   if (text === null) return null;
   const errors: unknown[] = [];
-  const v = parseJsonc(stripBom(text), errors as never) as unknown;
+  const v = parseJsonText(stripBom(text), errors);
   return errors.length || !isObj(v) ? 'broken' : v;
 }
 
