@@ -3,6 +3,7 @@ import { inert } from '../output/inert.js';
 import * as claude from './claude.js';
 import * as codex from './codex.js';
 import * as cursor from './cursor.js';
+import { POST_EDIT_CHECK_DEADLINE_MS, runHookInTrustedWorker, STOP_CHECK_DEADLINE_MS, type DeadlineHook } from './deadline.js';
 import { readStdin } from './session.js';
 
 interface Hook {
@@ -11,19 +12,25 @@ interface Hook {
   failed?(message: string, raw: string): string;
 }
 
+// Give each check its own worker so the deadline can interrupt a synchronous reader.
+function checked(name: DeadlineHook): Hook['run'] {
+  const limit = name.endsWith('-stop') ? STOP_CHECK_DEADLINE_MS : POST_EDIT_CHECK_DEADLINE_MS;
+  return (raw) => runHookInTrustedWorker(name, raw, limit);
+}
+
 /** Every `goalposts hook <name>`. The names are written into each agent's config by init. */
 export const HOOKS: Record<string, Hook> = {
   'claude-session-start': { run: claude.sessionStart },
-  'claude-stop': { run: claude.stop, failed: claude.stopFailed },
-  'claude-post-edit': { run: claude.postEdit },
+  'claude-stop': { run: checked('claude-stop'), failed: claude.stopFailed },
+  'claude-post-edit': { run: checked('claude-post-edit') },
   'cursor-session-start': { run: cursor.sessionStart },
   // Cursor's stop hook can only answer with a follow-up, which sends the agent back, so a crash is
   // passed on once per run of follow-ups (loop_count 0), for the agent to tell the user.
-  'cursor-stop': { run: cursor.stop, failed: cursor.stopFailed },
-  'cursor-post-edit': { run: cursor.postEdit },
+  'cursor-stop': { run: checked('cursor-stop'), failed: cursor.stopFailed },
+  'cursor-post-edit': { run: checked('cursor-post-edit') },
   'codex-session-start': { run: codex.sessionStart },
-  'codex-stop': { run: codex.stop, failed: codex.stopFailed },
-  'codex-post-edit': { run: codex.postEdit },
+  'codex-stop': { run: checked('codex-stop'), failed: codex.stopFailed },
+  'codex-post-edit': { run: checked('codex-post-edit') },
 };
 // Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
 Object.setPrototypeOf(HOOKS, null);
