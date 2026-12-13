@@ -26,8 +26,9 @@ interface Job {
   usesWorkflow: string;
   /** What decides whether the job runs and fails the build: its `if`, `continue-on-error` and `needs`. */
   gate: string;
-  /** Where and how its steps run: runner, container, services, env, strategy, defaults, timeout, and the workflow's env and defaults. */
+  /** Where and how its steps run: runner, container, services, env, strategy, defaults, and the workflow's env and defaults. */
   context: string;
+  timeout: number | string | null;
   needs: string[];
 }
 
@@ -94,10 +95,12 @@ function parseWorkflow(text: string | null): Workflow | null {
     });
     const needs = (Array.isArray(j.needs) ? j.needs : [j.needs]).filter((n): n is string => typeof n === 'string');
     const gate = fingerprint([j.if ?? null, j['continue-on-error'] ?? null, [...needs].sort()]);
+    const minutes = j['timeout-minutes'];
+    const timeout = minutes == null ? null : typeof minutes === 'number' ? minutes : fingerprint(minutes);
     // Include reusable-workflow inputs as part of execution context. A check job can be weakened
     // without changing its id merely by pointing `uses`, `with` or `secrets` elsewhere.
-    const context = fingerprint([wfContextKey, j['runs-on'] ?? null, j.container ?? null, j.services ?? null, j.env ?? null, j.strategy ?? null, j.defaults ?? null, j['timeout-minutes'] ?? null, j.environment ?? null, j.uses ?? null, j.with ?? null, j.secrets ?? null]);
-    jobs.set(id, { id, name: typeof j.name === 'string' ? j.name : id, steps, if: j.if, continueOnError: j['continue-on-error'], usesWorkflow: typeof j.uses === 'string' ? j.uses : '', gate, context, needs });
+    const context = fingerprint([wfContextKey, j['runs-on'] ?? null, j.container ?? null, j.services ?? null, j.env ?? null, j.strategy ?? null, j.defaults ?? null, j.environment ?? null, j.uses ?? null, j.with ?? null, j.secrets ?? null]);
+    jobs.set(id, { id, name: typeof j.name === 'string' ? j.name : id, steps, if: j.if, continueOnError: j['continue-on-error'], usesWorkflow: typeof j.uses === 'string' ? j.uses : '', gate, context, timeout, needs });
   }
   if ([...jobs.values()].reduce((n, j) => n + j.steps.length, 0) > MAX_WORKFLOW_STEPS) limited = true;
   return { triggers, jobs, limited };
@@ -265,7 +268,7 @@ function checkWorkflow(f: FileChange, out: Draft[], movedTo?: string) {
   // A step together with everything that decides how it runs: its job's gate and context, and every
   // step before it in order, so a step added in front of it (`rm -rf test`) makes it unproven.
   const one = (st: Step) => [st.check, st.if ?? null, st.continueOnError ?? null];
-  const full = (j: Job, st: Step, prefix: string) => JSON.stringify([j.gate, j.context, prefix, one(st)]);
+  const full = (j: Job, st: Step, prefix: string) => JSON.stringify([j.gate, j.context, j.timeout, prefix, one(st)]);
   const prefixKeys = (j: Job): string[] => {
     const hash = createHash('sha256');
     const keys: string[] = [];
@@ -323,6 +326,21 @@ function checkWorkflow(f: FileChange, out: Draft[], movedTo?: string) {
     }
     if (checkJob && now.context !== job.context) {
       out.push({ rule: 'config/ci-weakened', file: f.path, line: jobLine, message: `CI job "${job.name}" changed its runner, environment, defaults or reusable-workflow inputs.`, evidence: { before: job.context, after: now.context }, hint: 'Restore the check execution context.', key: `job-context:${id}` });
+    }
+    if (checkJob && now.timeout !== job.timeout) {
+      // A new or tighter deadline can fail a slow build, but it cannot turn a failing check
+      // into a passing one. Keep that visible separately from changes to what the job runs.
+      const limited = typeof now.timeout === 'number' && Number.isInteger(now.timeout) && now.timeout > 0
+        && (job.timeout === null || (typeof job.timeout === 'number' && now.timeout < job.timeout));
+      const show = (value: Job['timeout']) => value === null ? 'unset' : typeof value === 'number' ? String(value) : 'an expression';
+      out.push({
+        rule: 'config/ci-weakened', severity: limited ? 'warning' : undefined, file: f.path, line: jobLine,
+        message: typeof job.timeout === 'string' && typeof now.timeout === 'string'
+          ? `CI job "${job.name}" changed the expression for timeout-minutes.`
+          : `CI job "${job.name}" changed timeout-minutes from ${show(job.timeout)} to ${show(now.timeout)}.`,
+        hint: limited ? 'Check that the whole job still has time to finish.' : 'Keep the job deadline unless the checks need more time.',
+        key: `job-timeout:${id}`,
+      });
     }
     const afterSteps = new Map(now.steps.map((s) => [s.id, s]));
     const afterRuns = new Set(now.steps.map((s) => s.run.trim().replace(/\s+/g, ' ')).filter(Boolean));
