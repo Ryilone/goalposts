@@ -1,7 +1,8 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { readdirSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { sessionStart, stop } from '../src/hooks/claude.js';
 import * as codex from '../src/hooks/codex.js';
@@ -11,7 +12,7 @@ import { resolveSelection } from '../src/selection.js';
 import { addAccepted, loadSession, privateStateHome, saveSession, trustedDir, updateSession } from '../src/store.js';
 import * as cursor from '../src/hooks/cursor.js';
 import { callHook } from '../src/hooks/index.js';
-import { repo } from './helpers.js';
+import { repo, tempDir } from './helpers.js';
 
 const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
 const SKIPPED = TEST.replace("it('works'", "it.skip('works'");
@@ -135,6 +136,40 @@ describe('a session with no id', () => {
     });
     expect(readdirSync(path.dirname(lock))).toContain('lk1.json.lock');
   });
+
+  it.skipIf(process.platform === 'win32')('keeps every write when the hooks of one session change its record at once', async () => {
+    const r = repo({ 'a.ts': '1\n' });
+    saveSession(r.root, { id: 'lk2', baseTree: 'x', startedAt: new Date().toISOString(), agent: 'claude-code', blocks: 0 });
+    // Separate processes, as hooks are: the source loaded by Node, which strips the types, with
+    // imports of ./x.js taken as ./x.ts.
+    const dir = tempDir();
+    writeFileSync(path.join(dir, 'hook.mjs'), [
+      "import { registerHooks } from 'node:module';",
+      "import { existsSync } from 'node:fs';",
+      "import { fileURLToPath } from 'node:url';",
+      'registerHooks({ resolve(spec, ctx, next) {',
+      "  if (spec.startsWith('.') && spec.endsWith('.js') && ctx.parentURL?.startsWith('file:')) {",
+      "    const ts = new URL(spec.replace(/\\.js$/, '.ts'), ctx.parentURL);",
+      '    if (existsSync(fileURLToPath(ts))) return next(ts.href, ctx);',
+      '  }',
+      '  return next(spec, ctx);',
+      '} });',
+    ].join('\n'));
+    const store = new URL('../src/store.ts', import.meta.url).href;
+    // Each holds the record a moment between reading and writing it, so the six overlap.
+    writeFileSync(path.join(dir, 'hook-run.mjs'), [
+      `const { updateSession } = await import(${JSON.stringify(store)});`,
+      'const pause = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);',
+      "for (let i = 0; i < 20; i++) updateSession(process.argv[2], 'lk2', (now) => (pause(), now && { ...now, blocks: now.blocks + 1 }));",
+    ].join('\n'));
+    const runs = Array.from({ length: 6 }, () => new Promise<number | null>((done, fail) => {
+      const child = spawn(process.execPath, ['--import', pathToFileURL(path.join(dir, 'hook.mjs')).href, path.join(dir, 'hook-run.mjs'), r.root], { stdio: ['ignore', 'ignore', 'inherit'] });
+      child.on('error', fail).on('exit', done);
+    }));
+    expect(await Promise.all(runs)).toEqual([0, 0, 0, 0, 0, 0]);
+    expect(loadSession(r.root, 'lk2')?.blocks).toBe(120);
+    expect(readdirSync(path.join(trustedDir(r.root), 'sessions')).filter((f) => f.includes('.lock'))).toEqual([]);
+  }, 60_000);
 
   it("tells the user, rather than finding the repository again, when the record of where a session started is damaged", async () => {
     const r = repo({ 'a.test.ts': TEST });

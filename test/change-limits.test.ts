@@ -143,6 +143,26 @@ describe('the limits, counted for every line and byte a change holds', () => {
     expect(named.length).toBeLessThan(10);
   });
 
+  it('counts each path as Windows quotes it on a command line', () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const { blob, tree } = objects(r.root);
+    // As libuv builds Windows' command line: a backslash before each " (and before the backslashes ahead of one), in quotes.
+    const quoted = (a: string) => (a && !/[ \t"]/.test(a) ? a : `"${a.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`);
+    // Names git keeps, though no Windows folder could hold them: a tree is diffed without a checkout.
+    const names = Array.from({ length: 400 }, (_, i) => `${String(i).padStart(4, '0')}${'"\\'.repeat(28)}.txt`);
+    const side = (text: string) => {
+      const id = blob(`${text}\n`);
+      return tree([...names.map((n): [string, string, string] => ['100644', id, n]), ['100644', id, Buffer.from([0x78, 0xff, 0x2e, 0x74, 0x78, 0x74])]]);
+    };
+    const [before, after] = [side('a '), side('b ')];
+    spawned.argv.length = 0;
+    expect(build(r.root, before, after).files).toHaveLength(401);
+    const named = spawned.argv.filter((a) => a.includes('diff-tree') && a.includes('-p') && a.includes('--'));
+    expect(named.length).toBeGreaterThanOrEqual(2);
+    // The paths of each, quoted, leave room for the rest of the line in Windows' 32,767 characters.
+    expect(Math.max(...named.map((a) => a.slice(a.indexOf('--') + 1).map((x) => quoted(x).length + 1).reduce((x, y) => x + y, 0)))).toBeLessThan(20_000);
+  });
+
   it('diffs by its blobs a file whose path is longer than a command line may name', () => {
     const r = repo({ 'a.ts': 'a\n' });
     const { blob, tree } = objects(r.root);

@@ -2,7 +2,7 @@ import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, 
 import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { buildChangeSet, singleFileChange } from '../changeset.js';
-import { CONFIG_FILE, foldAscii, loadConfig, Matchers, SHARED_ACCEPT_FILE } from '../config.js';
+import { CONFIG_FILE, foldFileName, loadConfig, Matchers, SHARED_ACCEPT_FILE } from '../config.js';
 import type { SnapshotOptions } from '../git.js';
 import { blocking, runChecks } from '../engine.js';
 import { blobId, entryMode, foldsCase, hashBytes, headState, isLossy, pinPaths, readBlob, readPolicyBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, spellingIn, UntrustedRepoError, withoutSparse, worktreeMode } from '../git.js';
@@ -458,7 +458,7 @@ function lefthookOnDisk(root: string): [string, string][] {
     }
   };
   const top = list('');
-  const all = [...top, ...top.filter((p) => (folds ? foldAscii(p) : p) === '.config').flatMap((d) => list(d))];
+  const all = [...top, ...top.filter((p) => (folds ? foldFileName(p) : p) === '.config').flatMap((d) => list(d))];
   return all
     .filter((p) => rank(p) >= 0)
     .sort((a, b) => rank(a) - rank(b))

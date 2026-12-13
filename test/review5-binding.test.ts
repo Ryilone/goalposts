@@ -50,6 +50,24 @@ describe('an accept covers the finding it was made for, and no other', () => {
     expect(again.accepted).toBeUndefined();
   });
 
+  it('of a lefthook config moved to another main name: not the same move of another version later', async () => {
+    const hooks = (more: string) => `pre-commit:\n${more}  commands:\n    test:\n      run: npm test\n    lint:\n      run: npm run lint\n    types:\n      run: npx tsc --noEmit\n`;
+    // Moved without its test command, to the same file both times; git pairs the two as a rename.
+    const moved = 'pre-commit:\n  commands:\n    lint:\n      run: npm run lint\n    types:\n      run: npx tsc --noEmit\n';
+    const r = repo({ 'lefthook.yml': hooks('') }).write({ 'lefthook.yml': null, '.lefthook.yml': moved });
+    const renamed = () => resolveSelection(r.root, {}).cs.files.map((f) => [f.status, f.oldPath, f.path]);
+    expect(renamed()).toEqual([['renamed', 'lefthook.yml', '.lefthook.yml']]);
+    const first = only(await r.check(), 'config/guard-tampered').find((f) => f.message.includes('npm test'))!;
+    expect(first).toBeDefined();
+    // Another version of the old config, dropping the same command in the same move.
+    r.write({ '.lefthook.yml': null, 'lefthook.yml': hooks('  parallel: true\n') }).commit('parallel');
+    r.write({ 'lefthook.yml': null, '.lefthook.yml': moved });
+    expect(renamed()).toEqual([['renamed', 'lefthook.yml', '.lefthook.yml']]);
+    const again = only(await r.check({ accepted: [acceptOf(first)] }), 'config/guard-tampered').find((f) => f.message.includes('npm test'))!;
+    expect(again.message).toBe(first.message);
+    expect(again.accepted).toBeUndefined();
+  });
+
   it('of an unreadable config: not the same file unreadable again later', async () => {
     const BOM = '﻿[pytest]\naddopts = -q\n';
     const r = repo({ 'a.py': '1\n' }).write({ 'pytest.ini': BOM });

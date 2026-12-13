@@ -39,6 +39,15 @@ describe('a lefthook config renamed to another letter case', () => {
     expect((await runChecks(cs)).report.findings.map((f) => f.rule)).toEqual(['scope/protected-file']);
   });
 
+  it('is deleted when renamed to a name only some file systems take for it', async () => {
+    fs.folds = true;
+    const r = repo({ 'a.ts': 'a\n' });
+    const { blob, tree } = objects(r.root);
+    const config = blob(LEFTHOOK);
+    const cs = buildChangeSet({ root: r.root, baseTree: tree([['100644', config, 'lefthook.yml']]), headTree: tree([['040000', tree([['100644', config, 'lefthook.yml']]), '.conf\u0131g']]), baseLabel: 'a', headLabel: 'b' });
+    expect((await runChecks(cs)).report.findings.map((f) => f.message)).toContain('Deleted git hook config lefthook.yml, which ran: npm test.');
+  });
+
   it('is deleted when renamed to a look-alike no file system takes for it', async () => {
     fs.folds = true;
     const r = repo({ 'a.ts': 'a\n' });
@@ -55,7 +64,11 @@ describe('lefthook configs side by side', () => {
     fs.folds = folds;
     const r = repo({ 'a.ts': 'a\n' });
     const { blob, tree } = objects(r.root);
-    const t = (files: [string, string][]) => tree(files.map(([name, text]) => ['100644', blob(text), name]));
+    // A file in a folder, .config's, as a tree of its own.
+    const t = (files: [string, string][]) => tree(files.map(([name, text]) => {
+      const [dir, file] = name.split('/');
+      return file === undefined ? ['100644', blob(text), name] : ['040000', tree([['100644', blob(text), file]]), dir!];
+    }));
     const { report } = await runChecks(buildChangeSet({ root: r.root, baseTree: t(base), headTree: t(head), baseLabel: 'a', headLabel: 'b' }));
     return report.findings.filter((f) => /lefthook configs now/.test(f.message));
   };
@@ -63,6 +76,15 @@ describe('lefthook configs side by side', () => {
   it('are only those lefthook reads: on a file system that keeps case, LEFTHOOK.yml is none', async () => {
     expect(await second(false, [['LEFTHOOK.yml', LEFTHOOK]], [['LEFTHOOK.yml', LEFTHOOK], ['lefthook.toml', '[pre-commit]\n']])).toEqual([]);
     expect(await second(true, [['LEFTHOOK.yml', LEFTHOOK]], [['LEFTHOOK.yml', LEFTHOOK], ['lefthook.toml', '[pre-commit]\n']])).toHaveLength(1);
+  });
+
+  it('take in every name a file system that folds case may read as one, not only another case of its ASCII letters', async () => {
+    const toml: [string, string] = ['lefthook.toml', '[pre-commit.commands.test]\nrun = "npm test"\n'];
+    // The Kelvin sign, a K to macOS; a long s, an s to macOS and Windows; a dotless i, an i to Windows.
+    for (const name of ['lefthoo\u212A.yml', 'lefthook.j\u017Fon', '.conf\u0131g/lefthook.yml']) {
+      expect(await second(true, [toml], [toml, [name, 'pre-commit:\n  commands: {}\n']]), name).toHaveLength(1);
+      expect(await second(false, [toml], [toml, [name, 'pre-commit:\n  commands: {}\n']]), name).toEqual([]);
+    }
   });
 
   it('are bound to the config the change deleted as well as to those left', async () => {

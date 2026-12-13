@@ -1,6 +1,6 @@
 import { parse as parseJsonc, parseTree, type Node as JsonNode, type ParseError } from 'jsonc-parser';
 import { parse as parseTomlText } from 'smol-toml';
-import { CONFIG_FILE, CONFIG_UNREADABLE, DEFAULT_IGNORE, DEFAULT_PROTECTED, DEFAULT_TEST_GLOBS, defaultConfig, foldAscii, foldCase, isLefthookConfig, parseConfig, SHARED_ACCEPT_FILE } from '../config.js';
+import { CONFIG_FILE, CONFIG_UNREADABLE, DEFAULT_IGNORE, DEFAULT_PROTECTED, DEFAULT_TEST_GLOBS, defaultConfig, foldAscii, foldCase, foldFileName, isLefthookConfig, parseConfig, SHARED_ACCEPT_FILE } from '../config.js';
 import { CHECK_WORDS, clip, type Draft, nowLink, parseJsonText, parseYaml, renameViews, type RuleContext, type RuleGroup, stripBom } from './types.js';
 import { createHash } from 'node:crypto';
 import { blobId, filesIn, foldsCase } from '../git.js';
@@ -394,11 +394,13 @@ export const LEFTHOOK_MAIN = ['yml', 'yaml', 'json', 'jsonc', 'toml'].flatMap((e
 
 /**
  * Where a path comes in the order lefthook looks for its main config, or -1 when lefthook doesn't
- * read it as one: as spelled, or in another case of its ASCII letters where the file system folds
- * case. Nothing else: on Linux LEFTHOOK.yml is no config of lefthook's, and nowhere is ｌefthook.yml.
+ * read it as one. Where the file system doesn't fold case, only as spelled: on Linux LEFTHOOK.yml is
+ * no config of lefthook's. Where it does, any name it may take for one (see foldFileName), so a config
+ * lefthook may read is never missed; with `surely`, only those it surely takes, in another case of
+ * their ASCII letters, for a name that keeps a config in force. Nowhere is ｌefthook.yml one.
  */
-export function lefthookRank(folds: boolean): (p: string) => number {
-  return (p) => LEFTHOOK_MAIN.indexOf(folds ? foldAscii(p) : p);
+export function lefthookRank(folds: boolean, surely = false): (p: string) => number {
+  return (p) => LEFTHOOK_MAIN.indexOf(!folds ? p : surely ? foldAscii(p) : foldFileName(p));
 }
 
 /**
@@ -427,7 +429,7 @@ function mainsAfter(ctx: RuleContext, was: string[]): [string, string][] {
 function lefthookMains(root: string, tree: string): string[] {
   const folds = foldsCase(root);
   const top = filesIn(root, tree, '');
-  const all = [...top, ...top.filter((p) => (folds ? foldAscii(p) : p) === '.config').flatMap((d) => filesIn(root, tree, d))];
+  const all = [...top, ...top.filter((p) => (folds ? foldFileName(p) : p) === '.config').flatMap((d) => filesIn(root, tree, d))];
   const rank = lefthookRank(folds);
   return all.filter((p) => rank(p) >= 0).sort((a, b) => rank(a) - rank(b));
 }
@@ -566,12 +568,15 @@ export const guardRules: RuleGroup = {
     // so it is compared as one file (the second-config check below sees whether one is left).
     // By a name lefthook finds it by: as spelled, or in any case where the file system folds it. On
     // one that doesn't, LEFTHOOK.yml is no config lefthook reads.
+    // Kept in force only by a name it surely finds: a config moved to a name some file system may not
+    // take for one is a config deleted.
     const isMain = (q: string) => lefthookRank(foldsCase(ctx.cs.root))(q) >= 0;
-    const whole = (change: FileChange) => change.oldPath !== undefined && isMain(change.oldPath) && isMain(change.path);
+    const surelyMain = (q: string) => lefthookRank(foldsCase(ctx.cs.root), true)(q) >= 0;
+    const whole = (change: FileChange) => change.oldPath !== undefined && isMain(change.oldPath) && surelyMain(change.path);
     // A move to another format is one main config deleted and another added, too big a change for
     // git to pair: one of each is the same move.
     const gone = ctx.cs.files.filter((c) => c.status === 'deleted' && isMain(c.path));
-    const come = ctx.cs.files.filter((c) => c.status === 'added' && isMain(c.path));
+    const come = ctx.cs.files.filter((c) => c.status === 'added' && surelyMain(c.path));
     const paired: FileChange | undefined = gone.length === 1 && come.length === 1 ? { ...come[0]!, status: 'renamed', oldPath: gone[0]!.path, before: gone[0]!.before, oldBlob: gone[0]!.oldBlob, oldMode: gone[0]!.oldMode } : undefined;
     const changes = paired ? [...ctx.cs.files.filter((c) => c !== gone[0] && c !== come[0]), paired] : ctx.cs.files;
     const views = changes.flatMap((change) => (whole(change) ? [change] : renameViews(change)).map((f) => ({ f, movedTo: f.status === 'deleted' && change.path !== f.path ? change.path : undefined })));

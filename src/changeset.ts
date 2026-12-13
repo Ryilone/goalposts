@@ -111,6 +111,9 @@ const overLines = (limit: number) => tooLarge(`more than ${limit.toLocaleString(
 /** The most characters of paths named in one git command, well within Windows' 32,767 for the whole line. */
 const MAX_PATH_CHARS = 16_000;
 
+/** A path's characters on a Windows command line, at most: quoted, with a backslash before each " and \ in it. */
+const argChars = (p: string) => p.length + 3 + (p.match(/["\\]/g)?.length ?? 0);
+
 /**
  * A path that isn't UTF-8 (see decodeLossless), which no longer names its file when passed back to
  * git as text; or one with U+FFFD in it, kept to its blobs too.
@@ -163,7 +166,7 @@ export function buildChangeSet(opts: BuildOptions): ChangeSet {
   const folders = new Set<string>();
   for (const e of all) for (const p of pathsOf(e)) for (let i = p.indexOf('/'); i > 0; i = p.indexOf('/', i + 1)) folders.add(p.slice(0, i));
   // And one whose paths alone are longer than a command line may name: no batch could hold it.
-  const tooLong = (e: RawChange) => pathsOf(e).reduce((sum, p) => sum + p.length + 3, 0) > MAX_PATH_CHARS;
+  const tooLong = (e: RawChange) => pathsOf(e).reduce((sum, p) => sum + argChars(p), 0) > MAX_PATH_CHARS;
   const byBlob = entries.map((e, i) => textual[i]! && (tooLong(e) || pathsOf(e).some((p) => folders.has(p) || lossy(p))));
   const patched = entries.filter((_, i) => textual[i] && !byBlob[i]);
   const everything = patched.length === entries.length && !opts.only;
@@ -187,7 +190,7 @@ export function buildChangeSet(opts: BuildOptions): ChangeSet {
     let batch: RawChange[] = [];
     let chars = 0;
     for (const e of patched) {
-      const n = pathsOf(e).reduce((sum, p) => sum + p.length + 3, 0);
+      const n = pathsOf(e).reduce((sum, p) => sum + argChars(p), 0);
       if (batch.length && chars + n > MAX_PATH_CHARS) {
         patchFor(batch, batch.flatMap(pathsOf));
         batch = [];

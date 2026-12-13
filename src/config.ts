@@ -61,12 +61,27 @@ export function foldAscii(p: string): string {
   return p.replace(/[A-Z]/g, (c) => c.toLowerCase());
 }
 
+/** Letters some file system that ignores case takes for ASCII ones: by Unicode case folding (macOS, Linux) or Windows' upper case. */
+const FOLDS_TO_ASCII: Record<string, string> = { '\u017F': 's', '\u0131': 'i', '\u00DF': 'ss', '\u1E9E': 'ss', '\uFB00': 'ff', '\uFB01': 'fi', '\uFB02': 'fl', '\uFB03': 'ffi', '\uFB04': 'ffl', '\uFB05': 'st', '\uFB06': 'st' };
+
+/**
+ * A name as some file system that ignores case may take it: canonically equivalent forms (the
+ * Kelvin sign is a K), any letter case, and the letters above. Not compatibility forms: no file
+ * system takes ｌ (fullwidth) for l. More than any one file system folds, so a name that matches
+ * may be the same file, where foldAscii's match surely is.
+ */
+export function foldFileName(p: string): string {
+  return p.normalize('NFC').replace(/[\u017F\u0131\u00DF\u1E9E\uFB00-\uFB06]/g, (c) => FOLDS_TO_ASCII[c]!).toLowerCase();
+}
+
 /** Every file lefthook reads its config from, at the root or in .config/, its local overrides included. */
 const LEFTHOOK_GLOBS = ['?(.)lefthook?(-local).@(yml|yaml|toml|json|jsonc)', '.config/lefthook?(-local).@(yml|yaml|toml|json|jsonc)'];
 
 export function isLefthookConfig(p: string): boolean {
-  // Lefthook's names: lefthook, .lefthook and .config/lefthook, each with a -local twin.
-  return /^(?:\.?lefthook|\.config\/lefthook)(?:-local)?\.(?:ya?ml|toml|jsonc?)$/.test(foldCase(p));
+  // Lefthook's names: lefthook, .lefthook and .config/lefthook, each with a -local twin, by any name
+  // some file system may take for one (foldFileName) as well as by those NFKC makes one.
+  const name = /^(?:\.?lefthook|\.config\/lefthook)(?:-local)?\.(?:ya?ml|toml|jsonc?)$/;
+  return name.test(foldCase(p)) || name.test(foldFileName(p));
 }
 
 export const DEFAULT_PROTECTED = [

@@ -1301,9 +1301,10 @@ const MAX_ARG_PATH = 16_000;
 
 /**
  * A path git can't be given as an argument: one that isn't UTF-8, since an argument goes out as
- * UTF-8 (see decodeLossless), or one longer than a command line holds. It is found folder by folder.
+ * UTF-8 (see decodeLossless), or one longer than a command line holds, counting the backslash
+ * Windows puts before each " and \ in it. It is found folder by folder.
  */
-const notArgument = (p: string) => isLossy(p) || p.length > MAX_ARG_PATH;
+const notArgument = (p: string) => isLossy(p) || p.length + (p.match(/["\\]/g)?.length ?? 0) > MAX_ARG_PATH;
 
 /**
  * A folder's entries by its tree id, unsized: a tree never changes, and a lookup folder by folder
