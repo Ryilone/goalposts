@@ -3,7 +3,6 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { postEdit, sessionStart } from '../src/hooks/claude.js';
 import { runChecks } from '../src/engine.js';
-import { foldsCase } from '../src/git.js';
 import { formatHtml } from '../src/output/html.js';
 import { resolveSelection } from '../src/selection.js';
 import { addAccepted } from '../src/store.js';
@@ -187,10 +186,9 @@ describe('the check after each edit', () => {
 
   it('takes the lefthook configs on disk by their own names, as a tree lists them', async () => {
     const r = repo({ 'Lefthook.yml': 'pre-commit:\n  commands: {}\n', 'lefthook.toml': '[pre-commit.commands.test]\nrun = "npm test"\n' });
-    if (!foldsCase(r.root)) return;
     const input = (extra: object = {}) => JSON.stringify({ session_id: 'e5', cwd: r.root, ...extra });
     await sessionStart(input({ source: 'startup' }));
-    // Two side by side from the start: an edit to one adds none.
+    // An edit adds no config, whether the disk treated Lefthook.yml as a config at the start or not.
     r.write({ 'lefthook.toml': '[pre-commit.commands.test]\nrun = "npm test -- --coverage"\n' });
     expect(await postEdit(input({ tool_name: 'Write', tool_input: { file_path: path.join(r.root, 'lefthook.toml') } }))).not.toContain('lefthook configs now');
   });

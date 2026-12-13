@@ -12,7 +12,7 @@ import { startSession } from '../src/hooks/session.js';
 import { runInit } from '../src/init.js';
 import { resolveSelection } from '../src/selection.js';
 import { addAccepted, loadLastReport, loadSession } from '../src/store.js';
-import { only, outsideTemp, PROJECT_IN_TEMP, repo, tempDir } from './helpers.js';
+import { fakeInstall, only, outsideTemp, PROJECT_IN_TEMP, repo, tempDir } from './helpers.js';
 
 const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
 const SKIPPED = TEST.replace("it('works'", "it.skip('works'");
@@ -150,7 +150,20 @@ describe('Claude Code hooks run by Cursor', () => {
     return bin;
   }
 
-  it.skipIf(PROJECT_IN_TEMP || process.platform === 'win32')('step aside when the repo also has the goalposts Cursor hooks', async () => {
+  it('step aside when the repo also has the goalposts Cursor hooks', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    // The pinned copy that init installs by default works on every platform.
+    runInit(r.root, { claude: true, cursor: true, packageRoot: fakeInstall('0.0.0-cursor') });
+    r.commit('hooks');
+    await cursor.sessionStart(JSON.stringify({ ...cursorCommon(r.root, 'sessionStart'), session_id: 'c1' }));
+    r.write({ 'a.test.ts': SKIPPED });
+    expect(await claude.stop(cursorStop(r.root))).toBe('');
+    expect(JSON.parse(await cursor.stop(cursorStop(r.root))).followup_message).toContain('is now skipped');
+    // Claude Code itself is unaffected.
+    expect(JSON.parse(await claude.stop(JSON.stringify({ session_id: 'cc', cwd: r.root }))).decision).toBe('block');
+  });
+
+  it.skipIf(PROJECT_IN_TEMP || process.platform === 'win32')('also step aside for a bare goalposts command found outside the repository', async () => {
     goalpostsOnPath();
     try {
       const r = repo({ 'a.test.ts': TEST });

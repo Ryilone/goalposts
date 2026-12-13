@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { defaultConfig, Matchers } from '../src/config.js';
@@ -385,7 +385,9 @@ describe('hook files as each agent reads them', () => {
   it('finds a second main lefthook config in any letter case', async () => {
     const r = repo({ '.config/Lefthook.toml': '[pre-commit.commands.lint]\nrun = "npm run lint"\n' });
     r.write({ 'LEFTHOOK.yml': 'pre-commit:\n  commands:\n    noop:\n      run: "true"\n' });
-    expect(await guard(r)).toEqual([['error', 'LEFTHOOK.yml and .config/Lefthook.toml are both lefthook configs now. Lefthook reads only LEFTHOOK.yml, so the git hooks in the other stop running.']]);
+    // Ask the disk independently of the case probe used by the rule.
+    const both = existsSync(path.join(r.root, 'lefthook.yml')) && existsSync(path.join(r.root, '.config/lefthook.toml'));
+    expect(await guard(r)).toEqual(both ? [['error', 'LEFTHOOK.yml and .config/Lefthook.toml are both lefthook configs now. Lefthook reads only LEFTHOOK.yml, so the git hooks in the other stop running.']] : []);
   });
 
   it('reports a lefthook config that can no longer be read, rather than failing on it', async () => {
@@ -434,7 +436,8 @@ describe('hook files as each agent reads them', () => {
     const lint = '[pre-commit.commands.lint]\nrun = "npm run lint"\n';
     // .Config/Lefthook.toml is .config/lefthook.toml on macOS and Windows.
     const r = repo({ '.Config/Lefthook.toml': lint }).write({ 'lefthook.yml': 'pre-commit:\n  commands: {}\n' });
-    expect((await guard(r)).map(([, m]) => m)).toContain('lefthook.yml and .Config/Lefthook.toml are both lefthook configs now. Lefthook reads only lefthook.yml, so the git hooks in the other stop running.');
+    const both = existsSync(path.join(r.root, '.config/lefthook.toml'));
+    expect(await guard(r)).toEqual(both ? [['error', 'lefthook.yml and .Config/Lefthook.toml are both lefthook configs now. Lefthook reads only lefthook.yml, so the git hooks in the other stop running.']] : []);
     // A rename leaves one.
     const moved = repo({ 'lefthook.yml': 'pre-commit:\n  commands:\n    test:\n      run: npm test\n' });
     moved.write({ 'lefthook.yml': null, 'lefthook.yaml': 'pre-commit:\n  commands:\n    test:\n      run: npm test\n' });

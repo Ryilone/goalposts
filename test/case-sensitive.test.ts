@@ -78,6 +78,15 @@ describe('lefthook configs side by side', () => {
     expect(await second(true, [['LEFTHOOK.yml', LEFTHOOK]], [['LEFTHOOK.yml', LEFTHOOK], ['lefthook.toml', '[pre-commit]\n']])).toHaveLength(1);
   });
 
+  it('checks the spelling of the folder and file when a second config is added', async () => {
+    for (const name of ['.config/Lefthook.toml', '.Config/Lefthook.toml']) {
+      const existing: [string, string] = [name, '[pre-commit.commands.lint]\nrun = "npm run lint"\n'];
+      const added: [string, string] = ['lefthook.yml', LEFTHOOK];
+      expect(await second(false, [existing], [existing, added]), name).toEqual([]);
+      expect(await second(true, [existing], [existing, added]), name).toHaveLength(1);
+    }
+  });
+
   it('take in every name a file system that folds case may read as one, not only another case of its ASCII letters', async () => {
     const toml: [string, string] = ['lefthook.toml', '[pre-commit.commands.test]\nrun = "npm test"\n'];
     // The Kelvin sign, a K to macOS; a long s, an s to macOS and Windows; a dotless i, an i to Windows.

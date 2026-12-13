@@ -20,7 +20,7 @@ vi.mock('node:child_process', async (importOriginal) => {
     spawned.argv.push([...args]);
     return real.spawnSync(cmd, args, opts);
   };
-  return { ...real, spawnSync: record as unknown as typeof real.spawnSync };
+  return { ...real, spawnSync: record };
 });
 
 const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
@@ -427,4 +427,3 @@ describe('names read from git byte for byte', () => {
     }
   });
 });
-
