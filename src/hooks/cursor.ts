@@ -222,7 +222,7 @@ export function hasCursorHook(root: string, hook: string, sessionId: string | un
   try {
     const session = sessionId ? loadSession(root, sessionId) : null;
     if (sessionId && hook !== 'cursor-session-start' && !session) return false;
-    // From the last commit when the session started: a hooks file left uncommitted then is the agent's as much as any.
+    // Use the last commit at session start. An earlier agent may have left uncommitted hook changes.
     // A record from before policy pins: the last commit's file, never the working tree's in its snapshot.
     // HEAD resolved once, so the blob compared with the working file is the one parsed below.
     const rules = session?.policyTree ?? resolveTree(root, 'HEAD');

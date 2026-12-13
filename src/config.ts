@@ -212,8 +212,8 @@ export class Matchers {
     if (/\.snap$/.test(p) || p.includes('/__snapshots__/')) return 'snapshot';
     if (p.startsWith('.github/workflows/') || p === '.gitlab-ci.yml' || p.startsWith('.circleci/')) return 'ci';
     const folded = foldCase(p);
-    // Codex reads more than its hooks and config from a nested .codex folder (rules, for one), so all
-    // of it is guarded, except a file the test globs match: a test kept there is still a test.
+    // The review map groups nested Codex files with the other guard files. The protected globs
+    // decide which edits get a warning. A test kept there is still checked as a test.
     const nestedCodex = /\/\.codex\/(?:hooks\.json|config\.toml)$/.test(folded) || (folded.includes('/.codex/') && !this.isTest(p));
     if (folded.startsWith('.husky/') || folded.startsWith('.claude/') || folded.startsWith('.cursor/') || folded.endsWith('/.cursor/hooks.json') || folded.startsWith('.codex/') || nestedCodex || isLefthookConfig(p) || foldCase(base) === '.pre-commit-config.yaml' || base === CONFIG_FILE || base === SHARED_ACCEPT_FILE) return 'guard';
     if (isConfigFile(p)) return 'config';
