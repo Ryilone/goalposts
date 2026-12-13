@@ -237,6 +237,18 @@ export class Matchers {
   }
 }
 
+// Recognize shared runner configs before reading the files. This also lets a session snapshot
+// include these names in folders git would ordinarily ignore.
+export function isRunnerConfig(p: string): boolean {
+  const parts = (p.split('/').pop() ?? p).split('.');
+  const runner = parts.shift();
+  if (!runner || !['vitest', 'vite', 'jest', 'playwright'].includes(runner)) return false;
+  const ext = parts.pop();
+  if (!ext || !/^(?:[cm]?[jt]s|json)$/.test(ext) || parts.some((part) => !part)) return false;
+  if (parts.includes('config') || (runner === 'vitest' && parts[0] === 'workspace')) return true;
+  return parts.length === 1 && (parts[0] === 'shared' || parts[0] === 'preset');
+}
+
 export function isConfigFile(p: string): boolean {
   const base = p.split('/').pop() ?? p;
   return (
@@ -248,8 +260,8 @@ export function isConfigFile(p: string): boolean {
     base === '.eslintignore' ||
     /^biome\.jsonc?$/.test(base) ||
     /^\.?oxlintrc(\.jsonc?)?$/.test(base) ||
-    /^(vitest|vite|jest|playwright)\.config\.(js|mjs|cjs|ts|mts|cts|json)$/.test(base) ||
-    /^vitest\.workspace\.(js|mjs|cjs|ts|mts|cts|json)$/.test(base) ||
+    isRunnerConfig(p) ||
+    /(?:^|\/)configs?\/[^/]+\.jsonc?$/.test(p) ||
     isPythonConfig(p) ||
     isLanguageConfig(p)
   );

@@ -1,4 +1,4 @@
-import { shapeFromJson } from './configShape.js';
+import { decodeShapePath, shapeFromJson } from './configShape.js';
 import type { Draft, RuleContext, RuleGroup } from './types.js';
 
 const SECTIONS = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'];
@@ -210,14 +210,14 @@ export const depRules: RuleGroup = {
       let tooMany = false;
       let changed = 0;
       for (const [k, v] of after.values) {
-        const [section, ...rest] = k.split('.');
-        if (!section || !SECTIONS.includes(section) || rest.length === 0) continue;
-        const name = rest.join('.');
+        const [section, encodedName, nested] = k.split('.');
+        if (!section || !SECTIONS.includes(section) || !encodedName || nested !== undefined) continue;
+        const name = decodeShapePath(encodedName);
         const spec = String(v);
         const source = specSource(name, spec);
         // A dependency that was already there counts again when it now installs something else,
         // such as `"left-pad": "npm:other-package@1"` or a git URL in place of a version.
-        const prevKey = [k, ...SECTIONS.map((s) => `${s}.${name}`)].find((x) => before?.values.has(x));
+        const prevKey = [k, ...SECTIONS.map((s) => `${s}.${encodedName}`)].find((x) => before?.values.has(x));
         const prevSpec = prevKey === undefined ? undefined : String(before!.values.get(prevKey));
         if (prevSpec !== undefined && sameSource(specSource(name, prevSpec), source, prevSpec, spec)) continue;
         changed++;
