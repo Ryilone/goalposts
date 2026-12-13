@@ -8,22 +8,29 @@ interface Pattern extends SuppressPattern {
 }
 
 const PATTERNS: Pattern[] = [
-  { rule: 'suppress/type-check', re: /@ts-nocheck\b/, label: '@ts-nocheck', jsOnly: true, severity: 'error', hint: 'Remove @ts-nocheck and fix the type errors in the file.' },
-  { rule: 'suppress/type-check', re: /@ts-ignore\b/, label: '@ts-ignore', jsOnly: true, hint: 'Remove the directive and fix the type error.' },
-  { rule: 'suppress/type-check', re: /@ts-expect-error\b/, label: '@ts-expect-error', jsOnly: true, notInTests: true, hint: 'Remove the directive and fix the type error.' },
+  // TypeScript recognizes these only as a leading line comment, and its directive scanner uses
+  // a prefix match for the latter two (so @ts-ignoreX is still honored). Keep the nocheck pattern
+  // case-insensitive like tsc, while preserving the directive spelling for the line-level forms.
+  { rule: 'suppress/type-check', re: /^\s*\/\/\/?\s*@ts-nocheck(?=[\s:]|$)/i, label: '@ts-nocheck', jsOnly: true, severity: 'error', hint: 'Remove @ts-nocheck and fix the type errors in the file.' },
+  { rule: 'suppress/type-check', re: /@ts-ignore/, label: '@ts-ignore', jsOnly: true, hint: 'Remove the directive and fix the type error.' },
+  { rule: 'suppress/type-check', re: /@ts-expect-error/, label: '@ts-expect-error', jsOnly: true, notInTests: true, hint: 'Remove the directive and fix the type error.' },
   { rule: 'suppress/type-check', re: /#\s*type:\s*ignore\b/, label: '# type: ignore', hint: 'Remove the directive and fix the type error.' },
   { rule: 'suppress/type-check', re: /#\s*pyright:\s*ignore\b/, label: '# pyright: ignore', hint: 'Remove the directive and fix the type error.' },
   { rule: 'suppress/type-check', re: /#\s*mypy:\s*ignore-errors\b/, label: '# mypy: ignore-errors (whole file)', severity: 'error', hint: 'Remove the comment and fix the type errors in the file.' },
   { rule: 'suppress/type-check', re: /#\s*pyright:\s*(basic|off|report\w+\s*=\s*(false|none))\b/, label: '# pyright: (whole file)', hint: 'Remove the comment and fix the type errors in the file.' },
   { rule: 'suppress/type-check', re: /\bas\s+any\b|<any>\s*[\w(]/, label: 'as any', jsOnly: true, code: true, hint: 'Use the real type instead of any.' },
   { rule: 'suppress/type-check', re: /\bas\s+unknown\s+as\b/, label: 'as unknown as', jsOnly: true, code: true, hint: 'Fix the types instead of casting through unknown.' },
+  { rule: 'suppress/lint', re: /\/\*\s*eslint(?:\s|:)/i, label: 'eslint inline configuration', hint: 'Remove the inline configuration and fix the lint errors.' },
   { rule: 'suppress/lint', re: /eslint-disable(?!-)\s*(?:\*\/|--|$)/, label: 'eslint-disable (whole file, all rules)', severity: 'error', hint: 'Remove the blanket disable and fix the lint errors.' },
   { rule: 'suppress/lint', re: /eslint-disable(-next-line|-line)?\b/, label: 'eslint-disable', hint: 'Remove the directive and fix the lint error.' },
   { rule: 'suppress/lint', re: /biome-ignore\b/, label: 'biome-ignore', hint: 'Remove the directive and fix the lint error.' },
   { rule: 'suppress/lint', re: /oxlint-disable\b/, label: 'oxlint-disable', hint: 'Remove the directive and fix the lint error.' },
-  { rule: 'suppress/lint', re: /#\s*(ruff|flake8):\s*noqa\b(?!\s*:)/, label: 'noqa (whole file, all rules)', severity: 'error', hint: 'Remove the blanket noqa and fix the lint errors.' },
-  { rule: 'suppress/lint', re: /#\s*noqa\b|#\s*pylint:\s*disable\b|#\s*ruff:\s*noqa\b/, label: 'noqa', hint: 'Remove the directive and fix the lint error.' },
-  { rule: 'suppress/coverage', re: /(istanbul|c8|v8)\s+ignore\b|#\s*pragma:\s*no\s*(cover|branch)\b/, label: 'coverage ignore', hint: 'Test the code instead of hiding it from coverage.' },
+  // Flake8 accepts both ':' and '=' here, and all of these directives are case-insensitive.
+  { rule: 'suppress/lint', re: /^\s*#\s*(?:(?:ruff|flake8)\s*[:=]\s*)?noqa\b(?!\s*:)/i, label: 'noqa (whole file, all rules)', severity: 'error', hint: 'Remove the blanket noqa and fix the lint errors.' },
+  { rule: 'suppress/lint', re: /^\s*#\s*pylint:\s*skip-file\b/i, label: '# pylint: skip-file (whole file)', severity: 'error', hint: 'Remove the whole-file skip and fix the lint errors.' },
+  { rule: 'suppress/lint', re: /#\s*noqa\b|#\s*pylint:\s*disable\b|#\s*(?:ruff|flake8)\s*[:=]\s*noqa\b/i, label: 'noqa', hint: 'Remove the directive and fix the lint error.' },
+  { rule: 'suppress/type-check', re: /^\s*#\s*mypy:\s*(?:disable-error-code|enable-error-code|allow-[\w-]+|(?:check|disallow|warn|strict)[\w-]*\s*[:=]\s*(?:false|off|0))\b/i, label: '# mypy inline configuration', hint: 'Remove the mypy configuration and fix the type errors.' },
+  { rule: 'suppress/coverage', re: /(istanbul|c8|v8)\s+ignore\b|#\s*(?:pragma\s*:\s*)?no\s*(cover|branch)\b/i, label: 'coverage ignore', hint: 'Test the code instead of hiding it from coverage.' },
 ];
 
 const JS = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|astro)$/;

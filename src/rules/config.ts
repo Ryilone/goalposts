@@ -262,10 +262,6 @@ function checkTestConfig(f: FileChange, s: Shapes, out: Draft[], prefix = '') {
 
 const SCRIPT_NAME = /^(pre)?(test|tests|lint|typecheck|type-check|types|tsc|check|checks|verify|validate|ci|e2e|build|format:check|fmt:check)(:.*)?$/;
 const WEAKENERS: Array<[RegExp, string]> = [
-  [/\|\|\s*true\b/, '|| true'],
-  [/\|\|\s*exit\s+0\b/, '|| exit 0'],
-  [/\|\|\s*echo\b/, '|| echo'],
-  [/;\s*exit\s+0\b/, '; exit 0'],
   [/--passWithNoTests\b|--pass-with-no-tests\b/, '--passWithNoTests'],
   [/--testPathIgnorePatterns\b|--test-path-ignore-patterns\b/, '--testPathIgnorePatterns'],
   [/--testNamePattern\b|\s-t\s/, '--testNamePattern'],
@@ -280,27 +276,139 @@ const WEAKENERS: Array<[RegExp, string]> = [
   [/--noEmitOnError\s+false/, 'noEmitOnError false'],
 ];
 
-function steps(cmd: string): string[] {
-  // Split first and trim after: `\s*` on both sides of the separator made the split quadratic on long runs of spaces.
-  return cmd
-    .split(/&&|\|\||;|\n/)
-    .map((s) => s.trim().replace(/\s+/g, ' '))
-    .filter(Boolean);
+const SCRIPT_VALUE_LIMIT = 256 * 1024;
+const STEP_LIMIT = 512;
+
+function steps(cmd: string): { parts: string[]; labels: string[]; limit?: string } {
+  if (cmd.length > SCRIPT_VALUE_LIMIT) return { parts: [], labels: [], limit: 'script too long to compare' };
+  // Scan shell separators once. Splitting with a regex would treat `&&` inside a quoted argument as
+  // control flow and made it too easy to re-scan long whitespace runs for every old step.
+  const out: string[] = [];
+  const labels = new Set<string>();
+  let separator = '';
+  const push = (part: string) => {
+    if (!part) return;
+    if (separator === '|') labels.add('| ' + clip(part, 32));
+    if (separator === '||' || separator === ';') {
+      const always = /^(?:true\b|exit\s+0\b|echo\b|printf\b|:(?:\s|$)|node\s+(?:\S+\s+)*-e\b)/.exec(part);
+      if (always) labels.add(separator + ' ' + clip(always[0].trim(), 32));
+    }
+    out.push(part);
+  };
+  let from = 0;
+  let quote = '';
+  let escaped = false;
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (c === '\\' && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (c === quote) quote = '';
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      continue;
+    }
+    const two = cmd.slice(i, i + 2);
+    if (c === ';' || c === '\n' || c === '|' || two === '&&') {
+      push(cmd.slice(from, i).trim());
+      if (out.length > STEP_LIMIT) return { parts: [], labels: [], limit: 'too many commands to compare' };
+      separator = two === '&&' || two === '||' ? two : c === '\n' ? ';' : c;
+      if (two === '&&' || two === '||') i++;
+      from = i + 1;
+    }
+  }
+  push(cmd.slice(from).trim());
+  if (out.length > STEP_LIMIT) return { parts: [], labels: [], limit: 'too many commands to compare' };
+  for (const [re, label] of WEAKENERS) if (re.test(cmd)) labels.add(label);
+  return { parts: out, labels: [...labels] };
+}
+
+/** A single command that cannot make a check fail. */
+function isNoOpScript(parts: string[]): boolean {
+  if (parts.length !== 1) return false;
+  const t = parts[0]!;
+  if (t === 'true' || t === 'exit 0' || t === ':') return true;
+  return t.length >= 4 && t.startsWith('echo') && (t.length === 4 || /\s/.test(t[4]!));
 }
 
 const LAUNCHERS = new Set(['node', 'npx', 'bunx', 'pnpx', 'cross-env', 'dotenv', 'env', 'exec', 'time', '--']);
 
-/** The tool a step runs: `node node_modules/typescript/bin/tsc -b` → tsc, `pnpm run lint` → pnpm run lint. */
-function stepTool(step: string): string {
-  const toks = step.split(' ').filter((t) => t && !/^[A-Z_][A-Z0-9_]*=/.test(t));
-  let i = 0;
-  while (i < toks.length && (LAUNCHERS.has(toks[i]!) || toks[i]!.startsWith('-'))) i++;
-  const tool = (toks[i] ?? '').split('/').pop()!.replace(/\.(c|m)?js$/, '');
-  if (['npm', 'pnpm', 'yarn', 'bun'].includes(tool)) {
-    const sub = toks[i + 1] ?? '';
-    return sub === 'run' || sub === 'exec' ? `${tool} ${sub} ${toks[i + 2] ?? ''}`.trim() : `${tool} ${sub}`.trim();
+interface StepCommand {
+  tool: string;
+  args: string[];
+}
+
+function commandParts(step: string): StepCommand {
+  const toks: string[] = [];
+  let token = '';
+  let quote = '';
+  let escaped = false;
+  const flush = () => {
+    if (token) toks.push(token);
+    token = '';
+  };
+  for (let i = 0; i < step.length; i++) {
+    const c = step[i]!;
+    if (escaped) {
+      token += c;
+      escaped = false;
+    } else if (c === '\\' && quote !== "'") escaped = true;
+    else if (quote) {
+      if (c === quote) quote = '';
+      else token += c;
+    } else if (c === '"' || c === "'") quote = c;
+    else if (/\s/.test(c)) flush();
+    else token += c;
   }
-  return tool;
+  flush();
+  const args = toks.filter((t) => !/^[A-Z_][A-Z0-9_]*=/.test(t));
+  let i = 0;
+  while (i < args.length && (LAUNCHERS.has(args[i]!) || args[i]!.startsWith('-'))) i++;
+  const raw = args[i] ?? '';
+  const tool = raw.split('/').pop()!.replace(/\.(c|m)?js$/, '');
+  if (['npm', 'pnpm', 'yarn', 'bun'].includes(tool)) {
+    const sub = args[i + 1] ?? '';
+    const name = sub === 'run' || sub === 'exec' ? args[i + 2] ?? '' : '';
+    const key = name ? `${tool} ${sub} ${name}` : `${tool} ${sub}`;
+    const from = name ? i + 3 : i + 2;
+    return { tool: key.trim(), args: args.slice(from) };
+  }
+  return { tool, args: args.slice(i + 1) };
+}
+
+function memoryLimit(arg: string): number | undefined {
+  const match = /^--memory-limit=(\d+(?:\.\d+)?)([kmgtpe]?)b?$/i.exec(arg);
+  if (!match) return undefined;
+  const unit = match[2]!.toLowerCase();
+  return Number(match[1]) * 1024 ** (unit ? 'kmgtpe'.indexOf(unit) + 1 : 0);
+}
+
+/** Whether the new command still supplies every old positional/flag argument. */
+function commandArgsSuperset(old: StepCommand, now: StepCommand): boolean {
+  if (!old.tool || old.tool !== now.tool) return false;
+  const available = new Map<string, number>();
+  let memory: number | undefined;
+  for (const arg of now.args) {
+    if (/^--(?:version|help|listTests)(?:$|=)/.test(arg)) return false;
+    available.set(arg, (available.get(arg) ?? 0) + 1);
+    memory = memoryLimit(arg) ?? memory;
+  }
+  for (const arg of old.args) {
+    const oldMemory = memoryLimit(arg);
+    if (oldMemory !== undefined && memory !== undefined && memory >= oldMemory) continue;
+    const count = available.get(arg) ?? 0;
+    if (count === 0) return false;
+    available.set(arg, count - 1);
+  }
+  return true;
 }
 
 function isCheckScript(name: string, value: string): boolean {
@@ -320,23 +428,57 @@ export function checkScripts(f: FileChange, before: Shape, after: Shape, out: Dr
     const name = m[1]!;
     if (!isCheckScript(name, v)) continue;
     const now = after.values.get(k);
-    const line = lineOfText(f.after, `"${name}"`) ?? 1;
     if (now === undefined) {
       out.push({ rule: 'config/script-weakened', file: f.path, line: 1, message: `Removed the "${name}" script (was: ${clip(v, 80)}).`, evidence: { before: v }, hint: 'Restore the script.', key: `removed:${name}` });
       continue;
     }
     if (typeof now !== 'string' || now === v) continue;
-    const added = WEAKENERS.filter(([re]) => re.test(now) && !re.test(v)).map(([, label]) => label);
+    const { parts: oldSteps, labels: oldLabels, limit: oldLimit } = steps(v);
+    const { parts: nowSteps, labels: nowLabels, limit: nowLimit } = steps(now);
+    const limit = nowLimit ?? oldLimit;
+    if (limit) {
+      out.push({
+        rule: 'config/script-weakened', severity: 'error', file: f.path, line: lineOfText(f.after, `"${name}"`) ?? 1,
+        message: `Could not verify the "${name}" script (${limit}).`,
+        hint: 'Split the script into smaller checks so each can be compared.',
+        key: `script-limit:${name}`,
+      });
+      continue;
+    }
+    const added = nowLabels.filter((label) => !oldLabels.includes(label));
     const mwB = maxWarnings(v);
     const mwA = maxWarnings(now);
     if (mwB !== null && (mwA === null || mwA > mwB || mwA < 0)) added.push(`--max-warnings ${mwB} → ${mwA ?? 'removed'}`);
-    const nowSteps = steps(now);
-    // A step still counts as kept when the new script runs it with extra flags.
-    const nowTools = new Set(nowSteps.map(stepTool));
-    const lost = steps(v).filter((s) => !nowSteps.some((n) => n === s || n.startsWith(`${s} `)) && !nowTools.has(stepTool(s)) && CHECK_WORDS.test(s));
-    const neutered = /^\s*(echo\b.*|true|exit 0|:)\s*$/.test(now);
-    if (neutered) added.push('replaced with a no-op');
+    // Exact matches take one lookup each. Limit the work of matching changed commands with
+    // extra flags when a script calls the same tool many times.
+    const exact = new Set(nowSteps);
+    let remaining = 4 * SCRIPT_VALUE_LIMIT;
+    const nowCommands = new Map<string, StepCommand[]>();
+    for (const step of nowSteps) {
+      const command = commandParts(step);
+      const list = nowCommands.get(command.tool) ?? [];
+      list.push(command);
+      nowCommands.set(command.tool, list);
+    }
+    const lost = oldSteps.filter((s) => {
+      // Composer references are expanded into their own script entries. Removing one is reported
+      // by that entry's removal; treating the reference itself as a dropped shell command would
+      // duplicate the same finding.
+      const composerReference = /^@([\w:.-]+)\s+\(/.exec(s);
+      if (composerReference && !after.values.has(`scripts.${composerReference[1]!}`)) return false;
+      if (!CHECK_WORDS.test(s)) return false;
+      if (remaining < 0 || exact.has(s)) return false;
+      const oldCommand = commandParts(s);
+      for (const candidate of nowCommands.get(oldCommand.tool) ?? []) {
+        remaining -= 1 + oldCommand.args.length + candidate.args.length;
+        if (remaining < 0 || commandArgsSuperset(oldCommand, candidate)) return false;
+      }
+      return true;
+    });
+    if (remaining < 0) added.push('too many arguments to compare');
+    if (isNoOpScript(nowSteps)) added.push('replaced with a no-op');
     if (added.length || lost.length) {
+      const line = lineOfText(f.after, `"${name}"`) ?? 1;
       const parts = [...added.map((a) => `added ${a}`), ...lost.map((s) => `dropped \`${clip(s, 60)}\``)];
       out.push({
         rule: 'config/script-weakened',
