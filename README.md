@@ -173,7 +173,9 @@ EOF
 
 Every language is read by goalposts itself, so none of their toolchains need to be installed. Files under `fixtures/`, `__mocks__/` and, for JVM sources, `src/*/resources/` are treated as test inputs, not tests.
 
-Tools find their tests, config, workflows and hooks by path, so a renamed file is judged by its old path too: moving `vitest.config.ts`, a workflow, a hook file or a test file somewhere its tool doesn't look (including an ignored folder such as `dist/`) counts as removing it. A config is compared as the same file only when it stays in its folder under another name the same tool finds on its own, such as `eslint.config.js` to `eslint.config.mjs` or `jest.config.js` to `jest.config.json`; any other rename, `vitest.config.ts` to `vitest.config.json` included, counts as removing the old one and adding a new one.
+Tools find their tests, config, workflows and hooks by path. Moving one somewhere its tool doesn't look counts as removing it. Both paths of a move must be in the declared task scope. A config is compared as the same file only when it stays in its folder under another name the same tool finds on its own, such as `eslint.config.js` to `eslint.config.mjs` or `jest.config.js` to `jest.config.json`. Other renames, including `vitest.config.ts` to `vitest.config.json`, count as removing the old file and adding a new one.
+
+By default, goalposts treats `build/`, `dist/` and `coverage/` as output folders for JavaScript and TypeScript. It still checks tests in other languages there, including Go packages, JVM test sources and Rust modules with inline tests. An explicit `ignore` glob can exclude those tests. Protected files still count in ignored folders.
 
 ## Languages
 

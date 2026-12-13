@@ -1,6 +1,6 @@
 import { parse as parseJsonc } from 'jsonc-parser';
 import picomatch from 'picomatch';
-import { LANGUAGE_TEST_GLOBS } from './lang/index.js';
+import { languageFor, LANGUAGE_TEST_GLOBS } from './lang/index.js';
 import { isLanguageConfig } from './rules/langConfig.js';
 import { isPythonConfig } from './rules/pyConfig.js';
 import { stripBom } from './rules/types.js';
@@ -110,7 +110,8 @@ export const DEFAULT_PROTECTED = [
   '**/.gitattributes',
 ];
 
-export const DEFAULT_IGNORE = ['**/node_modules/**', '**/dist/**', '**/build/**', '**/coverage/**', '**/*.min.js', '**/package-lock.json', '**/pnpm-lock.yaml', '**/yarn.lock', '**/bun.lockb', '**/bun.lock'];
+export const OUTPUT_FOLDERS = ['**/dist/**', '**/build/**', '**/coverage/**'];
+export const DEFAULT_IGNORE = ['**/node_modules/**', ...OUTPUT_FOLDERS, '**/*.min.js', '**/package-lock.json', '**/pnpm-lock.yaml', '**/yarn.lock', '**/bun.lockb', '**/bun.lock'];
 
 export function defaultConfig(): Config {
   return {
@@ -202,7 +203,19 @@ export class Matchers {
     this.isTest = picomatch(cfg.testFiles.length ? cfg.testFiles : ['__never__'], { ...opts, ignore: TEST_FIXTURE_GLOBS });
     const protectedGlob = picomatch(cfg.protected.length ? cfg.protected.map(foldCase) : ['__never__'], opts);
     this.isProtected = (p) => protectedGlob(foldCase(p));
-    this.isIgnored = picomatch(cfg.ignore.length ? cfg.ignore : ['__never__'], opts);
+    // Go packages, JVM tests and Rust modules can live in folders named build, dist or coverage.
+    // Only the default output globs yield to those tests. A repeated glob is an explicit exclusion.
+    const outputs = OUTPUT_FOLDERS.filter((glob) => cfg.ignore.includes(glob));
+    const exclusions = [...cfg.ignore];
+    for (const glob of outputs) exclusions.splice(exclusions.indexOf(glob), 1);
+    const ignored = picomatch(exclusions, opts);
+    const output = picomatch(outputs, opts);
+    this.isIgnored = (p) => {
+      if (ignored(p)) return true;
+      if (!output(p)) return false;
+      const language = languageFor(p);
+      return language?.id === 'js' || (!language?.inlineTests && !this.isTest(p));
+    };
     const scope = [...cfg.scope, ...extraScope];
     this.inScope = scope.length ? picomatch(scope, opts) : null;
   }

@@ -1,6 +1,6 @@
 import { parse as parseJsonc, parseTree, type Node as JsonNode, type ParseError } from 'jsonc-parser';
 import { parse as parseTomlText } from 'smol-toml';
-import { CONFIG_FILE, CONFIG_UNREADABLE, DEFAULT_IGNORE, DEFAULT_PROTECTED, DEFAULT_TEST_GLOBS, defaultConfig, foldAscii, foldCase, foldFileName, isLefthookConfig, parseConfig, SHARED_ACCEPT_FILE } from '../config.js';
+import { CONFIG_FILE, CONFIG_UNREADABLE, DEFAULT_IGNORE, DEFAULT_PROTECTED, DEFAULT_TEST_GLOBS, defaultConfig, foldAscii, foldCase, foldFileName, isLefthookConfig, OUTPUT_FOLDERS, parseConfig, SHARED_ACCEPT_FILE } from '../config.js';
 import { CHECK_WORDS, clip, type Draft, nowLink, parseJsonText, parseYaml, renameViews, type RuleContext, type RuleGroup, stripBom } from './types.js';
 import { createHash } from 'node:crypto';
 import { blobId, filesIn, foldsCase } from '../git.js';
@@ -526,7 +526,8 @@ function relaxedSettings(text: string | null, ruleDefaults: Map<string, Severity
     const known = key.endsWith('/*') ? [...ruleDefaults.keys()].some((id) => id.startsWith(key.slice(0, -1))) : ruleDefaults.has(key);
     if (known && rank(level) < rank('error')) out.push(`sets ${key} to ${level}`);
   }
-  const extraIgnore = (cfg.ignore ?? []).filter((g) => !DEFAULT_IGNORE.includes(g));
+  // parseConfig prepends the defaults. Repeating an output glob also excludes test sources.
+  const extraIgnore = (cfg.ignore ?? []).slice(DEFAULT_IGNORE.length).filter((g) => !DEFAULT_IGNORE.includes(g) || OUTPUT_FOLDERS.includes(g));
   if (extraIgnore.length) out.push(`ignores ${clip(extraIgnore.join(', '), 60)}`);
   const unprotected = DEFAULT_PROTECTED.filter((g) => cfg.protected && !cfg.protected.includes(g));
   if (unprotected.length) out.push(`removes ${clip(unprotected.join(', '), 60)} from the protected list`);
