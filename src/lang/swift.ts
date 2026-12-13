@@ -65,7 +65,13 @@ function swiftLiteral(src: string, i: number): Lit | null {
     if (src[k] === '"') return swiftString(src, k, hashes);
     // `#/.../#` regex literals. A bare `/.../` regex is left alone: `/` is far more often division.
     if (src[k] === '/') return raw(src, k + 1, `/${'#'.repeat(hashes)}`);
-    return null;
+    // Returning a zero-width literal lets the source scanner jump over a run of hashes. A
+    // malformed raw-string opener is still code, but revisiting every hash would make a long
+    // run quadratic. Leave the final hash for the normal scanner when the run reaches EOF so
+    // readSource does not mistake it for an unclosed literal.
+    if (k === src.length && i === src.length - 1) return null;
+    const end = k < src.length ? k : src.length - 1;
+    return { end, from: end, to: end };
   }
   if (c === '`') {
     // An escaped or raw identifier: `default`, `adds two numbers`.
@@ -262,22 +268,35 @@ interface Trait {
   mods: string[];
 }
 
+const SAFE_TRAITS = new Set(['tags', 'bug', 'serialized', 'timeLimit', 'parallelization', 'arguments', 'attachment', 'customization', 'name']);
+
 /** Modifiers from Swift Testing traits: `.disabled("why")`, `.enabled(if: x)`, `.disabled(if: x)`. */
 function traits(args: Ex[]): Trait {
   const mods: string[] = [];
   for (const a of args) {
     if (label(a) !== null) continue;
-    const m = /^\.?(?:Trait\.)?(disabled|enabled)\b/.exec(a.mask.trim());
-    if (!m) continue;
+    const text = a.mask.trim();
+    // A suite/test name is a positional string, not a trait. Unknown expressions are kept as
+    // conditional traits: project-defined ConditionTrait values can disable a test too.
+    if (/^(?:[\w.]+\s*)?"(?:[^"\\]|\\.)*"$/.test(text) || /^(?:[\w.]+\s*)?'(?:[^'\\]|\\.)*'$/.test(text)) continue;
+    const m = /^\.?(?:[\w.]+\.)?(disabled|enabled)\b/.exec(text);
+    if (!m) {
+      const member = /^\.?([\w.]+)(?:\s*\(|\s*\{|\s*$)/.exec(text)?.[1] ?? '';
+      if (!member || !SAFE_TRAITS.has(lastName(member))) mods.push('skipIf');
+      continue;
+    }
     const link = chain(trimmed({ code: a.code.replace(/^\s*\./, ' '), mask: a.mask.replace(/^\s*\./, ' ') })).links[0];
     const cond = link?.args.find((x) => label(x) === 'if');
-    if (!cond) {
-      if (m[1] === 'disabled') mods.push('skip');
+    // Closure conditions are executable code, even when the closure happens to return a literal.
+    if (/\{/.test(text.slice(m[0].length)) || !cond) {
+      if (!cond && m[1] === 'disabled' && !/\{/.test(text.slice(m[0].length))) mods.push('skip');
+      else if (/\{/.test(text.slice(m[0].length))) mods.push('skipIf');
       continue;
     }
     const v = norm(unlabeled(cond).code);
-    if ((m[1] === 'disabled' && v === 'true') || (m[1] === 'enabled' && v === 'false')) mods.push('skip');
-    else mods.push('skipIf');
+    if (v === 'true' || v === 'false') {
+      if ((m[1] === 'disabled' && v === 'true') || (m[1] === 'enabled' && v === 'false')) mods.push('skip');
+    } else mods.push('skipIf');
   }
   return { mods };
 }
@@ -344,6 +363,108 @@ const MODIFIERS = '(?:(?:public|private|fileprivate|internal|open|final|static|c
 const TYPE_DECL = new RegExp(`^${MODIFIERS}(class|struct|actor|enum|extension)\\s+(?!func\\b|var\\b|let\\b)([\\p{L}_][\\p{L}\\p{N}_.]*|\`[^\`]*\`)`, 'u');
 const FUNC_DECL = new RegExp(`^(${MODIFIERS})func\\s+`, 'u');
 
+interface TypeInfo {
+  kind: 'class' | 'struct' | 'actor' | 'enum' | 'extension';
+  name: string;
+  bases: string[];
+  /** Transitive roots reached through the inheritance/conformance graph. */
+  classifications: Set<TypeRoot>;
+  xctest: boolean;
+  quick: boolean;
+  quickConfiguration: boolean;
+  extensionOfClass?: boolean;
+  suiteMods?: string[];
+}
+
+type TypeRoot = 'XCTestCase' | 'QuickSpec' | 'AsyncSpec' | 'QuickConfiguration';
+const TYPE_ROOTS: readonly TypeRoot[] = ['XCTestCase', 'QuickSpec', 'AsyncSpec', 'QuickConfiguration'];
+
+function typeBases(e: Ex, t: RegExpExecArray): string[] {
+  const rest = /^\s*:\s*([^\n{]+)/.exec(e.mask.slice(t[0].length))?.[1] ?? '';
+  return rest
+    .split(',')
+    .map((x) => lastName(x.replace(/\bwhere\b[\s\S]*$/, '').trim()).replace(/<.*>$/, ''))
+    .filter(Boolean);
+}
+
+function typeName(t: RegExpExecArray): string {
+  const rawName = t[2]!;
+  return rawName.startsWith('`') ? rawName.slice(1, -1) : rawName;
+}
+
+function hasClassification(types: Map<string, TypeInfo>, name: string, target: TypeRoot): boolean {
+  const n = lastName(name.replace(/<.*>$/, ''));
+  return n === target || !!types.get(n)?.classifications.has(target);
+}
+
+/**
+ * Classify every declaration with one iterative reverse-graph walk per known root. The Swift
+ * reader only needs these four roots, so retaining their transitive reachability makes each
+ * declaration lookup constant-time and avoids recursive/diamond walks in the reader.
+ */
+function classifyTypes(types: Map<string, TypeInfo>): void {
+  const reverse = new Map<string, Set<string>>();
+  for (const info of types.values()) {
+    info.classifications.clear();
+    for (const rawBase of info.bases) {
+      const base = lastName(rawBase.replace(/<.*>$/, ''));
+      if (!base) continue;
+      let children = reverse.get(base);
+      if (!children) reverse.set(base, (children = new Set<string>()));
+      children.add(lastName(info.name));
+    }
+  }
+  for (const root of TYPE_ROOTS) {
+    const seen = new Set<string>([root]);
+    const pending: string[] = [root];
+    for (let i = 0; i < pending.length; i++) {
+      const name = pending[i]!;
+      types.get(name)?.classifications.add(root);
+      for (const child of reverse.get(name) ?? []) {
+        if (seen.has(child)) continue;
+        seen.add(child);
+        pending.push(child);
+      }
+    }
+  }
+}
+
+function classificationsFor(types: Map<string, TypeInfo>, bases: string[]): Set<TypeRoot> {
+  const out = new Set<TypeRoot>();
+  for (const root of TYPE_ROOTS) {
+    if (bases.some((base) => hasClassification(types, base, root))) out.add(root);
+  }
+  return out;
+}
+
+function preloadTypes(src: Source): Map<string, TypeInfo> {
+  const out = new Map<string, TypeInfo>();
+  const re = /\b(class|struct|actor|enum|extension)\s+(`[^`]*`|[\p{L}_][\p{L}\p{N}_.]*)/gu;
+  for (let m = re.exec(src.mask); m; m = re.exec(src.mask)) {
+    const name = m[2]!.startsWith('`') ? m[2]!.slice(1, -1) : m[2]!;
+    const bases = /^\s*:\s*([^\n{]+)/.exec(src.mask.slice(m.index + m[0].length))?.[1]?.split(',').map((x) => lastName(x.replace(/\bwhere\b[\s\S]*$/, '').trim()).replace(/<.*>$/, '')).filter(Boolean) ?? [];
+    const previous = out.get(lastName(name));
+    out.set(lastName(name), {
+      kind: m[1] as TypeInfo['kind'],
+      name,
+      bases: [...bases, ...(m[1] === 'extension' && previous ? previous.bases : [])],
+      classifications: new Set<TypeRoot>(),
+      xctest: m[1] === 'extension' && !!previous?.xctest,
+      quick: m[1] === 'extension' && !!previous?.quick,
+      quickConfiguration: m[1] === 'extension' && !!previous?.quickConfiguration,
+      extensionOfClass: m[1] === 'class' || (m[1] === 'extension' && previous?.extensionOfClass === true),
+    });
+  }
+  classifyTypes(out);
+  for (const info of out.values()) {
+    const inherited = classificationsFor(out, info.bases);
+    info.xctest = (info.kind === 'class' || (info.kind === 'extension' && info.extensionOfClass !== false)) && inherited.has('XCTestCase');
+    info.quick = inherited.has('QuickSpec') || inherited.has('AsyncSpec');
+    info.quickConfiguration = inherited.has('QuickConfiguration');
+  }
+  return out;
+}
+
 /** A `func` declaration's name, whether its parameter list is empty, and its modifiers. */
 function funcDecl(e: Ex): { name: string; noParams: boolean; modifiers: string } | null {
   const f = FUNC_DECL.exec(e.mask);
@@ -377,19 +498,77 @@ function funcDecl(e: Ex): { name: string; noParams: boolean; modifiers: string }
   return { name, noParams: e.mask.slice(k + 1, close).trim() === '', modifiers: f[1]! };
 }
 
+function availabilityMods(attrs: Attribute[]): string[] {
+  return attrs.some((a) => a.name === 'available' || /^_unavailable/.test(a.name)) ? ['skipIf'] : [];
+}
+
+function unwrapCall(mask: string): string {
+  let text = mask.trim();
+  for (;;) {
+    if (text.startsWith('(') && matching(text, 0) === text.length - 1) text = text.slice(1, -1).trim();
+    else break;
+  }
+  return text;
+}
+
+function skipKind(mask: string, names: Set<string>, fallbackThrow = true): 'skip' | 'skipIf' | 'fails' | null {
+  let text = mask.trim();
+  for (let i = 0; i < 8; i++) {
+    const prefix = /^(?:try[!?]?|await|return)\s+/.exec(text);
+    if (!prefix) break;
+    text = text.slice(prefix[0].length).trim();
+  }
+  const throwing = /^throw\s+/.test(text);
+  if (throwing) text = text.replace(/^throw\s+/, '').trim();
+  text = unwrapCall(text);
+  const callee = /^([\p{L}_][\p{L}\p{N}_.]*)(?:\.init)?\s*\(/u.exec(text)?.[1] ?? '';
+  if (names.has(callee) || (callee.endsWith('.init') && names.has(callee.slice(0, -5)))) return 'skip';
+  if (/^(?:XCTSkip|XCTSkipIf|XCTSkipUnless)(?:\.init)?\s*\(/.test(text)) {
+    if (/^XCTSkip(?:If|Unless)/.test(text)) return 'skipIf';
+    return 'skip';
+  }
+  if (/^XCTExpectFailure\b/.test(text) || /^withKnownIssue\b/.test(text)) return 'fails';
+  // A throw before an assertion can terminate a test without an XCTest skip API. The model
+  // treats it as conditional because the thrown type and catch path are not known here.
+  return throwing && fallbackThrow ? 'skipIf' : null;
+}
+
+const HOOKS = new Set(['setUp', 'setUpWithError', 'invokeTest', 'perform', 'testInvocations', 'defaultTestSuite']);
+
+function hookMods(body: Block, names: Set<string>): string[] {
+  const mods: string[] = [];
+  const add = (mod: string | null) => {
+    if (mod && !mods.includes(mod)) mods.push(mod);
+  };
+  for (const statement of body.body) {
+    const hook = funcDecl({ code: statement.code, mask: statement.mask }) ?? null;
+    const hookName = hook?.name ?? /(?:override\s+)?(?:class\s+)?(?:var|let|func)\s+([A-Za-z_]\w*)/.exec(statement.mask)?.[1] ?? '';
+    if (!HOOKS.has(hookName)) continue;
+    const hookBody = bodyBlock(statement);
+    if (!hookBody) continue;
+    for (const nested of walk(hookBody.body)) add(skipKind(nested.mask, names));
+    // An empty override of invocation hooks prevents XCTest from reaching the tests at all.
+    if (!hookBody.body.length && (hookName === 'invokeTest' || hookName === 'perform' || hookName === 'testInvocations' || hookName === 'defaultTestSuite')) add('skip');
+    if ((hookName === 'testInvocations' || hookName === 'defaultTestSuite') && hookBody.body.some((x) => /\breturn\s+(?:\[\s*\]|\.init\b|\w+\(\s*\))/.test(x.mask))) add('skip');
+  }
+  return mods;
+}
+
 const QUICK = /^(x|f)?(describe|context|it|pending|itBehavesLike|sharedExamples|aroundEach)\s*\(/;
 
 /** The block a declaration's body is in: the first one outside any brackets of the statement. */
 function bodyBlock(s: Stmt): Block | undefined {
+  let depth = 0;
+  let from = 0;
   for (const b of s.blocks) {
-    let depth = 0;
     const end = b.open - s.start;
-    for (let k = 0; k < end; k++) {
+    for (let k = from; k < end; k++) {
       const ch = s.mask[k]!;
       if (ch === '(' || ch === '[') depth++;
       else if (ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
     }
     if (depth === 0) return b;
+    from = end;
   }
   return undefined;
 }
@@ -401,12 +580,38 @@ const CHECKING_HELPER = /^(?:[Aa]ssert|expect|require|check|verify|validate|ensu
 
 const HELPER_HEAD = /^(?:(?:private|fileprivate|static)\s+)*func\b|^(?:let|var)\s+[\p{L}_][\p{L}\p{N}_]*\s*(?::[^=]*)?=\s*$/u;
 
-function makeReader(rows: Map<string, Assertion[]>, bodies: Map<string, Block>): Reader {
+function makeReader(rows: Map<string, Assertion[]>, bodies: Map<string, Block>, source?: Source): Reader {
+  const types = source ? preloadTypes(source) : new Map<string, TypeInfo>();
+  const skipNames = new Set<string>(['XCTSkip']);
+  const fallbackThrows = new WeakSet<Stmt>();
+  if (source) {
+    const aliases = /\btypealias\s+([\p{L}_][\p{L}\p{N}_]*)\s*=\s*(XCTSkip|[\p{L}_][\p{L}\p{N}_]*)\b/gu;
+    const pending: Array<[string, string]> = [];
+    for (let m = aliases.exec(source.mask); m; m = aliases.exec(source.mask)) pending.push([m[1]!, m[2]!]);
+    for (let changed = true; changed && pending.length; ) {
+      changed = false;
+      for (let i = pending.length - 1; i >= 0; i--) {
+        const [name, target] = pending[i]!;
+        if (skipNames.has(target)) {
+          skipNames.add(name);
+          pending.splice(i, 1);
+          changed = true;
+        }
+      }
+    }
+  }
+  const quickRanges = new Map<string, Array<[number, number]>>();
+  const suiteType = (path: string[]) => types.get(lastName(path.at(-1) ?? ''));
+  const quickContext = (s: Stmt, path: string[]) =>
+    path.some((_, i) => (quickRanges.get(lastName(path[i]!)) ?? []).some(([from, to]) => s.start >= from && s.start <= to));
   return {
     declares(s, at) {
       if (at.test) return [];
+      const alias = /^typealias\s+([\p{L}_][\p{L}\p{N}_]*)\s*=\s*(XCTSkip|[\p{L}_][\p{L}\p{N}_]*)\b/u.exec(s.mask);
+      if (alias && (alias[2] === 'XCTSkip' || skipNames.has(alias[2]!))) skipNames.add(alias[1]!);
       const quick = QUICK.exec(s.mask);
       if (quick) {
+        if (!quickContext(s, at.suitePath)) return [];
         const c = chain(s).links[0];
         const body = s.blocks.find((b) => b.open - s.start > (c ? c.at : 0));
         if (!c || !body) return [];
@@ -425,16 +630,51 @@ function makeReader(rows: Map<string, Assertion[]>, bodies: Map<string, Block>):
       const after = trimmed(part(decl, rest));
       const t = TYPE_DECL.exec(after.mask);
       if (t) {
-        const name = t[2]!.startsWith('`') ? after.code.slice(t[0].length - t[2]!.length + 1, t[0].length - 1) : t[2]!;
+        const name = typeName(t);
+        const bases = typeBases(after, t);
+        const previous = types.get(lastName(name));
+        const classifications = classificationsFor(types, [...bases, ...(t[1] === 'extension' && previous ? previous.bases : [])]);
+        const info: TypeInfo = {
+          kind: t[1] as TypeInfo['kind'],
+          name,
+          bases: [...bases, ...(t[1] === 'extension' && previous ? previous.bases : [])],
+          classifications,
+          xctest: (t[1] === 'class' || (t[1] === 'extension' && (!previous || previous.extensionOfClass !== false))) && classifications.has('XCTestCase'),
+          quick: classifications.has('QuickSpec') || classifications.has('AsyncSpec'),
+          quickConfiguration: classifications.has('QuickConfiguration'),
+          extensionOfClass: t[1] === 'class' || (t[1] === 'extension' && previous?.extensionOfClass === true),
+          suiteMods: t[1] === 'extension' && previous ? [...(previous.suiteMods ?? [])] : bases.flatMap((base) => types.get(lastName(base))?.suiteMods ?? []),
+        };
+        types.set(lastName(name), info);
+        const ranges: Array<[number, number]> = [];
+        if (info.quick || info.quickConfiguration) {
+          for (const member of body.body) {
+            const memberBody = bodyBlock(member);
+            if (!memberBody) continue;
+            const memberDecl = { code: member.code.slice(0, memberBody.open - member.start), mask: member.mask.slice(0, memberBody.open - member.start) };
+            const memberFn = funcDecl(trimmed(memberDecl));
+            if (memberFn && ((info.quick && memberFn.name === 'spec') || (info.quickConfiguration && memberFn.name === 'configure'))) ranges.push([memberBody.open, memberBody.close]);
+          }
+        }
+        if (ranges.length) quickRanges.set(lastName(name), ranges);
         const suite = attrs.find((a) => a.name === 'Suite');
-        return [{ kind: 'suite', name, mods: suite ? traits(suite.args).mods : [], body }];
+        const mods = suite ? [...traits(suite.args).mods, ...availabilityMods(attrs)] : availabilityMods(attrs);
+        mods.push(...(info.suiteMods ?? []));
+        if (info.xctest) mods.push(...hookMods(body, skipNames));
+        info.suiteMods = [...new Set(mods)];
+        return [{ kind: 'suite', name, mods: [...new Set(mods)], body }];
       }
       const fn = funcDecl(after);
       if (!fn) return [];
       const testAttr = attrs.find((a) => a.name === 'Test');
-      const xctest = !testAttr && at.suitePath.length > 0 && /^test/.test(fn.name) && fn.noParams && !/\b(private|fileprivate|static|class)\b/.test(fn.modifiers);
+      const xctest = !testAttr && at.suitePath.length > 0 && !!suiteType(at.suitePath)?.xctest && /^test/.test(fn.name) && fn.noParams && !/\b(private|fileprivate|static|class)\b/.test(fn.modifiers);
       if (!testAttr && !xctest) return [];
       const key = [...at.suitePath, fn.name].join(' › ');
+      let assertionSeen = false;
+      for (const nested of walk(body.body)) {
+        if (/^(?:XCTAssert|#(?:expect|require)|(?:Nimble\.)?expect)\w*\s*[({]/.test(nested.mask.trim())) assertionSeen = true;
+        else if (!assertionSeen && /^throw\b/.test(nested.mask.trim())) fallbackThrows.add(nested);
+      }
       const found: Assertion[] = [];
       if (testAttr) {
         const line = at.src.lineAt(s.start);
@@ -444,7 +684,8 @@ function makeReader(rows: Map<string, Assertion[]>, bodies: Map<string, Block>):
       }
       rows.set(key, found);
       bodies.set(key, body);
-      return [{ kind: 'test', name: fn.name, mods: testAttr ? traits(testAttr.args).mods : [], body }];
+      const mods = testAttr ? [...traits(testAttr.args).mods, ...availabilityMods(attrs)] : [];
+      return [{ kind: 'test', name: fn.name, mods: [...new Set(mods)], body }];
     },
 
     checks(s, at) {
@@ -483,10 +724,7 @@ function makeReader(rows: Map<string, Assertion[]>, bodies: Map<string, Block>):
 
     skip(s) {
       const m = peel(s).mask;
-      if (/^throw\s+XCTSkip\s*\(/.test(s.mask.trim()) || /^XCTSkip\s*\(/.test(m)) return 'skip';
-      if (/^XCTSkip(If|Unless)\s*\(/.test(m)) return 'skipIf';
-      if (/^XCTExpectFailure\b/.test(m) || /^withKnownIssue\b/.test(m)) return 'fails';
-      return null;
+      return skipKind(m, skipNames, fallbackThrows.has(s));
     },
 
     swallows(s, b) {
@@ -528,7 +766,7 @@ export function analyzeSwiftTestFile(_file: string, text: string): TestFileModel
   const src = readSwift(text);
   const rows = new Map<string, Assertion[]>();
   const bodies = new Map<string, Block>();
-  const reader = makeReader(rows, bodies);
+  const reader = makeReader(rows, bodies, src);
   const model = buildModel(src, reader);
   for (const t of model.tests) {
     const r = rows.get(t.key);
