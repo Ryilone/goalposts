@@ -144,3 +144,9 @@ export function objects(root: string) {
     }).stdout.trim();
   return { blob, tree };
 }
+
+/** A program named `name` in dir that does nothing, made with the folder if need be. */
+export function program(dir: string, name = 'goalposts'): void {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, name), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+}

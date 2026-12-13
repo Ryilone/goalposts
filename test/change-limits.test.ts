@@ -4,7 +4,8 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { buildChangeSet, ChangeTooLargeError, singleFileChange } from '../src/changeset.js';
 import { callHook } from '../src/hooks/index.js';
-import { filesIn, git, pinPaths, readBlob, readPolicyBlob, resolveTree, stagedTree } from '../src/git.js';
+import { sessionStart, stop } from '../src/hooks/claude.js';
+import { diffRaw, git, pinPaths, readBlob, readPolicyBlob, resolveTree, stagedTree } from '../src/git.js';
 import { runChecks } from '../src/engine.js';
 import { formatPretty } from '../src/output/text.js';
 import { formatSarif } from '../src/output/sarif.js';
@@ -129,9 +130,30 @@ describe('the limits, counted for every line and byte a change holds', () => {
     spawned.argv.length = 0;
     const cs = build(r.root, files('a '), files('b '));
     expect(cs.files).toHaveLength(401);
-    expect(cs.files.every((f) => f.additions === 1 && f.deletions === 1)).toBe(true);
-    const longest = Math.max(...spawned.argv.filter((a) => a.includes('diff-tree')).map((a) => a.join(' ').length));
-    expect(longest).toBeLessThan(32_000);
+    // Each file has its own lines, not a neighbour's: a section matched to the wrong file would show another name.
+    for (const f of cs.files.filter((x) => x.path.startsWith(dir))) {
+      const name = f.path.slice(dir.length + 1);
+      expect(f.hunks.flatMap((h) => h.lines.filter((l) => l.kind !== 'ctx').map((l) => `${l.kind} ${l.text}`))).toEqual([`del a ${name}`, `add b ${name}`]);
+    }
+    // In several named batches, none longer than a command line allows.
+    const named = spawned.argv.filter((a) => a.includes('diff-tree') && a.includes('-p') && a.includes('--'));
+    expect(named.length).toBeGreaterThanOrEqual(3);
+    expect(Math.max(...named.map((a) => a.join(' ').length))).toBeLessThan(32_000);
+  });
+
+  it('diffs by its blobs a file whose path is longer than a command line may name', () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const { blob, tree } = objects(r.root);
+    // Folders of 200 characters, 170 deep: a path longer than Windows allows a whole command line.
+    const deep = (leaf: string) => Array.from({ length: 170 }).reduce<string>((inner, _, i) => tree([['040000', inner, `${String(i).padStart(3, '0')}${'f'.repeat(197)}`]]), tree([['100644', blob(leaf), 'x.ts']]));
+    // With a file whose name git can't give as it is, so the rest are asked for by path.
+    const side = (text: string) => tree([['040000', deep(text), 'top'], ['100644', blob(text), Buffer.from([0x78, 0xff, 0x2e, 0x74, 0x73])]]);
+    spawned.argv.length = 0;
+    const cs = build(r.root, side('a\n'), side('b\n'));
+    const long = cs.files.find((f) => f.path.endsWith('/x.ts'))!;
+    expect(long.path.length).toBeGreaterThan(33_000);
+    expect([long.additions, long.deletions]).toEqual([1, 1]);
+    expect(Math.max(...spawned.argv.map((a) => a.join(' ').length))).toBeLessThan(32_000);
   });
 });
 
@@ -276,14 +298,42 @@ describe('a name that is not UTF-8', () => {
     expect(/[\ud800-\udfff]/u.test(formatSarif(report).replace(/\\u[0-9a-f]{4}/gi, (e) => JSON.parse(`"${e}"`)))).toBe(false);
   });
 
-  it('keeps its own entry in the staged tree', () => {
+  it('is in the snapshots of a session, tracked though ignored', async (ctx) => {
+    const r = repo({ 'a.ts': 'a\n', '.gitignore': '*.test.ts\n' });
+    const name = Buffer.concat([Buffer.from(`${r.root}${path.sep}x`), Buffer.from([0xff]), Buffer.from('.test.ts')]);
+    try {
+      writeFileSync(name, TEST);
+    } catch {
+      // macOS and Windows take only names that are UTF-8.
+      ctx.skip();
+    }
+    git(r.root, ['add', '--force', '.']);
+    r.commit('tracked though ignored');
+    const input = (extra: object = {}) => JSON.stringify({ session_id: 'raw', cwd: r.root, ...extra });
+    process.env.CLAUDE_PROJECT_DIR = r.root;
+    try {
+      await sessionStart(input({ source: 'startup' }));
+      writeFileSync(name, SKIPPED);
+      const out = JSON.parse(await stop(input()));
+      // Read as skipped, not as gone: both snapshots hold the file.
+      expect(out.decision).toBe('block');
+      expect(out.reason).toMatch(/skip/i);
+      expect(out.reason).not.toMatch(/deleted/i);
+    } finally {
+      delete process.env.CLAUDE_PROJECT_DIR;
+    }
+  });
+
+  it('keeps its own entry in the staged tree, by its own bytes and with its own contents', () => {
     const r = repo({ 'a.ts': 'a\n' });
     const { blob } = objects(r.root);
-    const id = blob(TEST);
+    const [one, two] = [blob(TEST), blob(SKIPPED)];
     const raw = Buffer.from([0x78, 0xff, 0x2e, 0x74, 0x73]);
-    const input = Buffer.concat([Buffer.from(`100644 ${id} 0\t`), raw, Buffer.from(`\u0000100644 ${id} 0\tx\uFFFD.ts\u0000`)]);
+    const input = Buffer.concat([Buffer.from(`100644 ${one} 0\t`), raw, Buffer.from(`\u0000100644 ${two} 0\tx\uFFFD.ts\u0000`)]);
     expect(spawnSync('git', ['update-index', '-z', '--add', '--index-info'], { cwd: r.root, input }).status).toBe(0);
     const staged = stagedTree(r.root);
-    expect(filesIn(r.root, staged, '')).toHaveLength(3);
+    // Listed losslessly: the byte that isn't UTF-8 as a lone surrogate, apart from a real U+FFFD.
+    const added = new Map(diffRaw(r.root, resolveTree(r.root, 'HEAD'), staged).map((e) => [e.path, e.newId]));
+    expect(added).toEqual(new Map([['x\udcff.ts', one], ['x\uFFFD.ts', two]]));
   });
 });

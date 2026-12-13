@@ -347,14 +347,47 @@ export function decodeLossless(buf: Buffer): string {
   return out;
 }
 
-/** git's output decoded losslessly (see decodeLossless), for output that names paths. */
-function gitPaths(cwd: string, args: string[], opts: GitOptions = {}): string {
+/** Lone surrogates from decodeLossless, back to the bytes they stand for: a path as git and the file system know it. */
+export function encodeLossless(s: string): Buffer {
+  if (!isLossy(s)) return Buffer.from(s, 'utf8');
+  const parts: Buffer[] = [];
+  let last = 0;
+  for (const m of s.matchAll(/[\udc80-\udcff]/gu)) {
+    parts.push(Buffer.from(s.slice(last, m.index), 'utf8'), Buffer.from([m[0].charCodeAt(0) - 0xdc00]));
+    last = m.index + m[0].length;
+  }
+  parts.push(Buffer.from(s.slice(last), 'utf8'));
+  return Buffer.concat(parts);
+}
+
+/** A path with a byte that isn't UTF-8 in it (see decodeLossless). With u, half of an emoji isn't one. */
+export const isLossy = (s: string) => /[\udc80-\udcff]/u.test(s);
+
+/** Paths for git's NUL-separated input, each as its own bytes. */
+function nulPaths(paths: string[], trailing = true): Buffer {
+  return Buffer.concat(paths.flatMap((p, i) => (trailing || i < paths.length - 1 ? [encodeLossless(p), Buffer.from([0])] : [encodeLossless(p)])));
+}
+
+/** A path in the working tree, as bytes where its name isn't UTF-8, for the file system calls. */
+function diskPath(root: string, p: string): string | Buffer {
+  if (!isLossy(p)) return path.join(root, p);
+  return Buffer.concat([Buffer.from(root, 'utf8'), Buffer.from(path.sep), encodeLossless(p.split('/').join(path.sep))]);
+}
+
+/** Like run, with the output decoded losslessly (see decodeLossless), for output that names paths. */
+function runPaths(cwd: string, args: string[], opts: GitOptions = {}): { status: number | null; stdout: string; stderr: string } {
   const { argv, env } = spawnArgs(cwd, args, opts);
   const r = spawnSync(gitPath(cwd), argv, { cwd, env, input: opts.input, maxBuffer: MAX_BUFFER, timeout: GIT_TIMEOUT_MS, killSignal: 'SIGKILL' });
   if ((r.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') throw new GitError(`git ${args.join(' ')} took longer than ${GIT_TIMEOUT_MS / 1000} s`);
   if (r.error) throw new GitError(`could not run git: ${r.error.message}`);
-  if (r.status !== 0) throw new GitError(`git ${args.join(' ')} failed: ${r.stderr.toString('utf8').trim()}`);
-  return decodeLossless(r.stdout);
+  return { status: r.status, stdout: decodeLossless(r.stdout ?? Buffer.alloc(0)), stderr: (r.stderr ?? Buffer.alloc(0)).toString('utf8') };
+}
+
+/** git's output decoded losslessly (see decodeLossless), for output that names paths. */
+function gitPaths(cwd: string, args: string[], opts: GitOptions = {}): string {
+  const r = runPaths(cwd, args, opts);
+  if (r.status !== 0 && !opts.allowFail) throw new GitError(`git ${args.join(' ')} failed: ${r.stderr.trim()}`);
+  return r.stdout;
 }
 
 /** Runs git with its input or output on an open file, for data too large to hold in memory. */
@@ -875,7 +908,7 @@ interface IndexEntry {
 
 /** The entries of an index: goalposts' own with opts.index, else the repository's. Null when it can't be read. */
 function listIndex(root: string, opts: GitOptions): IndexEntry[] | null {
-  const r = run(root, ['ls-files', '-z', '--stage', '-v'], opts);
+  const r = runPaths(root, ['ls-files', '-z', '--stage', '-v'], opts);
   if (r.status !== 0) return null;
   const out: IndexEntry[] = [];
   for (const rec of r.stdout.split('\0')) {
@@ -914,7 +947,7 @@ function onDisk(root: string, p: string, folders = new Map<string, 'dir' | 'link
 
 function lstatOrNull(root: string, p: string) {
   try {
-    return lstatSync(path.join(root, p));
+    return lstatSync(diskPath(root, p));
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code ?? '';
     if (GONE.has(code)) return null;
@@ -927,8 +960,8 @@ function assertReadable(root: string, p: string): void {
   let fd: number;
   try {
     // Windows has no O_NOFOLLOW: a link is known by its own entry, and git never reads through it.
-    if (!fsConstants.O_NOFOLLOW && lstatSync(path.join(root, p)).isSymbolicLink()) return;
-    fd = openSync(path.join(root, p), fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0));
+    if (!fsConstants.O_NOFOLLOW && lstatSync(diskPath(root, p)).isSymbolicLink()) return;
+    fd = openSync(diskPath(root, p), fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0));
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code ?? '';
     // Gone since, or a link, which git reads as one and never through.
@@ -938,7 +971,6 @@ function assertReadable(root: string, p: string): void {
   closeSync(fd);
 }
 
-const nul = (paths: string[]) => paths.map((p) => `${p}\0`).join('');
 
 /** Folders no test tool looks into for its own config, and that can hold a great many files. */
 const NOT_SEARCHED = [':(exclude)node_modules', ':(exclude,glob)**/node_modules/**'];
@@ -980,14 +1012,14 @@ export function snapshotWorktree(root: string, opts: SnapshotOptions = {}): stri
 
     // Paths the repository no longer tracks are dropped (git add puts them back unless ignored).
     const untracked = [...ownPaths].filter((p) => !trackedPaths.has(p));
-    if (untracked.length) git(root, ['update-index', '-z', '--force-remove', '--stdin'], { ...at, input: nul(untracked) });
+    if (untracked.length) git(root, ['update-index', '-z', '--force-remove', '--stdin'], { ...at, input: nulPaths(untracked) });
 
     // Flags that tell git not to look at a file are cleared, whatever set them.
     const kept = own.filter((e) => trackedPaths.has(e.path));
     const assumed = kept.filter((e) => e.tag !== e.tag.toUpperCase()).map((e) => e.path);
-    if (assumed.length) git(root, ['update-index', '-z', '--no-assume-unchanged', '--stdin'], { ...at, input: nul(assumed) });
+    if (assumed.length) git(root, ['update-index', '-z', '--no-assume-unchanged', '--stdin'], { ...at, input: nulPaths(assumed) });
     const skipped = kept.filter((e) => e.tag.toUpperCase() === 'S').map((e) => e.path);
-    if (skipped.length) git(root, ['update-index', '-z', '--no-skip-worktree', '--stdin'], { ...at, input: nul(skipped) });
+    if (skipped.length) git(root, ['update-index', '-z', '--no-skip-worktree', '--stdin'], { ...at, input: nulPaths(skipped) });
 
     // A sparse checkout leaves files outside its patterns off the disk, marked skip-worktree in the
     // repository's index. Outside a session those entries are taken from there, or they would read
@@ -995,8 +1027,8 @@ export function snapshotWorktree(root: string, opts: SnapshotOptions = {}): stri
     const folders = new Map<string, 'dir' | 'link' | null>();
     const away = !opts.session && s.sparseCheckout ? tracked.filter((e) => e.stage === '0' && e.tag.toUpperCase() === 'S' && !onDisk(root, e.path, folders)) : [];
     if (away.length) {
-      git(root, ['update-index', '-z', '--index-info'], { ...at, input: away.map((e) => `${e.mode} ${e.id}\t${e.path}\0`).join('') });
-      git(root, ['update-index', '-z', '--skip-worktree', '--stdin'], { ...at, input: nul(away.map((e) => e.path)) });
+      git(root, ['update-index', '-z', '--index-info'], { ...at, input: Buffer.concat(away.flatMap((e) => [Buffer.from(`${e.mode} ${e.id}\t`), encodeLossless(e.path), Buffer.from([0])])) });
+      git(root, ['update-index', '-z', '--skip-worktree', '--stdin'], { ...at, input: nulPaths(away.map((e) => e.path)) });
     }
 
     // Tracked files goalposts' index lacks, ignored ones included, then everything else. A tracked
@@ -1016,20 +1048,20 @@ export function snapshotWorktree(root: string, opts: SnapshotOptions = {}): stri
       if (kind === 'special') special.push(p);
     }
     for (const p of untracked) if (onDisk(root, p, folders) === 'file') assertReadable(root, p);
-    if (special.length) git(root, ['update-index', '-z', '--force-remove', '--stdin'], { ...at, input: nul(special) });
+    if (special.length) git(root, ['update-index', '-z', '--force-remove', '--stdin'], { ...at, input: nulPaths(special) });
     git(root, ['add', '-u'], at);
-    if (toForce.length) git(root, ['add', '--force', '--pathspec-from-file=-', '--pathspec-file-nul'], { ...at, input: toForce.join('\0') });
+    if (toForce.length) git(root, ['add', '--force', '--pathspec-from-file=-', '--pathspec-file-nul'], { ...at, input: nulPaths(toForce, false) });
     // New files: one git can't read is left out, as a file not there yet.
     git(root, ['add', '-A', '--ignore-errors'], { ...at, allowFail: true });
     if (opts.session) {
       // Every ignored file, not ignored folders as one entry: .claude/ may be ignored as a whole.
-      const ignored = git(root, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--', '.', ...NOT_SEARCHED], { ...at, env: { GIT_LITERAL_PATHSPECS: '0' } }).split('\0');
+      const ignored = gitPaths(root, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--', '.', ...NOT_SEARCHED], { ...at, env: { GIT_LITERAL_PATHSPECS: '0' } }).split('\0');
       const read = ignored.filter((p) => p && readEvenIfIgnored(p));
-      if (read.length) git(root, ['add', '--force', '--ignore-errors', '--pathspec-from-file=-', '--pathspec-file-nul'], { ...at, input: read.join('\0'), allowFail: true });
+      if (read.length) git(root, ['add', '--force', '--ignore-errors', '--pathspec-from-file=-', '--pathspec-file-nul'], { ...at, input: nulPaths(read, false), allowFail: true });
     }
     if (opts.baseline) {
-      const now = new Set(git(root, ['ls-files', '-z'], at).split('\0'));
-      const was = git(root, ['ls-tree', '-r', '-z', '--name-only', '--full-tree', opts.baseline], { store: storeFor(root, opts.baseline) }).split('\0');
+      const now = new Set(gitPaths(root, ['ls-files', '-z'], at).split('\0'));
+      const was = gitPaths(root, ['ls-tree', '-r', '-z', '--name-only', '--full-tree', opts.baseline], { store: storeFor(root, opts.baseline) }).split('\0');
       for (const p of was) if (p && !now.has(p) && onDisk(root, p, folders) === 'file') assertReadable(root, p);
     }
     // Entries taken from a sparse checkout point at objects only the repository's store holds.
@@ -1157,6 +1189,7 @@ export function diffBlobs(root: string, a: string, b: string): string {
 export function blobId(root: string, tree: string, filePath: string): string | null {
   const id = treeId(root, tree);
   if (!id) return null;
+  if (isLossy(filePath)) return treeEntry(root, id, filePath, storeFor(root, id)).entry?.blob ?? null;
   const out = git(root, ['rev-parse', '--verify', '--quiet', `${id}:${filePath}`], { store: storeFor(root, id), allowFail: true }).trim();
   return out || null;
 }
@@ -1165,9 +1198,33 @@ export function blobId(root: string, tree: string, filePath: string): string | n
 export function entryMode(root: string, tree: string, filePath: string): string | null {
   const id = treeId(root, tree);
   if (!id) return null;
-  const out = git(root, ['ls-tree', '-z', '--full-tree', id, '--', filePath], { store: storeFor(root, id), allowFail: true });
-  const entry = out.split('\0').find((l) => l.endsWith(`\t${filePath}`));
-  return entry ? entry.split(' ')[0]! : null;
+  return treeEntry(root, id, filePath, storeFor(root, id)).entry?.mode ?? null;
+}
+
+type TreeEntry = NonNullable<ReturnType<typeof parseLong>>;
+
+/**
+ * A path's `ls-tree -l` entry in a tree, and whether git could list it (status 0). A path whose
+ * name isn't UTF-8 can't be named to git as text, since an argument goes out as UTF-8 (see
+ * decodeLossless): it is found folder by folder in the tree's own listing instead.
+ */
+function treeEntry(root: string, id: string, filePath: string, store: Store): { status: number | null; stderr: string; entry: TreeEntry | null } {
+  if (!isLossy(filePath)) {
+    const r = runPaths(root, ['ls-tree', '-l', '-z', '--full-tree', id, '--', filePath], { store });
+    return { ...r, entry: r.status === 0 ? parseLong(r.stdout.split('\0')[0] ?? '', filePath) : null };
+  }
+  const parts = filePath.split('/');
+  let at = id;
+  for (let i = 0; i < parts.length; i++) {
+    const r = runPaths(root, ['ls-tree', '-l', '-z', at], { store });
+    if (r.status !== 0) return { ...r, entry: null };
+    const e = r.stdout.split('\0').map((l) => parseLong(l)).find((x) => x?.path === parts[i]) ?? null;
+    if (!e) return { ...r, entry: null };
+    if (i === parts.length - 1) return { ...r, entry: { ...e, path: filePath } };
+    if (e.type !== 'tree') return { ...r, entry: null };
+    at = e.blob;
+  }
+  return { status: 0, stderr: '', entry: null };
 }
 
 /**
@@ -1277,7 +1334,14 @@ export function spellingIn(root: string, tree: string, rel: string): string | nu
 export function filesIn(root: string, tree: string, dir: string): string[] {
   const id = treeId(root, tree);
   if (!id) return [];
-  const listed = git(root, ['ls-tree', '-z', '--name-only', '--full-tree', id, ...(dir ? ['--', `${dir}/`] : [])], { store: storeFor(root, id), allowFail: true });
+  const store = storeFor(root, id);
+  if (dir && isLossy(dir)) {
+    // Named by its own listing, as treeEntry finds it.
+    const folder = treeEntry(root, id, dir, store).entry;
+    if (folder?.type !== 'tree') return [];
+    return gitPaths(root, ['ls-tree', '-z', '--name-only', folder.blob], { store, allowFail: true }).split('\0').filter(Boolean).map((n) => `${dir}/${n}`);
+  }
+  const listed = gitPaths(root, ['ls-tree', '-z', '--name-only', '--full-tree', id, ...(dir ? ['--', `${dir}/`] : [])], { store, allowFail: true });
   return listed.split('\0').filter(Boolean);
 }
 
@@ -1305,8 +1369,7 @@ export function readBlob(root: string, tree: string, filePath: string): BlobRead
   const id = treeId(root, tree);
   if (!id) return { text: null, binary: false };
   const store = storeFor(root, id);
-  const listed = git(root, ['ls-tree', '-l', '-z', '--full-tree', id, '--', filePath], { store, allowFail: true });
-  const e = parseLong(listed.split('\0')[0] ?? '', filePath);
+  const e = treeEntry(root, id, filePath, store).entry;
   if (!e) return { text: null, binary: false };
   if (e.type !== 'blob' || isLinkMode(e.mode)) return { text: null, binary: false, mode: e.mode };
   // By its size first: a blob too large to be text isn't read.
@@ -1322,9 +1385,9 @@ export function readPolicyBlob(root: string, tree: string, filePath: string): st
   const id = treeId(root, tree);
   if (!id) throw new GitError(`can't read the rules from ${tree}`);
   const store = storeFor(root, id);
-  const r = run(root, ['ls-tree', '-l', '-z', '--full-tree', id, '--', filePath], { store });
+  const r = treeEntry(root, id, filePath, store);
   if (r.status !== 0) throw new GitError(`can't read the rules from ${shortId(id)}: ${r.stderr.trim() || `git exited with ${r.status}`}`);
-  const e = parseLong(r.stdout.split('\0')[0] ?? '', filePath);
+  const e = r.entry;
   if (!e || e.type !== 'blob' || isLinkMode(e.mode)) return null;
   // Too large to be text: no text, as readBlobId would say, without reading it.
   const size = sizeOf(root, e.blob, store, e.size);
@@ -1343,7 +1406,7 @@ export function pinPaths(root: string, tree: string, paths: string[]): string {
   const id = treeId(root, tree);
   if (!id) throw new GitError(`can't read ${tree}`);
   const store = storeFor(root, id);
-  const r = run(root, ['ls-tree', '-l', '-z', '--full-tree', id, '--', ...paths], { store });
+  const r = runPaths(root, ['ls-tree', '-l', '-z', '--full-tree', id, '--', ...paths], { store });
   if (r.status !== 0) throw new GitError(`can't read ${shortId(id)}: ${r.stderr.trim() || `git exited with ${r.status}`}`);
   const entries: { mode: string; id: string; path: string }[] = [];
   for (const line of r.stdout.split('\0')) {
@@ -1363,7 +1426,7 @@ export function pinPaths(root: string, tree: string, paths: string[]): string {
   const index = path.join(shadowGit(root).dir, `policy-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
   try {
     const at: GitOptions = { store: 'own', index };
-    if (entries.length) git(root, ['update-index', '-z', '--add', '--index-info'], { ...at, input: entries.map((e) => `${e.mode} ${e.id} 0\t${e.path}\0`).join('') });
+    if (entries.length) git(root, ['update-index', '-z', '--add', '--index-info'], { ...at, input: Buffer.concat(entries.flatMap((e) => [Buffer.from(`${e.mode} ${e.id} 0\t`), encodeLossless(e.path), Buffer.from([0])])) });
     const pinned = git(root, ['write-tree'], at).trim();
     wroteObjects();
     return pinned;

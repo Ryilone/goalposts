@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { buildChangeSet } from '../src/changeset.js';
+import { runChecks } from '../src/engine.js';
 import { analyzePhpTestFile } from '../src/lang/php.js';
-import { only, repo, rules } from './helpers.js';
+import { objects, only, repo, rules } from './helpers.js';
 
 const BASE = `<?php
 
@@ -561,6 +563,17 @@ parameters:
 
   it('compares a new phpunit.xml with the phpunit.xml.dist it hides', async () => {
     const report = await repo({ 'phpunit.xml.dist': PHPUNIT }).write({ 'phpunit.xml': PHPUNIT.replace(/\s*<testsuite name="Feature">[\s\S]*?<\/testsuite>/, '') }).check();
+    expect(rules(report)).toEqual(['config/test-config-weakened']);
+  });
+
+  it("compares a new phpunit.xml with the one it hides in a folder whose name isn't UTF-8", async () => {
+    const r = repo({ 'a.php': '<?php\n' });
+    const { blob, tree } = objects(r.root);
+    const dist = blob(PHPUNIT);
+    const folder = Buffer.from([0x70, 0x6b, 0x67, 0xff]); // pkg<FF>
+    const base = tree([['040000', tree([['100644', dist, 'phpunit.xml.dist']]), folder]]);
+    const head = tree([['040000', tree([['100644', dist, 'phpunit.xml.dist'], ['100644', blob(PHPUNIT.replace(/\s*<testsuite name="Feature">[\s\S]*?<\/testsuite>/, '')), 'phpunit.xml']]), folder]]);
+    const { report } = await runChecks(buildChangeSet({ root: r.root, baseTree: base, headTree: head, baseLabel: 'a', headLabel: 'b' }));
     expect(rules(report)).toEqual(['config/test-config-weakened']);
   });
 

@@ -162,7 +162,9 @@ export function buildChangeSet(opts: BuildOptions): ChangeSet {
   // a path that names its folder.
   const folders = new Set<string>();
   for (const e of all) for (const p of pathsOf(e)) for (let i = p.indexOf('/'); i > 0; i = p.indexOf('/', i + 1)) folders.add(p.slice(0, i));
-  const byBlob = entries.map((e, i) => textual[i]! && pathsOf(e).some((p) => folders.has(p) || lossy(p)));
+  // And one whose paths alone are longer than a command line may name: no batch could hold it.
+  const tooLong = (e: RawChange) => pathsOf(e).reduce((sum, p) => sum + p.length + 3, 0) > MAX_PATH_CHARS;
+  const byBlob = entries.map((e, i) => textual[i]! && (tooLong(e) || pathsOf(e).some((p) => folders.has(p) || lossy(p))));
   const patched = entries.filter((_, i) => textual[i] && !byBlob[i]);
   const everything = patched.length === entries.length && !opts.only;
   let diffLines = 0;

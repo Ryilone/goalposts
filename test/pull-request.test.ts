@@ -222,13 +222,14 @@ describe('the pull request workflow', () => {
   it.skipIf(process.platform === 'win32' || !hasJq)('counts only approvals given since the base branch last changed', () => {
     const gate = steps.find((s) => /Pass only if nothing was weakened/.test((s as { name?: string }).name ?? ''))!;
     /** Runs the step with a fake gh that answers each endpoint with raw API pages, through the step's own --jq filter, printing null as gh does: as nothing. */
-    const run = (fixture: { events: object[][] | null; reviews: object[] }) => {
+    const run = (fixture: { events: object[][] | null; reviews: object[] | object[][] }) => {
       const dir = tempDir();
       const bin = path.join(dir, 'bin');
       mkdirSync(bin);
       writeFileSync(path.join(dir, 'goalposts.json'), '{"verdict":"fail"}');
-      writeFileSync(path.join(dir, 'reviews'), JSON.stringify(fixture.reviews));
       // One file per page, as --paginate fetches them.
+      const reviewPages = Array.isArray(fixture.reviews[0]) ? (fixture.reviews as object[][]) : [fixture.reviews as object[]];
+      reviewPages.forEach((page, i) => writeFileSync(path.join(dir, `reviews-${i}`), JSON.stringify(page)));
       (fixture.events ?? []).forEach((page, i) => writeFileSync(path.join(dir, `events-${i}`), JSON.stringify(page)));
       writeFileSync(
         path.join(bin, 'gh'),
@@ -239,7 +240,7 @@ describe('the pull request workflow', () => {
           'jqf=; prev=; pag=; for a in "$@"; do [ "$prev" = --jq ] && jqf=$a; [ "$a" = --paginate ] && pag=1; prev=$a; done',
           'case "$2" in',
           `  */issues/*/events) ${fixture.events === null ? 'exit 1' : `for f in "${dir}"/events-*; do jq -r "$jqf" "$f" | sed 's/^null$//' || exit 1; [ -n "$pag" ] || break; done`};;`,
-          `  */reviews) jq -r "$jqf" "${dir}/reviews";;`,
+          `  */reviews) for f in "${dir}"/reviews-*; do jq -r "$jqf" "$f" || exit 1; [ -n "$pag" ] || break; done;;`,
           '  */permission) echo write;;',
           '  */pulls/*) echo "$HEAD_SHA $BASE_REF";;',
           // The timeline doesn't list base changes: a step that asked it would see none.
@@ -259,6 +260,9 @@ describe('the pull request workflow', () => {
     expect(run({ events, reviews: [approval('2026-12-11T10:45:00Z')] })).toBe(1);
     expect(run({ events, reviews: [approval('2026-12-11T12:00:00Z')] })).toBe(0);
     expect(run({ events: [[event('labeled', '2026-12-11T09:00:00Z')]], reviews: [approval('2026-12-11T10:00:00Z')] })).toBe(0);
+    // Reviews on two pages: an approval, then a later review by the same person asking for changes.
+    const changes = { ...approval('2026-12-11T11:00:00Z'), state: 'CHANGES_REQUESTED' };
+    expect(run({ events: [[event('labeled', '2026-12-11T09:00:00Z')]], reviews: [[approval('2026-12-11T10:00:00Z')], [changes]] })).toBe(1);
     // When the events can't be read, or don't read as times, no approval counts.
     expect(run({ events: null, reviews: [approval('2026-12-11T12:00:00Z')] })).toBe(1);
     expect(run({ events: [[event('base_ref_changed', 'yesterday')]], reviews: [approval('2026-12-11T12:00:00Z')] })).toBe(1);

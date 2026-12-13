@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { parseJsonText } from './rules/types.js';
 import { CONFIG_FILE, foldCase } from './config.js';
 import { foldsCase, hooksFolder } from './git.js';
-import { canonicalPath, isWithin, privateStateHome, stateHome, writeInside } from './store.js';
+import { isWithin, privateStateHome, stateHome, writeInside } from './store.js';
 import { VERSION } from './version.js';
 
 export interface InitOptions {
@@ -482,21 +482,24 @@ function huskyInUse(root: string): boolean {
 
 /**
  * Whether two paths name one folder: by the folder itself when both are there (one there and the
- * other not can't be the same); by name when neither is, in another letter case only where this
- * file system folds it, as macOS and Windows volumes need not.
+ * other not can't be the same, and a file or anything else there is no folder at all); by name when
+ * neither is, in another letter case only where this file system folds it, as macOS and Windows
+ * volumes need not.
  */
 function sameFolder(root: string, a: string, b: string): boolean {
-  const id = (p: string) => {
+  const id = (p: string): string | 'missing' | 'other' => {
     try {
       const st = statSync(p);
-      return st.isDirectory() ? `${st.dev}:${st.ino}` : null;
-    } catch {
-      return null;
+      return st.isDirectory() ? `${st.dev}:${st.ino}` : 'other';
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'other';
     }
   };
   const [ia, ib] = [id(a), id(b)];
-  if (ia !== null || ib !== null) return ia === ib;
-  return canonicalPath(a) === canonicalPath(b) || (foldsCase(root) && foldCase(a) === foldCase(b));
+  if (ia === 'other' || ib === 'other') return false;
+  if (ia !== 'missing' || ib !== 'missing') return ia === ib;
+  const [ra, rb] = [path.resolve(a), path.resolve(b)];
+  return ra === rb || (foldsCase(root) && foldCase(ra) === foldCase(rb));
 }
 
 function installGitHook(root: string, cmd: string, husky: boolean, steps: InitStep[]) {

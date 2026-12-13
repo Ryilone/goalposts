@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 import * as claude from '../src/hooks/claude.js';
 import * as cursor from '../src/hooks/cursor.js';
 import { callHook, HOOKS } from '../src/hooks/index.js';
-import { git, gitDir } from '../src/git.js';
+import { foldsCase, git, gitDir } from '../src/git.js';
 import { pinRuntime, runInit } from '../src/init.js';
 import { resolveSelection } from '../src/selection.js';
 import { runChecks } from '../src/engine.js';
@@ -169,13 +169,21 @@ describe('agent hooks run a pinned copy of goalposts', () => {
     const steps = runInit(r.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) });
     expect(steps.find((s) => s.what === 'pre-commit hook')).toMatchObject({ status: 'skipped', path: '.husky/custom' });
     expect(existsSync(path.join(r.root, '.husky', 'pre-commit'))).toBe(false);
-    if (process.platform === 'darwin' || process.platform === 'win32') {
-      // Husky's folder in another letter case is the same folder there.
-      mkdirSync(path.join(r.root, '.husky', '_'));
-      git(r.root, ['config', 'core.hooksPath', '.HUSKY/_']);
-      runInit(r.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) });
-      expect(readFileSync(path.join(r.root, '.husky', 'pre-commit'), 'utf8')).toMatch(/check --staged/);
-    }
+    // Husky's folder in another letter case: the same folder where the file system folds case,
+    // as this one is seen to, and another folder, not there, where it doesn't.
+    mkdirSync(path.join(r.root, '.husky', '_'));
+    git(r.root, ['config', 'core.hooksPath', '.HUSKY/_']);
+    const step = runInit(r.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) }).find((s) => s.what === 'pre-commit hook');
+    if (foldsCase(r.root)) expect(readFileSync(path.join(r.root, '.husky', 'pre-commit'), 'utf8')).toMatch(/check --staged/);
+    else expect(step).toMatchObject({ status: 'skipped', path: '.HUSKY/_' });
+  });
+
+  it("doesn't take a file named like Husky's hooks folder for the folder", () => {
+    const r = repo({ '.husky/.keep': '', '.husky/_': 'not a folder\n' });
+    git(r.root, ['config', 'core.hooksPath', '.husky/_']);
+    const step = runInit(r.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) }).find((s) => s.what === 'pre-commit hook');
+    expect(step?.path).not.toBe('.husky/pre-commit');
+    expect(existsSync(path.join(r.root, '.husky', 'pre-commit'))).toBe(false);
   });
 
   it("doesn't call a Husky hook that runs a copy committed with the project machine-specific", () => {
@@ -660,6 +668,22 @@ describe('the state folder', () => {
       chmodSync(shared, 0o700);
       expect(privateStateHome()).toBe(link);
     } finally {
+      process.env.GOALPOSTS_STATE_HOME = saved;
+    }
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)("refuses a folder others can open that it can't close", () => {
+    const saved = process.env.GOALPOSTS_STATE_HOME;
+    // Writable and searchable by all, readable by none: the owner can make files in it, but can't
+    // open it to change its mode.
+    const home = path.join(tempDir(), 'state');
+    mkdirSync(home);
+    chmodSync(home, 0o311);
+    try {
+      process.env.GOALPOSTS_STATE_HOME = home;
+      expect(() => privateStateHome()).toThrow(/open to other accounts and goalposts can't close it/);
+    } finally {
+      chmodSync(home, 0o700);
       process.env.GOALPOSTS_STATE_HOME = saved;
     }
   });

@@ -70,11 +70,22 @@ export function privateStateHome(): string {
       if (st.mode & 0o077) {
         if (link) throw new StateHomeError(`the state folder ${home} is a link to a folder other accounts can open; make that folder private (chmod 700) or ${fix}`);
         // Through the folder opened without following a link, once it is known to be the one checked.
-        const fd = openSync(home, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+        // A folder others can open that can't be closed (no read bit to open it by, or a sandbox
+        // that can't change it) is refused, not used as it is: only a private one may be read-only.
+        let fd: number;
+        try {
+          fd = openSync(home, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+        } catch (e) {
+          throw new StateHomeError(`the state folder ${home} is open to other accounts and goalposts can't close it (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}); make it private (chmod 700) or ${fix}`);
+        }
         try {
           const now = fstatSync(fd);
           if (now.dev !== st.dev || now.ino !== st.ino) throw new StateHomeError(`the state folder ${home} changed while goalposts checked it; ${fix}`);
-          fchmodSync(fd, now.mode & 0o700);
+          try {
+            fchmodSync(fd, now.mode & 0o700);
+          } catch (e) {
+            throw new StateHomeError(`the state folder ${home} is open to other accounts and goalposts can't close it (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}); make it private (chmod 700) or ${fix}`);
+          }
         } finally {
           closeSync(fd);
         }
