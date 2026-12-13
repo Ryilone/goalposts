@@ -117,38 +117,73 @@ export function evalCfg(mask: string): boolean | null {
     const parts = splitTop(inner).map(([a, b]) => evalCfg(inner.slice(a, b)));
     if (m[1] === 'not') return parts.length === 1 && parts[0] !== null ? !parts[0] : null;
     if (m[1] === 'all') return parts.some((p) => p === false) ? false : parts.every((p) => p === true) ? true : null;
-    return parts.some((p) => p === true) ? true : parts.every((p) => p === false) ? false : null;
+    return parts.some((p) => p === true) ? true : parts.length === 0 || parts.every((p) => p === false) ? false : null;
   }
   if (/^(test|debug_assertions)$/.test(t)) return true;
   if (KNOWN_FALSE.test(t)) return false;
   return null;
 }
 
-/** skip, skipIf or nothing, from `#[ignore]`, `#[cfg(...)]` and `#[cfg_attr(..., ignore)]`. */
-function attrMods(attrs: Attr[]): string[] {
+type CfgState = true | false | null;
+
+function combineCfg(a: CfgState, b: CfgState): CfgState {
+  if (a === false || b === false) return false;
+  if (a === null || b === null) return null;
+  return true;
+}
+
+/** Turns an attribute written inside cfg_attr into the same shape as a source attribute. */
+function attrFromExpr(e: Ex): Attr | null {
+  const name = /^[\w:]+/.exec(e.mask)?.[0] ?? '';
+  if (!name) return null;
+  return { name: name.replace(/\s+/g, ''), rest: sliceEx(e, name.length), inner: false, at: 0, text: e.code };
+}
+
+/**
+ * skip, skipIf or nothing, from `#[ignore]`, `#[cfg(...)]` and recursively applied cfg_attr
+ * attributes. `active` records whether an enclosing cfg_attr predicate is known to hold.
+ */
+function attrMods(attrs: Attr[], includeInner = false): string[] {
   const mods: string[] = [];
-  for (const a of attrs) {
-    if (a.inner) continue;
-    if (a.name === 'ignore') mods.push('skip');
-    else if (a.name === 'cfg') {
-      const p = parens(a.rest);
-      if (p && evalCfg(p.mask) !== true) mods.push('skipIf');
-    } else if (a.name === 'cfg_attr') {
-      const p = parens(a.rest);
-      if (!p) continue;
-      const [pred, ...applied] = argsOf(p);
-      if (!pred || !applied.some((x) => /^ignore\b/.test(x.mask))) continue;
-      const v = evalCfg(pred.mask);
-      if (v === true) mods.push('skip');
-      else if (v === null) mods.push('skipIf');
+  const add = (m: 'skip' | 'skipIf') => {
+    if (!mods.includes(m)) mods.push(m);
+  };
+  const visit = (a: Attr, active: CfgState): void => {
+    if (a.inner && !includeInner) return;
+    if (active === false) return;
+    if (a.name === 'ignore') {
+      add(active === true ? 'skip' : 'skipIf');
+      return;
     }
-  }
+    if (a.name === 'should_panic') {
+      if (active === true) mods.push('fails');
+      else add('skipIf');
+      return;
+    }
+    if (a.name === 'cfg') {
+      const p = parens(a.rest);
+      if (p && (active !== true || evalCfg(p.mask) !== true)) add('skipIf');
+      return;
+    }
+    if (a.name !== 'cfg_attr') return;
+    const p = parens(a.rest);
+    if (!p) return;
+    const [pred, ...applied] = argsOf(p);
+    if (!pred) return;
+    const state = combineCfg(active, evalCfg(pred.mask));
+    for (const x of applied) {
+      const nested = attrFromExpr(x);
+      if (nested) visit(nested, state);
+    }
+  };
+  for (const a of attrs) visit(a, true);
   return mods;
 }
 
 /** Inner `#![cfg(...)]` attributes that may leave a whole file or module out of the build. */
 function innerCfg(attrs: Attr[]): string[] {
-  return attrs.some((a) => a.inner && a.name === 'cfg' && evalCfg(parens(a.rest)?.mask ?? '') !== true) ? ['skipIf'] : [];
+  const relevant = attrs.filter((a) => a.inner && (a.name === 'cfg' || a.name === 'cfg_attr' || a.name === 'ignore'));
+  return attrMods(relevant, true);
 }
 
 const TEST_ATTRS = new Set(['test', 'rstest', 'test_case', 'test_matrix', 'wasm_bindgen_test', 'quickcheck', 'proptest', 'gtest']);
@@ -179,21 +214,23 @@ export function rustLiteral(text: string): boolean {
 
 /** Hides turbofish generics (`parse::<i32>()`) so their angle brackets don't read as comparisons. */
 function hideTurbofish(mask: string): string {
-  let out = mask;
-  for (let k = out.indexOf('::<'); k >= 0; k = out.indexOf('::<', k + 1)) {
-    let depth = 0;
-    let j = k + 2;
-    for (; j < out.length; j++) {
-      if (out[j] === '<') depth++;
-      else if (out[j] === '>') {
+  const out = mask.split('');
+  for (let i = 0; i + 2 < mask.length; i++) {
+    if (mask[i] !== ':' || mask[i + 1] !== ':' || mask[i + 2] !== '<') continue;
+    let depth = 1;
+    let j = i + 3;
+    for (; j < mask.length; j++) {
+      if (mask[j] === '<') depth++;
+      else if (mask[j] === '>') {
         depth--;
         if (depth === 0) break;
       }
     }
-    if (j >= out.length) break;
-    out = out.slice(0, k + 2) + ' '.repeat(j - k - 1) + out.slice(j + 1);
+    if (j >= mask.length) break;
+    for (let k = i + 2; k <= j; k++) out[k] = ' ';
+    i = j;
   }
-  return out;
+  return out.join('');
 }
 
 /** A pattern pins one value unless it has a wildcard, a rest, a binding, alternatives or a guard. */
@@ -340,7 +377,10 @@ function rowChecks(src: Source, attrs: Attr[]): Extra['checks'] {
       const p = parens(a.rest);
       const key = p ? /^expected\s*=/.exec(p.mask) : null;
       const expected = p && key ? sliceEx(p, key[0].length).code : a.rest.mask.startsWith('=') ? sliceEx(a.rest, 1).code : '';
-      out.push({ line, check: check('panic', 'should_panic', expected, expected ? 2 : 1), text: a.text });
+      // An empty expected string means that any panic is accepted, not that the panic message is
+      // exactly the empty string.
+      const specific = expected !== '' && !/^(?:r#*)?""$/.test(norm(expected));
+      out.push({ line, check: check('panic', 'should_panic', specific ? expected : '', specific ? 2 : 1), text: a.text });
     }
   }
   return out;
@@ -358,7 +398,10 @@ function makeReader(extras: Map<string, Extra>): Reader {
         const fn = FN.exec(item);
         if (fn && attrs.some((a) => !a.inner && isTestAttr(a.name))) {
           const name = fn[1]!;
-          out.push({ kind: 'test', name, mods: attrMods(attrs), body: b });
+          // Rust permits inner attributes at the start of a function body. They still apply to
+          // the function, so read them before collecting its assertions.
+          const bodyAttrs = attrsAt(at.src, b.open + 1, b.close).attrs;
+          out.push({ kind: 'test', name, mods: [...new Set([...attrMods(attrs), ...attrMods(bodyAttrs, true)])], body: b });
           extras.set(`${at.src.lineAt(s.start)}\0${name}`, { body: b, checks: rowChecks(at.src, attrs) });
           return;
         }
