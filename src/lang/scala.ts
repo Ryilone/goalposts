@@ -3,6 +3,7 @@ import { alwaysEqual, buildModel, check, symmetric, type Check, type Found, type
 import { addPending, ifCondition, ifFailChecks, jvmSkip, returnsEarly, tryEndsWithFail } from './java.js';
 import {
   annotationMods,
+  annotationContext,
   annotationRaises,
   annotationRows,
   annotations,
@@ -14,11 +15,13 @@ import {
   className,
   exprBlock,
   infixCheck,
+  isTestAnnotation,
   jvmChecks,
   rowCheck,
   stmtEx,
   stringAt,
   stringValue,
+  stripAssignment,
   styleOf,
   templated,
   unquoteName,
@@ -68,6 +71,8 @@ const DEF = /^(?:(?:override|private|protected|final|implicit|inline|private\[[\
 interface SDecl {
   anns: Annotation[];
   kind: 'class' | 'def';
+  classForm?: 'class' | 'object' | 'trait';
+  abstractClass?: boolean;
   name: string;
   body: Block;
 }
@@ -87,7 +92,8 @@ function scalaDecl(s: Stmt, src: Source): SDecl | null {
   const cls = CLASS.exec(rest);
   if (cls) {
     const body = s.blocks.find((b) => b.open > s.start + at);
-    return body ? { anns: list, kind: 'class', name: nameAt(s, at, cls), body } : null;
+    const classForm = /\b(object|trait|class)\b/.exec(rest)?.[1] as SDecl['classForm'];
+    return body ? { anns: list, kind: 'class', classForm, abstractClass: /\babstract\s+class\b/.test(rest), name: nameAt(s, at, cls), body } : null;
   }
   const d = DEF.exec(rest);
   if (!d) return null;
@@ -118,8 +124,6 @@ function providers(src: Source): Providers {
   return out;
 }
 
-const TEST_ANNOTATION = /^(Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate|Theory)$/;
-
 /** The statement's last block, when the statement ends with it. */
 function trailingBlock(s: Stmt): Block | null {
   const b = s.blocks.at(-1);
@@ -147,6 +151,28 @@ const str = (e: Ex, at: number): { value: string; end: number } | null => {
   return value === null ? null : { value, end: q[1] };
 };
 
+/** Start of a trailing `in pending`/`is (pending)` suffix, or null. */
+function pendingTailStart(mask: string): number | null {
+  let end = mask.length;
+  while (end > 0 && /\s/.test(mask[end - 1]!)) end--;
+  if (mask[end - 1] === ')') {
+    end--;
+    while (end > 0 && /\s/.test(mask[end - 1]!)) end--;
+  }
+  if (!mask.slice(Math.max(0, end - 7), end).endsWith('pending')) return null;
+  let k = end - 7;
+  while (k > 0 && /\s/.test(mask[k - 1]!)) k--;
+  if (mask[k - 1] === '(') {
+    k--;
+    while (k > 0 && /\s/.test(mask[k - 1]!)) k--;
+  }
+  const wordEnd = k;
+  while (k > 0 && /[\w$]/.test(mask[k - 1]!)) k--;
+  const word = mask.slice(k, wordEnd);
+  if (word !== 'in' && word !== 'is') return null;
+  return k > 0 && /\s/.test(mask[k - 1]!) ? k - 1 : null;
+}
+
 /** A ScalaTest, munit, specs2 or utest declaration before a body, or before `in pending`. */
 function dslHead(head: Ex, bodiless: boolean): Dsl | null {
   const m = head.mask;
@@ -165,17 +191,19 @@ function dslHead(head: Ex, bodiless: boolean): Dsl | null {
     if (/\.\s*(ignore|pending)\b/.test(options)) mods.push('skip');
     if (/\.\s*only\b/.test(options)) mods.push('only');
     if (/\.\s*fail\b/.test(options)) mods.push('fails');
+    if (/\.\s*tag\s*\(\s*(?:munit\.)?Ignore\b/.test(tail) || /\.\s*tag\s*\(\s*(?:org\.scalatest\.)?Ignore\b/.test(inParens)) mods.push('skip');
     const verb = call[1]!;
     if (verb === 'ignore') mods.push('skip');
     // `it("x") (pending)` has no body
-    if (bodiless ? !/^\(\s*pending\s*\)$/.test(tail) : tail) return null;
+    const tagTail = /^\.\s*tag\s*\(\s*(?:munit\.)?Ignore\s*\)$/.test(tail);
+    if (bodiless ? !/^\(\s*pending\s*\)$/.test(tail) : tail && !tagTail) return null;
     if (bodiless) mods.push('skip');
     const kind = /^(describe|Feature|feature)$/.test(verb) ? 'suite' : 'test';
     return { kind, name: s.value, mods: [...new Set(mods)], verb };
   }
-  const pendingTail = /\s+(?:in|is)\s*\(?\s*pending\s*\)?$/;
-  if (bodiless && !pendingTail.test(m)) return null;
-  const m2 = bodiless ? m.replace(pendingTail, ' in') : m;
+  const pendingAt = pendingTailStart(m);
+  if (bodiless && pendingAt === null) return null;
+  const m2 = bodiless && pendingAt !== null ? `${m.slice(0, pendingAt)} in` : m;
   // FlatSpec: "Subject" should "do y" in, it should "do y" in, ignore should "y" in
   const flat = /^(?:("[^"]*")|(it|they|ignore))\s+(should|must|can)\s+("[^"]*")\s+(?:taggedAs\s*\(.*\)\s+)?(in|ignore|is)$/.exec(m2);
   if (flat) {
@@ -183,13 +211,13 @@ function dslHead(head: Ex, bodiless: boolean): Dsl | null {
     const nameStart = flat.index + flat[0].indexOf(flat[4]!, (flat[1] ?? flat[2]!).length + 1);
     const n = str(head, nameStart);
     if (!n) return null;
-    const mods = flat[2] === 'ignore' || flat[5] === 'ignore' || bodiless ? ['skip'] : [];
+    const mods = flat[2] === 'ignore' || flat[5] === 'ignore' || bodiless || /taggedAs\s*\(\s*(?:org\.scalatest\.)?Ignore\b/.test(flat[0]!) ? ['skip'] : [];
     return { kind: 'test', name: `${flat[3]} ${n.value}`, mods, subject: subj?.value, usesSubject: !subj };
   }
   const s = str(head, 0);
   if (!s) return null;
   const tail = m.slice(s.end).trim();
-  const tail2 = bodiless ? ` ${tail}`.replace(pendingTail, ' in').trim() : tail;
+  const tail2 = bodiless ? m2.slice(s.end).trim() : tail;
   if (/^(when|should|must|can|which|that)$/.test(tail2) && !bodiless) return { kind: 'suite', name: s.value, mods: [] };
   if (/^(-|>>)$/.test(tail2) && !bodiless) return { kind: 'peek', name: s.value, mods: [] };
   const leaf = /^(?:taggedAs\s*\(.*\)\s*)?(in|ignore)$/.exec(tail2);
@@ -220,10 +248,10 @@ function tableRows(e: Ex): Row[] {
 
 /** Strips what comes before the checked expression: `val x =`, `x =`, `return`, a lambda's or case's `... =>`. */
 function expression(e: Ex): Ex {
-  let m = /^return\b\s*/.exec(e.mask);
-  if (m) return expression(sliceEx(e, m[0].length));
-  m = /^(?:lazy\s+)?(?:val|var)\s+(?:\([^)]*\)|[\w$`]+)(?:\s*:\s*[^=]+?)?\s*=(?![=>])/.exec(e.mask) ?? /^[\w$.]+\s*=(?![=>])/.exec(e.mask);
-  if (m) return sliceEx(e, m[0].length);
+  const returned = /^return\b\s*/.exec(e.mask);
+  if (returned) return expression(sliceEx(e, returned[0].length));
+  const assignment = stripAssignment(e, true);
+  if (assignment !== e) return assignment;
   const c = /^case\b[^]*?=>/.exec(e.mask);
   if (c) return expression(sliceEx(e, c[0].length));
   let depth = 0;
@@ -300,8 +328,23 @@ function quietCases(b: Block): boolean {
 
 type Pending = Map<string, { checks: Check[]; line: number; text: string }>;
 
+/** Suite-level hooks that prevent or conditionally prevent Scala tests from running. */
+function scalaSuiteMods(body: Block): string[] {
+  const mods: string[] = [];
+  let conditional = false;
+  for (const s of walk(body.body)) {
+    const m = s.mask;
+    if (/\bmunitIgnore\s*=\s*true\b/.test(m)) mods.push('skip');
+    if (/\boverride\s+(?:(?:lazy\s+)?val|def)\s+(?:munitIgnore|munitTests|withFixture|runTest|run)\b/.test(m)) mods.push('skip');
+    if (/\b(?:before|after)(?:Each|All|Test|Suite|Context)?\b/.test(m) && /\b(?:skip|cancel|assume)\s*\(/.test(m)) conditional = true;
+  }
+  if (conditional) mods.push('skipIf');
+  return [...new Set(mods)];
+}
+
 function makeReader(text: string, src: Source): { reader: Reader; pending: Pending } {
   const ctx: Ctx = { style: styleOf(text, 'scala'), lang: 'scala' };
+  const annCtx = annotationContext(text);
   const index = providers(src);
   const pending: Pending = new Map();
   /** FlatSpec's current subject, by suite. */
@@ -330,14 +373,19 @@ function makeReader(text: string, src: Source): { reader: Reader; pending: Pendi
       const key = (name: string) => [...path, name].join(' › ');
       if (!at.test && /^(?:@|(?:[\w[\]$]+\s+)*(?:def|class|object|trait)\b)/.test(s.mask)) {
         const d = scalaDecl(s, src);
-        if (d?.kind === 'class') return [{ kind: 'suite', name: d.name, mods: annotationMods(d.anns), body: d.body }];
+        if (d?.kind === 'class') {
+          const mods = annotationMods(d.anns, annCtx);
+          if (d.abstractClass || d.classForm === 'trait' || d.classForm === 'object') mods.push('skip');
+          mods.push(...scalaSuiteMods(d.body));
+          return [{ kind: 'suite', name: d.name, mods: [...new Set(mods)], body: d.body }];
+        }
         if (d?.kind === 'def') {
-          if (!d.anns.some((a) => TEST_ANNOTATION.test(a.name))) return [];
+          if (!d.anns.some((a) => isTestAnnotation(a, annCtx))) return [];
           const checks: Check[] = annotationRows(d.anns, d.name, index).map(rowCheck);
           const raises = annotationRaises(d.anns);
           if (raises) checks.push(raises);
           if (checks.length) pending.set(key(d.name), { checks, line: s.line, text: s.code.slice(0, Math.max(0, d.body.open - s.start)) });
-          return [{ kind: 'test', name: d.name, mods: annotationMods(d.anns), body: d.body }];
+          return [{ kind: 'test', name: d.name, mods: annotationMods(d.anns, annCtx), body: d.body }];
         }
       }
       const behavior = /^behavior\s*(?:\.\s*)?of\s*\(?\s*"/.exec(s.mask);
@@ -371,7 +419,8 @@ function makeReader(text: string, src: Source): { reader: Reader; pending: Pendi
 
     skip(s) {
       const m = s.mask.trim();
-      if (/^pending(?:\s*\(\s*\))?$/.test(m) || /^cancel\s*\(/.test(m)) return 'skip';
+      if (/^(?:pending|skipped)(?:\s*\([^)]*\))?$/.test(m) || /^cancel\s*\(/.test(m) || /^args\s*\([^)]*\bskipAll\s*=\s*true\b[^)]*\)/.test(m)) return 'skip';
+      if (/^skipAllIf\s*\(/.test(m)) return 'skipIf';
       if (/^assume\s*\(/.test(m)) return 'skipIf';
       if (/^pendingUntilFixed\b/.test(m)) return 'fails';
       const c = ifCondition(stmtEx(s));

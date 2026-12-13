@@ -80,9 +80,35 @@ function templateEnd(src: string, k: number, inner: (src: string, k: number) => 
 
 /**
  * `import a.b.*` with the star made `_`, same length. A line that ends with `*` continues on the
- * next in Kotlin and Scala, which would join the import to the class after it.
+ * next in Kotlin and Scala, which would join the import to the class after it. This is deliberately
+ * a line scan: the old expression let its two whitespace loops revisit the same run of spaces.
  */
-export const importStars = (text: string): string => text.replace(/^([ \t]*import[ \t]+[^\n]*\.)\*(?=[ \t]*(?:\/\/[^\n]*)?\r?$)/gm, '$1_');
+export function importStars(text: string): string {
+  const chars = text.split('');
+  let from = 0;
+  for (let end = 0; end <= text.length; end++) {
+    if (end !== text.length && text[end] !== '\n') continue;
+    let lineEnd = end;
+    if (lineEnd > from && text[lineEnd - 1] === '\r') lineEnd--;
+    let k = from;
+    while (k < lineEnd && (text[k] === ' ' || text[k] === '\t')) k++;
+    if (text.startsWith('import', k) && (text[k + 6] === ' ' || text[k + 6] === '\t')) {
+      k += 6;
+      while (k < lineEnd && (text[k] === ' ' || text[k] === '\t')) k++;
+      let codeEnd = lineEnd;
+      for (let j = k; j + 1 < lineEnd; j++) {
+        if (text[j] === '/' && text[j + 1] === '/') {
+          codeEnd = j;
+          break;
+        }
+      }
+      while (codeEnd > k && (text[codeEnd - 1] === ' ' || text[codeEnd - 1] === '\t')) codeEnd--;
+      if (codeEnd > k && text[codeEnd - 1] === '*' && codeEnd > k + 1 && text[codeEnd - 2] === '.') chars[codeEnd - 1] = '_';
+    }
+    from = end + 1;
+  }
+  return chars.join('');
+}
 
 /** A backtick name such as `` `adds two numbers` `` (Kotlin, Scala). One line; a stray backtick is no literal. */
 export function backtick(src: string, i: number): Lit | null {
@@ -156,9 +182,90 @@ export const broadThrowable = (type: string) => /^(java\.lang\.|kotlin\.)?(Excep
 /** The body of a lambda passed as an argument, without its parameter list or braces. */
 export function lambdaBody(code: string): string {
   let t = code.trim();
-  t = t.replace(/^\(\s*[\w\s,]*\)\s*->\s*/, '').replace(/^\w+\s*->\s*/, '');
+  let k = 0;
+  if (t[k] === '(') {
+    k++;
+    const params = k;
+    while (k < t.length && (/[\w]/.test(t[k]!) || /\s/.test(t[k]!) || t[k] === ',')) k++;
+    if (k > params && t[k] === ')') k++;
+    else if (t[k] === ')') k++;
+    else k = 0;
+    if (k > 0) {
+      while (k < t.length && /\s/.test(t[k]!)) k++;
+      if (t.startsWith('->', k)) {
+        k += 2;
+        while (k < t.length && /\s/.test(t[k]!)) k++;
+        t = t.slice(k);
+      }
+    }
+  } else {
+    const name = k;
+    while (k < t.length && /\w/.test(t[k]!)) k++;
+    if (k > name) {
+      while (k < t.length && /\s/.test(t[k]!)) k++;
+      if (t.startsWith('->', k)) {
+        k += 2;
+        while (k < t.length && /\s/.test(t[k]!)) k++;
+        t = t.slice(k);
+      }
+    }
+  }
   if (t.startsWith('{') && t.endsWith('}')) t = t.slice(1, -1).trim();
   return t.replace(/;$/, '');
+}
+
+/** The expression before a trailing block is one call, with no nested regex backtracking. */
+function isCallPrefix(text: string): boolean {
+  const t = text.trim();
+  if (!t) return true;
+  let k = 0;
+  while (k < t.length && /[\w$.]/.test(t[k]!)) k++;
+  if (k === 0) return false;
+  while (k < t.length && /\s/.test(t[k]!)) k++;
+  if (k < t.length && t[k] === '(') {
+    k++;
+    while (k < t.length && t[k] !== ')') {
+      if (t[k] === '(') return false;
+      k++;
+    }
+    if (k >= t.length) return false;
+    k++;
+    while (k < t.length && /\s/.test(t[k]!)) k++;
+  }
+  return k === t.length;
+}
+
+/** Strip a declaration or assignment prefix without overlapping regex quantifiers. */
+export function stripAssignment(e: Ex, allowLazy = false): Ex {
+  let from = 0;
+  while (from < e.mask.length && /\s/.test(e.mask[from]!)) from++;
+  if (allowLazy && e.mask.startsWith('lazy', from) && !wordChar(e.mask[from + 4])) {
+    from += 4;
+    while (from < e.mask.length && /\s/.test(e.mask[from]!)) from++;
+  }
+  for (const keyword of ['val', 'var']) {
+    if (e.mask.startsWith(keyword, from) && !wordChar(e.mask[from + keyword.length])) {
+      const eq = topLevelAssignment(e.mask, from + keyword.length);
+      if (eq >= 0) return sliceEx(e, eq + 1);
+      return e;
+    }
+  }
+  const eq = topLevelAssignment(e.mask, from);
+  if (eq < 0) return e;
+  const left = e.mask.slice(from, eq).trim();
+  if (/^[\w$.[\]`]+(?:\s*[-+*/%])?$/.test(left)) return sliceEx(e, eq + 1);
+  return e;
+}
+
+function topLevelAssignment(mask: string, from: number): number {
+  let depth = 0;
+  for (let k = from; k < mask.length; k++) {
+    const ch = mask[k]!;
+    if ('([{'.includes(ch)) depth++;
+    else if (')]}'.includes(ch)) depth = Math.max(0, depth - 1);
+    else if (depth === 0 && ch === '=' && mask[k + 1] !== '=' && mask[k + 1] !== '>' && mask[k - 1] !== '<') return k;
+  }
+  return -1;
 }
 
 /**
@@ -173,7 +280,7 @@ export function exprBlock(s: Stmt, from: number, src: Source): Block {
   const start = s.start + k;
   const last = s.blocks.at(-1);
   const rest = s.mask.slice(k);
-  if (last && last.open >= start && !s.mask.slice(last.close - s.start + 1).trim() && /^(?:[\w$.]+\s*(?:\([^()]*\))?\s*)?$/.test(s.mask.slice(k, last.open - s.start))) return last;
+  if (last && last.open >= start && !s.mask.slice(last.close - s.start + 1).trim() && isCallPrefix(s.mask.slice(k, last.open - s.start))) return last;
   const inner: Stmt = { start, end: s.end, line: src.lineAt(start), endLine: s.endLine, code: s.code.slice(k), mask: rest, lead: '', blocks: s.blocks.filter((b) => b.open >= start) };
   return { open: start - 1, close: s.end, line: inner.line, head: '', headCode: '', body: rest.trim() ? [inner] : [] };
 }
@@ -183,6 +290,8 @@ export function exprBlock(s: Stmt, from: number, src: Source): Block {
 export interface Annotation {
   /** The simple name: `Test` for `@org.junit.jupiter.api.Test`. */
   name: string;
+  /** The full name as written, when it was qualified. */
+  qualified: string;
   args: Ex | null;
   at: number;
 }
@@ -223,7 +332,8 @@ export function annotations(e: Ex): { list: Annotation[]; rest: Ex; restAt: numb
       args = sliceEx(e, j + 1, c);
       k = c + 1;
     }
-    list.push({ name: a[1]!.split('.').pop()!.trim(), args, at });
+    const qualified = a[1]!.replace(/\s+/g, '');
+    list.push({ name: qualified.split('.').pop()!, qualified, args, at });
   }
   return { list, rest: sliceEx(e, k), restAt: k, open };
 }
@@ -245,16 +355,118 @@ export function annotationArg(a: Annotation, name: string): Ex | null {
   return null;
 }
 
+export interface AnnotationContext {
+  aliases: Map<string, string>;
+  typeAliases: Map<string, string>;
+  metaSkip: Set<string>;
+  metaSkipIf: Set<string>;
+  metaTest: Set<string>;
+}
+
+const EMPTY_ANNOTATION_CONTEXT: AnnotationContext = {
+  aliases: new Map(),
+  typeAliases: new Map(),
+  metaSkip: new Set(),
+  metaSkipIf: new Set(),
+  metaTest: new Set(),
+};
+
+const annotationSimple = (name: string) => name.replace(/^.*\./, '');
+
+function contextTarget(name: string, context: AnnotationContext): string {
+  let target = context.aliases.get(name) ?? context.typeAliases.get(name) ?? name;
+  const seen = new Set<string>();
+  while (!seen.has(target)) {
+    seen.add(target);
+    const next = context.aliases.get(target) ?? context.typeAliases.get(target);
+    if (!next) break;
+    target = next;
+  }
+  return target;
+}
+
+function hasAnnotationName(a: Annotation, context: AnnotationContext, names: RegExp, extra: Set<string>): boolean {
+  const written = [a.name, a.qualified, contextTarget(a.name, context), contextTarget(a.qualified, context)];
+  return written.some((name) => names.test(annotationSimple(name)) || names.test(name) || extra.has(annotationSimple(name)) || extra.has(name));
+}
+
+/** Match one annotation's resolved simple name, including an import alias or typealias. */
+export function annotationHasName(a: Annotation, name: string, context: AnnotationContext = EMPTY_ANNOTATION_CONTEXT): boolean {
+  return hasAnnotationName(a, context, new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`), new Set());
+}
+
+/** Resolve Kotlin/Scala aliases, typealiases and local meta-annotations used by declarations. */
+export function annotationContext(text: string): AnnotationContext {
+  const context: AnnotationContext = {
+    aliases: new Map(),
+    typeAliases: new Map(),
+    metaSkip: new Set(),
+    metaSkipIf: new Set(),
+    metaTest: new Set(),
+  };
+  const imports = /^\s*import\s+([\p{L}_$][\p{L}\p{N}_$]*(?:\s*\.\s*[\p{L}_$][\p{L}\p{N}_$]*)*)(?:\s+as\s+([\p{L}_$][\p{L}\p{N}_$]*))?/gmu;
+  for (const m of text.matchAll(imports)) {
+    const target = m[1]!.replace(/\s+/g, '');
+    const alias = m[2] ?? annotationSimple(target);
+    context.aliases.set(alias, target);
+  }
+  const scalaImports = /^\s*import\s+[\w.$]+\.\{([^}\n]*)\}/gmu;
+  for (const m of text.matchAll(scalaImports)) {
+    for (const part of m[1]!.split(',')) {
+      const bits = part.trim().split(/\s*=>\s*/);
+      if (bits.length === 2 && bits[0] && bits[1]) context.aliases.set(bits[1]!, bits[0]!);
+    }
+  }
+  const typeAliases = /\btypealias\s+([\p{L}_$][\p{L}\p{N}_$]*)\s*=\s*([\p{L}_$][\p{L}\p{N}_$]*(?:\s*\.\s*[\p{L}_$][\p{L}\p{N}_$]*)*)/gu;
+  for (const m of text.matchAll(typeAliases)) context.typeAliases.set(m[1]!, m[2]!.replace(/\s+/g, ''));
+
+  // An annotation declaration is normally written on the preceding line. Keep only adjacent
+  // annotation lines so comments and unrelated declarations cannot accidentally become metadata.
+  let pending: string[] = [];
+  for (const line of text.split('\n')) {
+    const names = [...line.matchAll(/@\s*([\p{L}_$][\p{L}\p{N}_$]*(?:\s*\.\s*[\p{L}_$][\p{L}\p{N}_$]*)*)/gu)].map((m) => m[1]!.replace(/\s+/g, ''));
+    const declaration = /\bannotation\s+(?:class|interface)\s+([\p{L}_$][\p{L}\p{N}_$]*)/u.exec(line);
+    if (declaration) {
+      const all = [...pending, ...names];
+      const declared = declaration[1]!;
+      for (const source of all) {
+        const resolved = contextTarget(source, context);
+        const simple = annotationSimple(resolved);
+        if (/^(Disabled|Ignore|Ignored)$/.test(simple) || context.metaSkip.has(simple) || context.metaSkip.has(resolved)) context.metaSkip.add(declared);
+        if (/^(Disabled|Enabled)(If|On|For|In)\w*$/.test(simple) || context.metaSkipIf.has(simple) || context.metaSkipIf.has(resolved)) context.metaSkipIf.add(declared);
+        if (/^(Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate|Theory|RetryingTest|CartesianTest|ArchTest|FuzzTest)$/.test(simple) || context.metaTest.has(simple) || context.metaTest.has(resolved)) context.metaTest.add(declared);
+      }
+      pending = [];
+    } else if (/^\s*@/.test(line) && !/^\s*\/\//.test(line)) {
+      pending = names;
+    } else {
+      pending = [];
+    }
+  }
+  return context;
+}
+
+/** True when an annotation is a known JVM test annotation, including aliases and local meta-annotations. */
+export function isTestAnnotation(a: Annotation, context: AnnotationContext = EMPTY_ANNOTATION_CONTEXT): boolean {
+  return hasAnnotationName(a, context, /^(Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate|Theory|RetryingTest|CartesianTest|ArchTest|FuzzTest)$/, context.metaTest);
+}
+
 /** Skip marks shared by JUnit, TestNG, kotest and Android: `@Disabled`, `@Ignore`, `@EnabledIf...`. */
-export function annotationMods(list: Annotation[]): string[] {
+export function annotationMods(list: Annotation[], context: AnnotationContext = EMPTY_ANNOTATION_CONTEXT): string[] {
   const mods: string[] = [];
   for (const a of list) {
-    if (/^(Disabled|Ignore|Ignored)$/.test(a.name)) mods.push('skip');
-    else if (/^(Disabled|Enabled)(If|On|For|In)\w*$/.test(a.name) || /^(SdkSuppress|RequiresDevice|IgnoreIf|Requires)$/.test(a.name)) mods.push('skipIf');
-    else if (a.name === 'Test' && a.args) {
+    if (hasAnnotationName(a, context, /^(Disabled|Ignore|Ignored)$/, context.metaSkip)) mods.push('skip');
+    else if (hasAnnotationName(a, context, /^(Disabled|Enabled)(If|On|For|In)\w*$/, context.metaSkipIf) || hasAnnotationName(a, context, /^(SdkSuppress|RequiresDevice|IgnoreIf|Requires)$/, new Set())) mods.push('skipIf');
+    else if (isTestAnnotation(a, context) && a.args) {
       const enabled = annotationArg(a, 'enabled');
       if (enabled && norm(enabled.code) === 'false') mods.push('skip');
       else if (enabled && norm(enabled.code) !== 'true') mods.push('skipIf');
+      const invocations = annotationArg(a, 'invocationCount');
+      if (invocations) {
+        const value = norm(invocations.code);
+        if (value === '0') mods.push('skip');
+        else if (!/^\d+$/.test(value)) mods.push('skipIf');
+      }
     }
   }
   return mods;
@@ -700,7 +912,51 @@ function hamcrestCheck(args: Ex[]): Check[] | null {
 // ------------------------------------------------------------------ Mockito and MockK
 
 /** Argument matchers that accept more than one value. `eq(x)` and `same(x)` pin it, and a captor's value is checked on its own. */
-const LOOSE_ARG = /(?<![\w.$])(?:ArgumentMatchers\.|Mockito\.|Matchers\.)?(?:any\w*|argThat|isA|notNull|isNotNull|nullable|anyVararg|startsWith|endsWith|matches|contains|argWhere|check)\s*(?:<[^>]*>)?\s*[({]|(?<![\w.$])any\s*\(\s*\)/;
+const LOOSE_NAMES = ['argThat', 'isA', 'notNull', 'isNotNull', 'nullable', 'anyVararg', 'startsWith', 'endsWith', 'matches', 'contains', 'argWhere', 'check'];
+const LOOSE_PREFIXES = ['ArgumentMatchers.', 'Mockito.', 'Matchers.'];
+
+const wordChar = (c: string | undefined) => c !== undefined && /[\w$]/.test(c);
+
+/** Finds a loose Mockito/MockK matcher in one bounded scan, including long generic arguments. */
+function hasLooseArg(mask: string): boolean {
+  for (let i = 0; i < mask.length; i++) {
+    if (wordChar(mask[i - 1]) || mask[i] === '.') continue;
+    let k = i;
+    let matchedPrefix = false;
+    for (const prefix of LOOSE_PREFIXES) {
+      if (mask.startsWith(prefix, k)) {
+        k += prefix.length;
+        matchedPrefix = true;
+        break;
+      }
+    }
+    let end = k;
+    if (mask.startsWith('any', k)) {
+      end = k + 3;
+      while (wordChar(mask[end])) end++;
+    } else {
+      const name = LOOSE_NAMES.find((n) => mask.startsWith(n, k) && !wordChar(mask[k + n.length]));
+      if (!name) {
+        if (matchedPrefix) i = k - 1;
+        continue;
+      }
+      end = k + name.length;
+    }
+    k = end;
+    while (k < mask.length && /\s/.test(mask[k]!)) k++;
+    if (mask[k] === '<') {
+      k++;
+      while (k < mask.length && mask[k] !== '>') k++;
+      if (k >= mask.length) return false;
+      k++;
+      while (k < mask.length && /\s/.test(mask[k]!)) k++;
+    }
+    if (mask[k] === '(' || mask[k] === '{') return true;
+    // A qualified name that did not end in a matcher cannot hide one later in the same token.
+    if (matchedPrefix) i = k - 1;
+  }
+  return false;
+}
 
 function verifyMode(mode: Ex | undefined): { text: string; strength: Strength } {
   if (!mode) return { text: '', strength: 2 };
@@ -728,18 +984,28 @@ function mockitoCheck(c: ReturnType<typeof chain>): Check[] | null {
     if (!target) return null;
   } else return null;
   const m = verifyMode(mode);
-  const strength = Math.max(0, m.strength - (LOOSE_ARG.test(target!.argText.mask) ? 1 : 0)) as Strength;
+  const strength = Math.max(0, m.strength - (hasLooseArg(target!.argText.mask) ? 1 : 0)) as Strength;
   return [check(`${norm(mock!.code)}.${lastName(target!.name)}`, m.text ? `verify ${m.text}` : 'verify', target!.argText.code, strength)];
 }
 
 /** MockK's `verify { mock.call() }`, `verify(exactly = 0) { ... }`, `coVerify`, `verifyOrder`. */
 export function mockkCheck(head: string, body: Ex): Check | null {
-  const m = /^(?:co)?[vV]erify(All|Order|Sequence)?\s*(?:\(([^]*)\))?\s*$/.exec(head);
-  if (!m) return null;
-  const params = m[2] ?? '';
+  const t = head.trim();
+  const prefix = /^(?:co)?[vV]erify(?:All|Order|Sequence)?/.exec(t);
+  if (!prefix) return null;
+  const suffix = prefix[0].replace(/^(?:co)?[vV]erify/, '');
+  let k = prefix[0].length;
+  while (k < t.length && /\s/.test(t[k]!)) k++;
+  let params = '';
+  if (k < t.length) {
+    if (t[k] !== '(') return null;
+    const close = matching(t, k);
+    if (close < 0 || t.slice(close + 1).trim()) return null;
+    params = t.slice(k + 1, close);
+  }
   let strength: Strength = /\b(atLeast|atMost)\s*=/.test(params) ? 1 : 2;
-  if (LOOSE_ARG.test(body.mask) || /(?<![\w.$])(any|match|more|less|range)\s*[({<]/.test(body.mask)) strength = Math.max(0, strength - 1) as Strength;
-  return check(body.code, `verify${m[1] ?? ''}`, norm(params), strength);
+  if (hasLooseArg(body.mask) || /(?<![\w.$])(any|match|more|less|range)\s*[({<]/.test(body.mask)) strength = Math.max(0, strength - 1) as Strength;
+  return check(body.code, `verify${suffix}`, norm(params), strength);
 }
 
 // ------------------------------------------------------------------ infix matchers (kotest, ScalaTest, specs2, Kluent)
