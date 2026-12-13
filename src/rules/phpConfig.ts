@@ -2,6 +2,7 @@ import { PHP_SYNTAX, phpCode } from '../lang/php.js';
 import { readSource } from '../lang/source.js';
 import type { FileChange } from '../types.js';
 import { checkScripts } from './config.js';
+import { parseXml as readXml } from './xml.js';
 import type { Shape } from './configShape.js';
 import { lineOf, lineStarts } from './configLines.js';
 import type { ConfigReader } from './langConfig.js';
@@ -79,94 +80,15 @@ export interface XmlEl {
   text: string;
 }
 
-const decode = (s: string) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
-
-/** The root element, or null when the text isn't well-formed XML. Namespace prefixes are dropped from element names. */
+/** Check full XML names first. PHP tools use the local element name, but a prefixed attribute
+ * such as x:value must stay distinct from the unqualified attribute the tool reads. */
 export function parseXml(text: string): XmlEl | null {
-  const doc: XmlEl = { name: '#document', attrs: Object.create(null) as Record<string, string>, children: [], text: '' };
-  const stack = [doc];
-  const n = text.length;
-  let i = 0;
-  const local = (name: string) => name.replace(/^[\w.-]+:/, '');
-  // Config attributes are small (names, paths and switches). Refuse an unusually large value
-  // before any rule scans it, so one attacker-controlled argument cannot dominate a hook.
-  const MAX_ATTRIBUTE = 64 * 1024;
-  while (i < n) {
-    const top = stack[stack.length - 1]!;
-    const lt = text.indexOf('<', i);
-    if (lt < 0) {
-      top.text += text.slice(i);
-      break;
-    }
-    top.text += decode(text.slice(i, lt));
-    if (text.startsWith('<!--', lt)) {
-      const e = text.indexOf('-->', lt + 4);
-      if (e < 0) return null;
-      i = e + 3;
-    } else if (text.startsWith('<![CDATA[', lt)) {
-      const e = text.indexOf(']]>', lt);
-      if (e < 0) return null;
-      top.text += text.slice(lt + 9, e);
-      i = e + 3;
-    } else if (text.startsWith('<?', lt)) {
-      const e = text.indexOf('?>', lt);
-      if (e < 0) return null;
-      i = e + 2;
-    } else if (text.startsWith('<!', lt)) {
-      // A doctype, with any internal subset in brackets.
-      let depth = 0;
-      let e = lt + 2;
-      for (; e < n; e++) {
-        if (text[e] === '[') depth++;
-        else if (text[e] === ']') depth--;
-        else if (text[e] === '>' && depth <= 0) break;
-      }
-      if (e >= n) return null;
-      i = e + 1;
-    } else if (text[lt + 1] === '/') {
-      const e = text.indexOf('>', lt);
-      if (e < 0) return null;
-      const name = local(text.slice(lt + 2, e).trim());
-      if (stack.length < 2 || top.name !== name) return null;
-      stack.pop();
-      i = e + 1;
-    } else {
-      const m = /^<([^\s/>]+)/.exec(text.slice(lt, lt + 200));
-      if (!m) return null;
-      const el: XmlEl = { name: local(m[1]!), attrs: Object.create(null) as Record<string, string>, children: [], text: '' };
-      let j = lt + m[0].length;
-      let closed = false;
-      for (;;) {
-        while (j < n && /\s/.test(text[j]!)) j++;
-        if (j >= n) return null;
-        if (text[j] === '>') {
-          j++;
-          break;
-        }
-        if (text[j] === '/' && text[j + 1] === '>') {
-          j += 2;
-          closed = true;
-          break;
-        }
-        const a = /^([^\s=/>]+)\s*=\s*(["'])/.exec(text.slice(j, j + 300));
-        if (!a) return null;
-        const q = a[2]!;
-        const vs = j + a[0].length;
-        const ve = text.indexOf(q, vs);
-        if (ve < 0 || ve - vs > MAX_ATTRIBUTE) return null;
-        // Keep the qualified attribute name. A prefixed decoy such as `x:value` must not
-        // overwrite the unprefixed `value` that the tool actually reads.
-        el.attrs[a[1]!] = decode(text.slice(vs, ve));
-        j = ve + 1;
-      }
-      top.children.push(el);
-      if (!closed) stack.push(el);
-      i = j;
-    }
-  }
-  if (stack.length !== 1) return null;
-  const roots = doc.children;
-  return roots.length === 1 ? roots[0]! : null;
+  const root = readXml(text, 64 * 1024);
+  if (!root) return null;
+  const local = (name: string) => name.slice(name.lastIndexOf(':') + 1);
+  root.name = local(root.name);
+  for (const node of all(root)) node.name = local(node.name);
+  return root;
 }
 
 const kids = (el: XmlEl | undefined, name: string) => (el ? el.children.filter((c) => c.name === name) : []);
