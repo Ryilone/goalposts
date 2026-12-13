@@ -817,7 +817,10 @@ describe('snapshots hold what is on disk', () => {
   });
 
   posixOnly('finds no git-lfs in a folder inside the repository', () => {
-    const r = repo({ 'a.bin': 'x\n', '.gitattributes': '*.bin filter=lfs\n' }).write({ 'a.bin': 'y\n' });
+    // A system-wide Git LFS install sets a process filter that takes precedence over clean.
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const r = repo({ 'a.bin': 'before\n' }).write({ 'a.bin': 'after\n', '.gitattributes': '*.bin filter=lfs\n' });
     const tools = path.join(r.root, 'tools');
     mkdirSync(tools);
     const marker = markerFor(r, 'planted');
@@ -825,9 +828,10 @@ describe('snapshots hold what is on disk', () => {
     const global = path.join(tempDir(), 'global.cfg');
     writeFileSync(global, '[filter "lfs"]\n\tclean = planted-lfs\n');
     withGlobal(global, () => {
-      snapshotWorktree(r.root);
+      expect(readBlob(r.root, snapshotWorktree(r.root), 'a.bin').text).toBe('after\n');
       expect(existsSync(marker)).toBe(false);
-      plainGit(r, ['add', 'a.bin']);
+      const add = plainGit(r, ['add', 'a.bin']);
+      expect(add.status, add.stderr).toBe(0);
       expect(existsSync(marker)).toBe(true);
     }, tools);
   });
