@@ -1,5 +1,7 @@
 import type { Config, Matchers } from '../config.js';
 import { isLinkMode, type ChangeSet, type FileChange, type Finding, type RuleMeta, type Severity } from '../types.js';
+import { parse as parseJsonc, type ParseOptions as JsoncParseOptions } from 'jsonc-parser';
+import YAML from 'yaml';
 
 export interface RuleContext {
   cs: ChangeSet;
@@ -12,15 +14,77 @@ export interface RuleContext {
   ruleDefaults: Map<string, Severity>;
 }
 
-export type Draft = Omit<Finding, 'id' | 'severity'> & { severity?: Finding['severity'] };
+export type Draft = Omit<Finding, 'id' | 'digest' | 'severity'> & {
+  severity?: Finding['severity'];
+  /** About the whole file rather than one thing in it: the finding is bound to the file's versions, so accepting it covers that change only. */
+  wholeFile?: boolean;
+  /**
+   * Another file's version the finding was also read from, which it is bound to as well: a config
+   * deleted and another added, compared by a rule as one file moved, is two changes to git.
+   */
+  boundAlso?: string;
+};
 
 export interface Rule {
   meta: RuleMeta;
 }
 
 export interface RuleGroup {
+  /** What the group checks, unique among the groups run together: it names the group when it fails. */
+  name?: string;
   rules: RuleMeta[];
   run(ctx: RuleContext): Draft[] | Promise<Draft[]>;
+}
+
+/**
+ * YAML.parse for the readers here, which all walk what it returns. An alias inside its own anchor
+ * (`a: &x {b: *x}`) makes an object that holds itself, which a walk would follow until the stack
+ * runs out and the whole check fails; such a document is thrown as unreadable instead.
+ */
+export function parseYaml(text: string, options?: YAML.ParseOptions & YAML.DocumentOptions & YAML.SchemaOptions & YAML.ToJSOptions): unknown {
+  // Merge keys (`<<: *base`) are resolved, as the Go, Ruby and other loaders that read these files do.
+  // Warnings off: the library prints them, with an excerpt of the file, straight to stderr.
+  const v: unknown = YAML.parse(text, { merge: true, logLevel: 'error', ...options });
+  assertAcyclic(v, new Set(), 0);
+  return v;
+}
+
+/** Throws when a value holds itself, or nests deeper than any config would. */
+export function assertAcyclic(v: unknown, open: Set<object>, depth: number): void {
+  if (!v || typeof v !== 'object') return;
+  if (open.has(v) || depth > 256) throw new Error('the document refers to itself');
+  open.add(v);
+  for (const x of Array.isArray(v) ? v : Object.values(v)) assertAcyclic(x, open, depth + 1);
+  open.delete(v);
+}
+
+/**
+ * The smallest and largest of a list, with `empty` for none. Not Math.min(...xs): every value
+ * becomes an argument, and a list read from a file the agent wrote can be long enough to throw.
+ */
+export function minOf(xs: readonly number[], empty = Infinity): number {
+  let m = empty;
+  for (const x of xs) if (x < m || Number.isNaN(x)) m = x;
+  return m;
+}
+
+export function maxOf(xs: readonly number[], empty = -Infinity): number {
+  let m = empty;
+  for (const x of xs) if (x > m || Number.isNaN(x)) m = x;
+  return m;
+}
+
+/**
+ * jsonc-parser's parse, with a document nested deeper than its stack allows read as a parse error
+ * (pushed to `errors`) rather than thrown: thrown, it would take the whole group's findings with it.
+ */
+export function parseJsonText(text: string, errors: unknown[], options?: JsoncParseOptions): unknown {
+  try {
+    return parseJsonc(text, errors as never, options);
+  } catch {
+    errors.push({ error: 0, offset: 0, length: 0 });
+    return undefined;
+  }
 }
 
 /** Drops a leading byte order mark. tsc, npm, ESLint and Node accept one, but jsonc-parser does not. */
@@ -53,6 +117,7 @@ export function unreadableDraft(rule: 'tests/unreadable' | 'config/unreadable', 
       : `${file} can no longer be read (binary, over 2 MB, or doesn't parse), so goalposts can't check it.`,
     hint: 'Keep the file as plain text under 2 MB that parses, and make the change you meant to make in it.',
     key: 'unreadable',
+    wholeFile: true,
   };
 }
 

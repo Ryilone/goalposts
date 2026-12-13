@@ -1,5 +1,5 @@
-import { hasCursorHook, isCursorInput } from './cursor.js';
-import { checkEdit, checkStop, failureNote, findRoot, parseJson, startSession, type SessionRef } from './session.js';
+import { hasCursorHook, hostRoot, isCursorInput, rootFor } from './cursor.js';
+import { anonymousId, checkEdit, checkStop, failureNote, findRoot, freshStart, parseJson, sessionRoot, startSession, type SessionRef } from './session.js';
 
 /**
  * Claude Code hooks: SessionStart, PostToolUse (Edit|Write|MultiEdit) and Stop, installed in
@@ -27,27 +27,48 @@ interface HookInput {
  * step into a repository of its own (`git init sub && cd sub`) and have that one checked instead.
  * CLAUDE_PROJECT_DIR is set by Claude Code to the folder the session was started in, so its
  * repository wins, and a cwd in another repository is ignored. Cursor's workspace_roots come from
- * the editor. The payload's cwd counts only when neither is a repository.
+ * the editor. The payload's cwd counts only when neither is a repository. Once a session's start is
+ * recorded, under that folder, the repository it started in is the one (see sessionRoot).
  */
-function rootFor(input: Partial<HookInput>): string | null {
-  const workspace = Array.isArray(input.workspace_roots) && typeof input.workspace_roots[0] === 'string' ? input.workspace_roots[0] : undefined;
-  return findRoot(process.env.CLAUDE_PROJECT_DIR, workspace, input.cwd);
+/**
+ * Who runs the hook, its folder and the session's id. Under Cursor, all as Cursor's own hooks take
+ * them (see cursor.ts), so the two keep one record and one note of where the session started.
+ */
+function identify(input: Partial<HookInput>): { cursor: boolean; agent: string; hostDir: string | undefined; id: string } {
+  // Under Cursor, its workspace folder is picked as Cursor's own hooks pick it: the innermost one
+  // the hook runs in, not simply the first, which with one repository open inside another is the outer one.
+  // Cursor may set CLAUDE_PROJECT_DIR too, to a workspace folder that isn't this hook's, so its own
+  // payload decides there.
+  if (isCursorInput(input)) {
+    const hostDir = hostRoot(input);
+    return { cursor: true, agent: 'cursor', hostDir, id: input.conversation_id || input.session_id || anonymousId('cursor', hostDir) };
+  }
+  const project = process.env.CLAUDE_PROJECT_DIR || undefined;
+  // Where the session started is noted under the project folder, or without one the folder the
+  // hook was given. A session with no id is told apart by the project folder only: the payload's
+  // folder follows the agent's cd.
+  return { cursor: false, agent: 'claude-code', hostDir: project ?? (input.cwd || undefined), id: input.session_id || input.conversation_id || anonymousId('claude-code', project) };
 }
 
-function refFor(input: Partial<HookInput>, cursorHook: string): SessionRef | null {
-  const root = rootFor(input);
+function refFor(input: Partial<HookInput>, cursorHook: string, fresh = false): SessionRef | null {
+  const { cursor, agent, hostDir, id } = identify(input);
+  const project = process.env.CLAUDE_PROJECT_DIR || undefined;
+  // findRoot with nothing given looks in the hook's own folder, so only a folder that is set is passed.
+  const find = () => (cursor ? rootFor(input) : (project ? findRoot(project) : null) ?? findRoot(input.cwd));
+  const root = sessionRoot(agent, id, hostDir, find, { fresh });
   if (!root) return null;
-  const id = input.session_id || input.conversation_id || 'default';
-  if (isCursorInput(input) && hasCursorHook(root, cursorHook, id)) return null;
-  return { root, id, agent: 'claude-code' };
+  if (cursor && hasCursorHook(root, cursorHook, id, hostDir)) return null;
+  return { root, id, agent, hostDir };
 }
 
 export async function sessionStart(raw: string): Promise<string> {
   const input = parseJson<HookInput>(raw);
-  const ref = refFor(input, 'cursor-session-start');
+  // Only a new session looks its repository up; /clear starts over in the one recorded.
+  const fresh = freshStart(identify(input).id, input.source);
+  const ref = refFor(input, 'cursor-session-start', fresh);
   if (!ref) return '';
   // Keep the original starting point when a session is resumed or compacted.
-  return startSession(ref, { restart: input.source === 'clear' });
+  return startSession(ref, { restart: input.source === 'clear', fresh });
 }
 
 export async function stop(raw: string): Promise<string> {

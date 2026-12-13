@@ -1,22 +1,44 @@
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach } from 'vitest';
+import { afterAll, afterEach, onTestFinished } from 'vitest';
 import { runChecks, type CheckOptions } from '../src/engine.js';
 import { git } from '../src/git.js';
+import { isWithin, tempFolders } from '../src/store.js';
 import { resolveSelection } from '../src/selection.js';
 import type { Finding, Report } from '../src/types.js';
 
 const made: string[] = [];
 
-// Trusted state goes to a per-run folder, never the real ~/.local/state.
-process.env.GOALPOSTS_STATE_HOME ??= mkdtempSync(path.join(tmpdir(), 'goalposts-state-'));
+// Trusted state goes to a folder of each test file's own, never the real one, even when the shell
+// running the tests sets GOALPOSTS_STATE_HOME, and is removed when the file's tests are done.
+const stateFolder = mkdtempSync(path.join(tmpdir(), 'goalposts-state-'));
+process.env.GOALPOSTS_STATE_HOME = stateFolder;
+afterAll(() => rmSync(stateFolder, { recursive: true, force: true }));
 // Hooks fall back to these when the payload has no usable folder; a test run inside an agent must not inherit them.
 delete process.env.CLAUDE_PROJECT_DIR;
 delete process.env.CURSOR_PROJECT_DIR;
 afterEach(() => {
   while (made.length) rmSync(made.pop()!, { recursive: true, force: true });
 });
+
+const projectRoot = path.join(import.meta.dirname, '..');
+
+/**
+ * Whether this checkout is itself in a temp folder, where no folder in it can stand in for an
+ * installed program's: tests that need one are skipped there.
+ */
+export const PROJECT_IN_TEMP = tempFolders().some((t) => isWithin(t, realpathSync.native(projectRoot)));
+
+/** A new folder outside the repository and every temp folder, as an installed program's would be. */
+export function outsideTemp(prefix = 'goalposts-test-bin-'): string {
+  const cache = path.join(projectRoot, 'node_modules', '.cache');
+  mkdirSync(cache, { recursive: true });
+  const dir = mkdtempSync(path.join(cache, prefix));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
 
 export class Repo {
   constructor(readonly root: string) {}
@@ -55,6 +77,9 @@ export function repo(files: Record<string, string>): Repo {
   git(root, ['config', 'user.email', 'test@example.com']);
   git(root, ['config', 'user.name', 'test']);
   git(root, ['config', 'commit.gpgsign', 'false']);
+  // Newer git repacks after a commit, in the background: objects must stay where a test put them.
+  git(root, ['config', 'maintenance.auto', 'false']);
+  git(root, ['config', 'gc.auto', '0']);
   return new Repo(root).write(files).commit('base');
 }
 
@@ -107,3 +132,21 @@ export function fakeInstall(version: string): string {
 
 export const rules = (r: Report) => r.findings.map((f) => f.rule).sort();
 export const only = (r: Report, rule: string): Finding[] => r.findings.filter((f) => f.rule === rule);
+
+/** Writes blobs and trees straight to a repository's store: a tree can hold any name, whatever the file system allows. */
+export function objects(root: string) {
+  const blob = (text: string | Buffer) => spawnSync('git', ['hash-object', '-w', '--stdin'], { cwd: root, input: text, encoding: 'utf8' }).stdout.trim();
+  const tree = (entries: Array<[mode: string, id: string, name: string | Buffer]>) =>
+    spawnSync('git', ['mktree', '-z'], {
+      cwd: root,
+      input: Buffer.concat(entries.flatMap(([mode, id, name]) => [Buffer.from(`${mode} ${mode === '040000' ? 'tree' : 'blob'} ${id}\t`), Buffer.from(name), Buffer.from([0])])),
+      encoding: 'utf8',
+    }).stdout.trim();
+  return { blob, tree };
+}
+
+/** A program named `name` in dir that does nothing, made with the folder if need be. */
+export function program(dir: string, name = 'goalposts'): void {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, name), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+}

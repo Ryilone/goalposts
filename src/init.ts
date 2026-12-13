@@ -1,11 +1,11 @@
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parse as parseJsonc } from 'jsonc-parser';
-import { CONFIG_FILE } from './config.js';
-import { gitDir } from './git.js';
-import { isWithin, stateHome, writeInside } from './store.js';
+import { parseJsonText } from './rules/types.js';
+import { CONFIG_FILE, foldLetters } from './config.js';
+import { foldsCase, hooksFolder } from './git.js';
+import { isWithin, privateStateHome, stateHome, writeInside } from './store.js';
 import { VERSION } from './version.js';
 
 export interface InitOptions {
@@ -29,9 +29,9 @@ export interface InitStep {
 }
 
 /**
- * How the git pre-commit hook calls goalposts: the project's own install if it has one, else this
- * exact build. The agent hooks don't use this (see pinRuntime): a git hook only runs in a commit,
- * which an agent can skip with --no-verify anyway, and .husky/pre-commit is shared with the team.
+ * How .husky/pre-commit calls goalposts: the project's own install if it has one, else this exact
+ * build. That file is shared with the team, so it can't name a copy on this machine; the hook in
+ * .git/hooks is this machine's own and runs the pinned copy (see pinRuntime), like the agent hooks.
  */
 export function detectCommand(root: string): string {
   if (existsSync(path.join(root, 'node_modules', '.bin', 'goalposts'))) return 'npx --no-install goalposts';
@@ -198,7 +198,7 @@ export function pinRuntime(packageRoot: string = runningPackage(), repoRoot?: st
   const version = String(pkg.version);
   if (!VERSION_NAME.test(version)) throw new Error(`unexpected version "${version}" in ${path.join(src, 'package.json')}`);
   if (!existsSync(path.join(src, 'dist', 'cli.js'))) throw new Error(`there is no dist/cli.js in ${src} to pin. Build goalposts first (npm run build), or pass --command.`);
-  const runtime = path.join(stateHome(), 'runtime');
+  const runtime = path.join(privateStateHome(), 'runtime');
   const dir = path.join(runtime, version);
   const cliIn = (d: string) => path.join(d, ...RUNTIME_CLI);
   if (existsSync(cliIn(dir))) return { cli: cliIn(dir), dir, created: false };
@@ -314,8 +314,9 @@ function installClaude(root: string, cmd: string, steps: InitStep[]) {
   let settings: Record<string, unknown> = {};
   const existed = existsSync(file);
   if (existed) {
-    const parsed = parseJsonc(readFileSync(file, 'utf8'), [], { allowTrailingComma: true });
-    if (!parsed || typeof parsed !== 'object') {
+    const errors: unknown[] = [];
+    const parsed = parseJsonText(readFileSync(file, 'utf8'), errors, { allowTrailingComma: true });
+    if (errors.length || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       steps.push({ what: 'Claude Code hooks', path: rel, status: 'skipped', note: 'could not parse the existing file; add the hooks by hand (see README)' });
       return;
     }
@@ -349,8 +350,8 @@ function installClaude(root: string, cmd: string, steps: InitStep[]) {
 /** Reads a JSON settings file: {} when there is none, null when it cannot be parsed (so it is never overwritten). */
 function readSettings(file: string): Record<string, unknown> | null {
   if (!existsSync(file)) return {};
-  const errors: { error: number; offset: number; length: number }[] = [];
-  const parsed: unknown = parseJsonc(readFileSync(file, 'utf8'), errors, { allowTrailingComma: true });
+  const errors: unknown[] = [];
+  const parsed = parseJsonText(readFileSync(file, 'utf8'), errors, { allowTrailingComma: true });
   return !errors.length && parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
 }
 
@@ -360,6 +361,17 @@ type CursorHook = { command: string; matcher?: string; timeout?: number; loop_li
  * Cursor project hooks: { version: 1, hooks: { <event>: [{ command, matcher?, timeout?, loop_limit? }] } }.
  * https://docs.grok.com/build/agents-window/hooks (cursor.com/docs/agent/hooks redirects there)
  */
+/**
+ * The Cursor hooks `goalposts init` writes: event, hook, and the options it sets. Cursor's own hook
+ * stands in for the Claude-format one only while its entry asks no less than these.
+ */
+export const CURSOR_HOOKS: ReadonlyArray<readonly [string, string, Readonly<Omit<CursorHook, 'command'>>]> = [
+  ['sessionStart', 'cursor-session-start', { timeout: 30 }],
+  ['postToolUse', 'cursor-post-edit', { matcher: 'Write', timeout: 30 }],
+  // loop_limit null: goalposts counts its own follow-ups (maxBlocksPerSession) and resets after a clean stop.
+  ['stop', 'cursor-stop', { timeout: 120, loop_limit: null }],
+];
+
 function installCursor(root: string, cmd: string, steps: InitStep[]) {
   const rel = '.cursor/hooks.json';
   const file = path.join(root, rel);
@@ -370,14 +382,8 @@ function installCursor(root: string, cmd: string, steps: InitStep[]) {
     return;
   }
   const hooks = (config.hooks && typeof config.hooks === 'object' ? config.hooks : {}) as Record<string, CursorHook[]>;
-  // loop_limit null: goalposts counts its own follow-ups (maxBlocksPerSession) and resets after a clean stop.
-  const wanted: Array<[string, string, Omit<CursorHook, 'command'>]> = [
-    ['sessionStart', 'cursor-session-start', { timeout: 30 }],
-    ['postToolUse', 'cursor-post-edit', { matcher: 'Write', timeout: 30 }],
-    ['stop', 'cursor-stop', { timeout: 120, loop_limit: null }],
-  ];
   let changed = false;
-  for (const [event, hook, options] of wanted) {
+  for (const [event, hook, options] of CURSOR_HOOKS) {
     const list = Array.isArray(hooks[event]) ? hooks[event] : [];
     const found = repoint(list, hook, `${cmd} hook ${hook}`);
     changed ||= found.changed;
@@ -436,29 +442,106 @@ function installCodex(root: string, cmd: string, steps: InitStep[]) {
   steps.push({ what: 'Codex hooks', path: rel, status: existed ? 'updated' : 'created', note: 'they run in a trusted project once you review them in Codex with /hooks' });
 }
 
-function installGitHook(root: string, cmd: string, steps: InitStep[]) {
-  const line = `${cmd} check --staged`;
+const HUSKY_NOTE = "a commit runs the goalposts in the project's node_modules, which an agent can change: look over that folder before committing after an agent session";
+
+/** What to say about the command a Husky hook runs, which is committed and runs for everyone. */
+function huskyNote(cmd: string): string | undefined {
+  if (/^(?:npx(?: --no-install)? )?goalposts$/.test(cmd.trim())) return HUSKY_NOTE;
+  // An absolute path to a cli.js is this machine's; a relative one (a copy committed with the
+  // project) or another command of the user's own (pnpm exec goalposts) may well run anywhere.
+  const c = parseHookCommand(`${cmd} hook x`);
+  if (c?.runner !== 'node' || !c.cli || !path.isAbsolute(c.cli)) return undefined;
+  return `it runs ${cmd}, which is on this machine only: add goalposts to the project's devDependencies and use \`npx --no-install goalposts\` there (--command) so the hook runs for everyone`;
+}
+
+/** The command a Husky hook already runs goalposts with, as written in it. */
+function huskyCommand(text: string): string | undefined {
+  return text.split('\n').map((l) => /^(.*\S)\s+check\b/.exec(l.trim())?.[1]).find((c) => c !== undefined && c.includes('goalposts'));
+}
+const GIT_HOOK_HEAD = '#!/bin/sh\n# Added by goalposts init: blocks commits that weaken tests or checks.\n';
+
+/**
+ * Whether git runs Husky's hooks here, or will once the project's install sets Husky up: there is a
+ * .husky folder and core.hooksPath is unset or is the folder Husky sets (.husky/_ from Husky 9,
+ * .husky before), compared as folders, so `.HUSKY/_` on macOS counts. Set to any other folder, even
+ * one inside .husky, git runs that folder's hooks and .husky/pre-commit would never run.
+ */
+function huskyInUse(root: string): boolean {
   const husky = path.join(root, '.husky');
-  if (existsSync(husky)) {
-    const file = path.join(husky, 'pre-commit');
+  try {
+    // A folder: not a file, or a link, by that name.
+    if (!lstatSync(husky).isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  const { hooksPath } = hooksFolder(root);
+  if (hooksPath === null) return true;
+  const target = path.resolve(root, hooksPath);
+  return [husky, path.join(husky, '_')].some((d) => sameFolder(root, d, target));
+}
+
+/**
+ * Whether two paths name one folder: by the folder itself when both are there (one there and the
+ * other not can't be the same, and a file or anything else there is no folder at all); by name when
+ * neither is, in another letter case only where this file system folds it, as macOS and Windows
+ * volumes need not.
+ */
+function sameFolder(root: string, a: string, b: string): boolean {
+  const id = (p: string): string | 'missing' | 'other' => {
+    try {
+      const st = statSync(p);
+      return st.isDirectory() ? `${st.dev}:${st.ino}` : 'other';
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return 'other';
+      // A link to nothing is there, and no folder git can use.
+      return lstatSync(p, { throwIfNoEntry: false }) ? 'other' : 'missing';
+    }
+  };
+  const [ia, ib] = [id(a), id(b)];
+  if (ia === 'other' || ib === 'other') return false;
+  if (ia !== 'missing' || ib !== 'missing') return ia === ib;
+  const [ra, rb] = [path.resolve(a), path.resolve(b)];
+  return ra === rb || (foldsCase(root) && foldLetters(ra) === foldLetters(rb));
+}
+
+function installGitHook(root: string, cmd: string, husky: boolean, steps: InitStep[]) {
+  const line = `${cmd} check --staged`;
+  // The hooks folder every worktree shares: a linked worktree's own git folder has none that runs.
+  const { shared: git, hooksPath } = hooksFolder(root);
+  if (husky) {
+    const file = path.join(root, '.husky', 'pre-commit');
     const current = existsSync(file) ? readFileSync(file, 'utf8') : '';
     if (current.includes('goalposts')) {
-      steps.push({ what: 'pre-commit hook', path: '.husky/pre-commit', status: 'unchanged' });
+      // Said of the command the hook runs, which may not be the one init would write today.
+      const note = huskyNote(huskyCommand(current) ?? cmd);
+      steps.push({ what: 'pre-commit hook', path: '.husky/pre-commit', status: 'unchanged', ...(note ? { note } : {}) });
       return;
     }
     writeInside(root, '.husky/pre-commit', `${current}${current && !current.endsWith('\n') ? '\n' : ''}${line}\n`, { mode: 0o755 });
-    steps.push({ what: 'pre-commit hook', path: '.husky/pre-commit', status: current ? 'updated' : 'created' });
+    const note = huskyNote(cmd);
+    steps.push({ what: 'pre-commit hook', path: '.husky/pre-commit', status: current ? 'updated' : 'created', ...(note ? { note } : {}) });
     return;
   }
-  const git = gitDir(root);
+  if (hooksPath !== null) {
+    steps.push({ what: 'pre-commit hook', path: hooksPath, status: 'skipped', note: `git runs hooks from ${hooksPath} (core.hooksPath), not .git/hooks; add this line to the pre-commit hook there: ${line}` });
+    return;
+  }
   const file = path.join(git, 'hooks', 'pre-commit');
+  const content = `${GIT_HOOK_HEAD}${line}\n`;
   if (existsSync(file)) {
     const current = readFileSync(file, 'utf8');
-    if (current.includes('goalposts')) steps.push({ what: 'pre-commit hook', path: '.git/hooks/pre-commit', status: 'unchanged' });
+    // One init wrote, perhaps running the project's install, is pointed at the pinned copy; a hook of
+    // the user's own is left alone.
+    const ours = current.startsWith(GIT_HOOK_HEAD) && /^[^\n]+ check --staged\n$/.test(current.slice(GIT_HOOK_HEAD.length));
+    const runner = ours ? parseHookCommand(current.slice(GIT_HOOK_HEAD.length).replace(/ check --staged\n$/, ' hook x')) : null;
+    if (runner && current !== content) {
+      writeInside(git, 'hooks/pre-commit', content, { mode: 0o755 });
+      steps.push({ what: 'pre-commit hook', path: '.git/hooks/pre-commit', status: 'updated' });
+    } else if (current.includes('goalposts')) steps.push({ what: 'pre-commit hook', path: '.git/hooks/pre-commit', status: 'unchanged' });
     else steps.push({ what: 'pre-commit hook', path: '.git/hooks/pre-commit', status: 'skipped', note: `a pre-commit hook already exists; add this line to it: ${line}` });
     return;
   }
-  writeInside(git, 'hooks/pre-commit', `#!/bin/sh\n# Added by goalposts init: blocks commits that weaken tests or checks.\n${line}\n`, { mode: 0o755 });
+  writeInside(git, 'hooks/pre-commit', content, { mode: 0o755 });
   steps.push({ what: 'pre-commit hook', path: '.git/hooks/pre-commit', status: 'created' });
 }
 
@@ -562,11 +645,21 @@ jobs:
             fail) ;;
             *) echo "::error title=goalposts::goalposts did not produce a result."; exit 1;;
           esac
-          # Each reviewer's latest review on this exact commit.
+          # Only reviews given since the base branch last changed: one from before approved the
+          # comparison with another base, whose findings can be far fewer. GitHub lists the change
+          # (base_ref_changed) among the issue events, not in the timeline. Each one's time is checked
+          # in the query (gh prints a missing one as an empty line): a real time, or "invalid".
+          if ! changed=$(gh api "repos/$REPO/issues/$PR/events" --paginate --jq '.[] | select(.event == "base_ref_changed") | .created_at | if type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$") and ((try (fromdateiso8601 | todateiso8601) catch "") == .) then . else "invalid" end') \\
+            || printf '%s\\n' "$changed" | grep -qvE '^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?$'; then
+            echo "::error title=goalposts::Could not read when this pull request's base branch last changed; re-run this check."
+            exit 1
+          fi
+          since=$(printf '%s\\n' "$changed" | sort | tail -n 1)
+          # Each reviewer's latest review on this exact commit, given since then.
           approvers=$(gh api "repos/$REPO/pulls/$PR/reviews" --paginate --jq '.[]' | jq -rs \\
-            --arg sha "$HEAD_SHA" --arg author "$AUTHOR" '
+            --arg sha "$HEAD_SHA" --arg author "$AUTHOR" --arg since "$since" '
               map(select(.commit_id == $sha and .user.type == "User" and .user.login != $author))
-              | group_by(.user.login) | map(last) | map(select(.state == "APPROVED")) | .[].user.login')
+              | group_by(.user.login) | map(last) | map(select(.state == "APPROVED" and .submitted_at > $since)) | .[].user.login')
           for user in $approvers; do
             permission=$(gh api "repos/$REPO/collaborators/$user/permission" --jq .permission)
             case "$permission" in admin|maintain|write)
@@ -620,17 +713,20 @@ export function runInit(root: string, opts: InitOptions): InitStep[] {
   const steps: InitStep[] = [];
   let agentCmd = opts.command;
   let pinned: PinnedRuntime | undefined;
+  // git runs .git/hooks/pre-commit as the user, outside any sandbox, so it runs the pinned copy too.
+  // A .husky folder git doesn't run hooks from is left over: the hook goes elsewhere and is pinned.
+  const husky = huskyInUse(root);
   // Pinned before anything is written, so a copy that can't be made leaves the repository as it was.
-  if (!agentCmd && (opts.claude || opts.cursor || opts.codex)) {
+  if (!agentCmd && (opts.claude || opts.cursor || opts.codex || (opts.gitHook && !husky))) {
     pinned = pinRuntime(opts.packageRoot, root);
     agentCmd = nodeCommand(pinned.cli);
   }
   writeConfig(root, steps);
-  if (pinned) steps.push({ what: 'goalposts for hooks', path: pinned.dir, status: pinned.created ? 'created' : 'unchanged', note: 'a private copy the agent hooks run, outside the repository' });
+  if (pinned) steps.push({ what: 'goalposts for hooks', path: pinned.dir, status: pinned.created ? 'created' : 'unchanged', note: 'a private copy the hooks run, outside the repository' });
   if (opts.claude) installClaude(root, agentCmd!, steps);
   if (opts.cursor) installCursor(root, agentCmd!, steps);
   if (opts.codex) installCodex(root, agentCmd!, steps);
-  if (opts.gitHook) installGitHook(root, opts.command ?? detectCommand(root), steps);
+  if (opts.gitHook) installGitHook(root, husky ? (opts.command ?? detectCommand(root)) : agentCmd!, husky, steps);
   if (opts.githubAction) installAction(root, steps);
   if (opts.agentsMd) installAgentsMd(root, steps);
   return steps;

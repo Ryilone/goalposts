@@ -1,5 +1,5 @@
 import type { FileChange } from '../types.js';
-import type { Draft } from './types.js';
+import { maxOf, minOf, type Draft } from './types.js';
 
 /**
  * Settings read from build scripts (Gradle, sbt), compared across every build script in the change
@@ -92,7 +92,7 @@ export function compareFacts(sides: Side[]): Draft[] {
   }
 
   // Limits
-  const worst = (l: Limit[], dir: Limit['dir']) => (dir === 'min' ? Math.min(...l.map((x) => x.value)) : Math.max(...l.map((x) => x.value)));
+  const worst = (l: Limit[], dir: Limit['dir']) => (dir === 'min' ? minOf(l.map((x) => x.value)) : maxOf(l.map((x) => x.value)));
   const weaker = (a: number, b: number, dir: Limit['dir']) => (dir === 'min' ? a < b : a > b);
   const keys = new Set([...all((s) => s.before?.limits), ...all((s) => s.after?.limits)].map((x) => x.key));
   for (const key of keys) {

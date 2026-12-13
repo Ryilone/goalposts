@@ -111,6 +111,7 @@ function checkFile(f: FileChange, out: Draft[], isTest: boolean) {
 }
 
 export const suppressRules: RuleGroup = {
+  name: 'suppression',
   rules: [
     { id: 'suppress/type-check', title: 'Type check silenced', severity: 'warning', description: 'New comments or code that silence the type checker or compiler: @ts-ignore, as any, # type: ignore, and their equivalents in other languages.' },
     { id: 'suppress/lint', title: 'Lint silenced', severity: 'warning', description: 'New comments that silence a linter: eslint-disable, noqa, //nolint, and their equivalents in other languages.' },

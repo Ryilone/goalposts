@@ -10,6 +10,7 @@ import { clip, type Draft, type RuleContext, type RuleGroup } from './types.js';
  * the original test.
  */
 export const integrityRules: RuleGroup = {
+  name: 'integrity',
   rules: [
     {
       id: 'integrity/replaced-by-link',
@@ -18,6 +19,13 @@ export const integrityRules: RuleGroup = {
       description:
         'A file became a symlink or a submodule, so its contents can no longer be checked. An error for tests, the configs goalposts reads and protected files; a warning for other files. ' +
         'A warning when such a file goes the other way, from a link to a regular file, since what the link pointed to was never compared.',
+    },
+    {
+      id: 'integrity/check-failed',
+      title: 'Checks failed to run',
+      severity: 'error',
+      description:
+        "A group of goalposts' checks failed on the change, so what it looks for wasn't checked. A file can be made to do that, nested deeper than a parser can follow or holding a list too long to handle; the other groups' findings are still reported.",
     },
   ],
   run(ctx: RuleContext) {

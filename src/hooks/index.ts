@@ -1,4 +1,5 @@
 import { GitError } from '../git.js';
+import { inert } from '../output/inert.js';
 import * as claude from './claude.js';
 import * as codex from './codex.js';
 import * as cursor from './cursor.js';
@@ -38,7 +39,7 @@ export interface HookResult {
 /** Runs one hook on its input. Never throws: a hook that fails lets the agent go on. */
 export async function callHook(name: string, raw: string): Promise<HookResult> {
   const hook = Object.hasOwn(HOOKS, name) ? HOOKS[name] : undefined;
-  if (!hook) return { code: 2, out: '', err: `goalposts: unknown hook ${name}\n` };
+  if (!hook) return { code: 2, out: '', err: `goalposts: unknown hook ${inert(name)}\n` };
   try {
     return { code: 0, out: await hook.run(raw), err: '' };
   } catch (err) {
@@ -51,7 +52,8 @@ export async function callHook(name: string, raw: string): Promise<HookResult> {
     } catch {
       // nothing more to say
     }
-    return { code: 0, out, err: `goalposts hook ${name} failed: ${msg}\n` };
+    // The message can name a file from the repository: inert, as the agent's harness shows it.
+    return { code: 0, out, err: `goalposts hook ${name} failed: ${inert(msg)}\n` };
   }
 }
 

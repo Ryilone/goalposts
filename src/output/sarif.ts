@@ -3,6 +3,13 @@ import type { Report } from '../types.js';
 
 const LEVEL = { error: 'error', warning: 'warning', info: 'note' } as const;
 
+/**
+ * Valid Unicode for the upload: a byte of a name that isn't UTF-8 (a lone surrogate, see
+ * decodeLossless) becomes U+FFFD, in the file's location and in every message that names it. With
+ * u, the range matches only lone surrogates, never half of a pair.
+ */
+const wellFormed = (_key: string, v: unknown) => (typeof v === 'string' ? v.replace(/[\ud800-\udfff]/gu, '\ufffd') : v);
+
 export function formatSarif(r: Report): string {
   const used = new Set(r.findings.map((f) => f.rule));
   const rules = ALL_RULES.filter((x) => used.has(x.id));
@@ -47,5 +54,5 @@ export function formatSarif(r: Report): string {
       },
     ],
   };
-  return JSON.stringify(sarif, null, 2);
+  return JSON.stringify(sarif, wellFormed, 2);
 }

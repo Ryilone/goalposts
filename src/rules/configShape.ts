@@ -1,8 +1,7 @@
 import ts from 'typescript';
 import { parse as parseJsonc } from 'jsonc-parser';
-import YAML from 'yaml';
 import { parseSource } from '../testModel.js';
-import { stripBom } from './types.js';
+import { parseYaml, stripBom } from './types.js';
 
 export type Leaf = string | number | boolean | null;
 
@@ -59,20 +58,20 @@ export function shapeFromObject(obj: unknown, shape: Shape = emptyShape(true), p
 }
 
 export function shapeFromJson(text: string): Shape {
-  const errors: unknown[] = [];
-  const obj = parseJsonc(stripBom(text), errors as never, { allowTrailingComma: true });
-  if (errors.length || obj === undefined) return emptyShape(false);
   try {
+    const errors: unknown[] = [];
+    const obj = parseJsonc(stripBom(text), errors as never, { allowTrailingComma: true });
+    if (errors.length || obj === undefined) return emptyShape(false);
     return shapeFromObject(obj);
   } catch {
-    // Nested deeper than the stack allows.
+    // Nested deeper than the stack allows, for the parser or the walk.
     return emptyShape(false);
   }
 }
 
 export function shapeFromYaml(text: string): Shape {
   try {
-    return shapeFromObject(YAML.parse(stripBom(text)));
+    return shapeFromObject(parseYaml(stripBom(text)));
   } catch {
     return emptyShape(false);
   }

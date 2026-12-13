@@ -1,5 +1,4 @@
-import YAML from 'yaml';
-import { CHECK_WORDS, clip, nowLink, renameViews, stripBom, unreadableDraft, type Draft, type RuleContext, type RuleGroup } from './types.js';
+import { CHECK_WORDS, clip, type Draft, nowLink, parseYaml, renameViews, type RuleContext, type RuleGroup, stripBom, unreadableDraft } from './types.js';
 import type { FileChange } from '../types.js';
 
 interface Step {
@@ -44,7 +43,7 @@ function parseWorkflow(text: string | null): Workflow | null {
   if (text === null) return null;
   let doc: unknown;
   try {
-    doc = YAML.parse(stripBom(text));
+    doc = parseYaml(stripBom(text));
   } catch {
     return null;
   }
@@ -135,7 +134,7 @@ function checkWorkflow(f: FileChange, out: Draft[], movedTo?: string) {
   if (f.status === 'deleted') {
     const checkJobs = [...before.jobs.values()].filter(jobIsCheck);
     const what = movedTo ? `Moved workflow ${f.path} to ${movedTo}, where GitHub doesn't run it. It ran` : `Deleted workflow ${f.path}, which ran`;
-    if (checkJobs.length) out.push({ rule: 'config/ci-weakened', file: f.path, side: 'old', line: 1, message: `${what} ${checkJobs.map((j) => j.name).join(', ')}.`, hint: 'Restore the workflow.', key: 'deleted' });
+    if (checkJobs.length) out.push({ rule: 'config/ci-weakened', file: f.path, side: 'old', line: 1, message: `${what} ${checkJobs.map((j) => j.name).join(', ')}.`, hint: 'Restore the workflow.', key: 'deleted', wholeFile: true });
     return;
   }
   if (!after) return;
@@ -225,6 +224,7 @@ function checkWorkflow(f: FileChange, out: Draft[], movedTo?: string) {
 }
 
 export const ciRules: RuleGroup = {
+  name: 'CI',
   rules: [{ id: 'config/ci-weakened', title: 'CI weakened', severity: 'error', description: 'A CI job or check step was removed, disabled, or set to ignore failures.' }],
   run(ctx: RuleContext) {
     const out: Draft[] = [];

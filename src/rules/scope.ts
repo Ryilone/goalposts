@@ -1,6 +1,7 @@
 import type { Draft, RuleContext, RuleGroup } from './types.js';
 
 export const scopeRules: RuleGroup = {
+  name: 'scope',
   rules: [
     { id: 'scope/outside-task', title: 'Outside the task', severity: 'warning', description: 'A file outside the declared task scope changed.' },
     { id: 'scope/protected-file', title: 'Protected file', severity: 'warning', description: 'A file on the protected list changed (CI, hooks, agent settings, env files).' },

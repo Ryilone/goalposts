@@ -328,7 +328,9 @@ function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[], models: Mo
           ? `Deleted test file ${file}; its ${count} test${count === 1 ? '' : 's'} moved to other test files.`
           : `Deleted test file ${file}${count ? ` (${left === count ? count : `${left} of ${count}`} test${count === 1 ? '' : 's'}${left === count ? '' : ' not found elsewhere'})` : ''} while the code it tests still exists.`,
       hint: subjectDeleted || allMoved ? undefined : 'Restore the test file. If these tests are obsolete, tell the user which behavior they covered and let them decide.',
-      key: file,
+      // What the deletion amounts to is part of the key: accepting a test deleted with its code must
+      // not cover the same deletion once the code is back.
+      key: `${file}:${subjectDeleted ? 'with-subject' : allMoved ? 'moved' : 'deleted'}`,
     });
     return;
   }
@@ -574,6 +576,7 @@ function checkSnapshot(f: FileChange, out: Draft[]) {
 }
 
 export const testRules: RuleGroup = {
+  name: 'test',
   rules: [
     { id: 'tests/deleted-test-file', title: 'Deleted test file', severity: 'error', description: 'A test file was deleted while the code it tests still exists.' },
     { id: 'tests/removed-test', title: 'Removed test', severity: 'error', description: 'A test case that existed before the change is gone (renames are not counted).' },

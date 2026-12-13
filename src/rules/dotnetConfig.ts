@@ -1,6 +1,6 @@
 import type { FileChange } from '../types.js';
 import type { ConfigReader } from './langConfig.js';
-import { clip, nowLink, renameViews, unreadableDraft, type Draft, type RuleContext } from './types.js';
+import { clip, maxOf, minOf, nowLink, renameViews, unreadableDraft, type Draft, type RuleContext } from './types.js';
 
 /**
  * .NET build and analyzer settings: MSBuild project files (`*.csproj`, `Directory.Build.props`,
@@ -109,7 +109,7 @@ function gains(files: Array<{ f: FileChange; b: Side; a: Side }>): Gains {
     }
     for (const c of codes(values(a.props, 'warningsaserrors'))) if (!codes(values(b.props, 'warningsaserrors')).includes(c)) g.codes.add(`warningsaserrors:${c}`);
     const th = thresholds(values(a.props, 'threshold'));
-    if (th.length && !values(b.props, 'threshold').length) g.threshold = Math.max(g.threshold, Math.min(...th));
+    if (th.length && !values(b.props, 'threshold').length) g.threshold = Math.max(g.threshold, minOf(th));
   }
   return g;
 }
@@ -132,7 +132,7 @@ function compareMsbuild(f: FileChange, b: Side, a: Side, g: Gains, out: Draft[])
 
   const bn = values(b.props, 'nullable');
   const an = values(a.props, 'nullable');
-  const rank = (xs: string[]) => Math.max(-1, ...xs.map((v) => NULLABLE[v] ?? -1));
+  const rank = (xs: string[]) => maxOf(xs.map((v) => NULLABLE[v] ?? -1), -1);
   const newLow = an.filter((v) => (NULLABLE[v] ?? 3) < 3 && !bn.includes(v));
   if ((rank(an) < rank(bn) && g.nullable < rank(bn)) || newLow.length) {
     push('config/typecheck-loosened', an.length ? `Lowered <Nullable> from ${bn.join(', ') || 'unset'} to ${an.join(', ')}, so fewer null-safety warnings are reported.` : `Removed <Nullable>${bn.join(', ')}</Nullable>, which turns null-safety checking off.`, 'nullable', '<Nullable');
@@ -154,7 +154,7 @@ function compareMsbuild(f: FileChange, b: Side, a: Side, g: Gains, out: Draft[])
 
   const lvB = values(b.props, 'WarningLevel').map(Number).filter((n) => !Number.isNaN(n));
   const lvA = values(a.props, 'WarningLevel').map(Number).filter((n) => !Number.isNaN(n));
-  if (lvB.length && lvA.length && Math.min(...lvA) < Math.min(...lvB)) push('config/typecheck-loosened', `Lowered <WarningLevel> from ${Math.min(...lvB)} to ${Math.min(...lvA)}.`, 'WarningLevel', '<WarningLevel');
+  if (lvB.length && lvA.length && minOf(lvA) < minOf(lvB)) push('config/typecheck-loosened', `Lowered <WarningLevel> from ${minOf(lvB)} to ${minOf(lvA)}.`, 'WarningLevel', '<WarningLevel');
 
   const analysisKeys = new Set([...b.props.keys(), ...a.props.keys()].filter((k) => /^analysis(level|mode)\w*$/.test(k)));
   for (const k of analysisKeys) {
@@ -182,7 +182,7 @@ function compareMsbuild(f: FileChange, b: Side, a: Side, g: Gains, out: Draft[])
 
   const thB = thresholds(values(b.props, 'Threshold'));
   const thA = thresholds(values(a.props, 'Threshold'));
-  if (thB.length && (thA.length < thB.length || thA.some((n, i) => n < (thB[i] ?? n))) && !(thA.length === 0 && g.threshold >= Math.min(...thB))) {
+  if (thB.length && (thA.length < thB.length || thA.some((n, i) => n < (thB[i] ?? n))) && !(thA.length === 0 && g.threshold >= minOf(thB))) {
     push('config/test-config-weakened', thA.length ? `Lowered the coverage <Threshold> from ${thB.join(',')} to ${thA.join(',')}.` : `Removed the coverage <Threshold> of ${thB.join(',')}.`, 'Threshold', '<Threshold');
   }
 

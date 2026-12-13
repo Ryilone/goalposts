@@ -1,5 +1,6 @@
-import { GitError, headCommit, mergeBase, mergeBases, mergeOnto, mergeTree, resolveCommit, resolveTree, SESSION_SNAPSHOT, shortId, snapshotWorktree, stagedTree } from './git.js';
+import { GitError, headCommit, mergeBase, mergeBases, mergeOnto, mergeTree, resolveCommit, resolveTree, shortId, snapshotWorktree, stagedTree } from './git.js';
 import { buildChangeSet } from './changeset.js';
+import { pinPolicy, sessionSnapshot } from './hooks/session.js';
 import { latestSession, loadSession, type Session } from './store.js';
 import type { ChangeSet } from './types.js';
 
@@ -15,19 +16,27 @@ export interface Resolved {
   cs: ChangeSet;
   mode: 'worktree' | 'staged' | 'range' | 'session';
   session?: Session;
+  /** For the user, about how the change was checked. */
+  notes?: string[];
 }
 
 export class SelectionError extends Error {}
 
 export function resolveSelection(root: string, sel: Selection): Resolved {
   if (sel.session) {
-    const session = typeof sel.session === 'string' ? loadSession(root, sel.session) : latestSession(root);
-    if (!session) throw new SelectionError(typeof sel.session === 'string' ? `no recorded session ${sel.session}` : 'no recorded agent session yet (install the agent hooks with `goalposts init --claude`, `--cursor` or `--codex`)');
-    const head = snapshotWorktree(root, SESSION_SNAPSHOT);
+    const found = typeof sel.session === 'string' ? loadSession(root, sel.session) : latestSession(root);
+    if (!found) throw new SelectionError(typeof sel.session === 'string' ? `no recorded session ${sel.session}` : 'no recorded agent session yet (install the agent hooks with `goalposts init --claude`, `--cursor` or `--codex`)');
+    // A record from before policy pins is checked with the last commit's rules, never those in the
+    // start's snapshot. Not kept: this run doesn't know the folder Cursor opened, whose hooks file
+    // the session's next hook pins with the rest (pinLater).
+    const session = found.policyTree ? found : { ...found, policyTree: pinPolicy(root, resolveTree(root, 'HEAD')) };
+    const notes = found.policyTree ? [] : ['this session started under an older goalposts, which kept no copy of its rules, so they are read from the last commit. Rules committed during the session count.'];
+    const head = sessionSnapshot(root, session.policyTree, session.baseTree);
     return {
       mode: 'session',
       session,
-      cs: buildChangeSet({ root, baseTree: session.baseTree, headTree: head, baseLabel: `session start (${session.startedAt.slice(0, 16).replace('T', ' ')})`, headLabel: 'working tree' }),
+      notes,
+      cs: buildChangeSet({ root, baseTree: session.baseTree, headTree: head, policyTree: session.policyTree ?? resolveTree(root, 'HEAD'), baseLabel: `session start (${session.startedAt.slice(0, 16).replace('T', ' ')})`, headLabel: 'working tree' }),
     };
   }
   const labelFor = (rev: string) => {

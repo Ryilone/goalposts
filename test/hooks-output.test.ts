@@ -66,8 +66,8 @@ describe('Claude Code hooks', () => {
     r.write({ 'a.test.ts': SKIPPED });
     expect(JSON.parse(await stop(input())).decision).toBe('block');
 
-    const id = loadLastReport(r.root)!.findings[0]!.id;
-    addAccepted(r.root, [{ id, reason: 'the agent says it is fine', at: new Date().toISOString(), rule: 'tests/skipped-test', file: 'a.test.ts' }], false);
+    const { id, digest } = loadLastReport(r.root)!.findings[0]!;
+    addAccepted(r.root, [{ id, digest, reason: 'the agent says it is fine', at: new Date().toISOString() }], false);
     const out = JSON.parse(await stop(input()));
     expect(out.decision).toBeUndefined();
     expect(out.systemMessage).toContain('accepted during this session');
@@ -146,6 +146,26 @@ describe('output', () => {
 
   it('writes a markdown summary', async () => {
     expect(formatMarkdown(await failing())).toContain('tests/skipped-test');
+  });
+
+  it('keeps the short finding ids in version 1 JSON alongside the full digests', async () => {
+    const report = await failing();
+    const finding = report.findings[0]!;
+    expect(report.version).toBe(1);
+    expect(report.reviewMap[0]?.findingIds).toEqual([finding.id]);
+    expect(report.reviewMap[0]?.findings).toEqual([finding.digest]);
+    expect(formatHtml(report)).toContain(`href="#finding-${finding.digest}"`);
+  });
+
+  it('links a hunk to its finding in a saved 0.2.0 report', async () => {
+    const report = await failing();
+    // A report from 0.2.0 has only short ids in its review map and no digest on a finding.
+    const { digest, ...finding } = report.findings[0]!;
+    const { findings, ...hunk } = report.reviewMap[0]!;
+    const old = { ...report, findings: [finding], reviewMap: [{ ...hunk, findingIds: [finding.id] }] };
+    const html = formatHtml(old);
+    expect(html).toContain(`id="finding-${finding.id}"`);
+    expect(html).toContain(`href="#finding-${finding.id}"`);
   });
 
   it('escapes code and names in the HTML report', async () => {

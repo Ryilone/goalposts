@@ -1,11 +1,10 @@
-import YAML from 'yaml';
 import { backtick, importStars, templated } from '../lang/jvm.js';
 import { matching, quoted, raw, readSource, sliceEx, type Ex, type Lit, type Stmt, type Syntax } from '../lang/source.js';
 import type { FileChange } from '../types.js';
 import { compareFacts, noFacts, type Facts, type Side } from './buildFacts.js';
 import type { ConfigReader } from './langConfig.js';
 import { BUILD_FIXTURE } from './mavenConfig.js';
-import { clip, nowLink, renameViews, stripBom, unreadableDraft, type Draft, type RuleContext } from './types.js';
+import { clip, type Draft, nowLink, parseYaml as readYaml, renameViews, type RuleContext, stripBom, unreadableDraft } from './types.js';
 
 /**
  * Gradle build scripts (Groovy and Kotlin), read as text: tests or check tasks turned off or no
@@ -263,7 +262,7 @@ const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.i
 function parseYaml(text: string | null): Obj | null | 'broken' {
   if (text === null) return null;
   try {
-    const v = YAML.parse(stripBom(text)) as unknown;
+    const v = readYaml(stripBom(text)) as unknown;
     return v === null || v === undefined ? {} : isObj(v) ? v : 'broken';
   } catch {
     return 'broken';

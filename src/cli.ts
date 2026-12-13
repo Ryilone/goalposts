@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import pc from 'picocolors';
+import { AcceptError, findToAccept } from './accept.js';
 import { ALL_RULES, runChecks } from './engine.js';
 import { GitError, repoRoot } from './git.js';
 import { runHook } from './hooks/index.js';
@@ -18,6 +19,7 @@ import { resolveSelection, SelectionError } from './selection.js';
 import { addAccepted, appendHistory, isReadOnlyError, loadAccepted, loadLastReport, loadTask, readHistory, saveLastReport, saveTask, UnsafePathError, writeOutput, writeUserFile } from './store.js';
 import { SEVERITY_RANK, type FileChange, type Report } from './types.js';
 import { VERSION } from './version.js';
+import { inert } from './output/inert.js';
 
 const HELP = `${pc.bold('goalposts')} ${VERSION}
 Catches coding agents that make checks pass by weakening the checks.
@@ -53,8 +55,9 @@ ${pc.bold('Options')}
   -C, --cwd <dir>      Run as if started in this directory
 `;
 
+/** An error message often names a file from the repository: made inert before it reaches the terminal. */
 function fail(msg: string, code = 2): never {
-  process.stderr.write(`${pc.red('goalposts:')} ${msg}\n`);
+  process.stderr.write(`${pc.red('goalposts:')} ${inert(msg)}\n`);
   process.exit(code);
 }
 
@@ -145,7 +148,7 @@ async function checkReport(v: Parsed['values'], root: string): Promise<{ report:
     online: v.online as boolean | undefined,
     accepted: loadAccepted(root, resolved.cs.readPolicy),
   });
-  for (const p of configProblems) process.stderr.write(`${pc.yellow('goalposts:')} ${p}\n`);
+  for (const p of [...(resolved.notes ?? []), ...configProblems]) process.stderr.write(`${pc.yellow('goalposts:')} ${inert(p)}\n`);
   return { report, blockOn: config.blockOn, mode: resolved.mode, session: resolved.session?.id, files: resolved.cs.files };
 }
 
@@ -169,7 +172,7 @@ async function cmdCheck(v: Parsed['values']) {
   else if (format === 'pretty') process.stdout.write(`${formatPretty(report, { verbose: v.verbose as boolean })}\n`);
   else fail(`unknown format ${format}`);
   if (v['sarif-file']) writeUserFile(root, v['sarif-file'] as string, `${formatSarif(report)}\n`);
-  if (v['summary-file']) writeFileSync(path.resolve(v['summary-file'] as string), `${formatMarkdown(report)}\n`, { flag: 'a' });
+  if (v['summary-file']) writeUserFile(root, v['summary-file'] as string, `${formatMarkdown(report)}\n`, { append: true });
   process.exitCode = exitCodeFor(report, v['fail-on'] as string | undefined, blockOn);
 }
 
@@ -194,10 +197,11 @@ async function cmdReport(v: Parsed['values']) {
   if (out === null) {
     // The state folder is read-only here (a sandbox): a new temp folder, where nothing can have planted a link.
     out = path.join(mkdtempSync(path.join(os.tmpdir(), 'goalposts-report-')), 'report.html');
-    writeFileSync(out, html);
+    // wx: never a file or link put there since the folder was made.
+    writeFileSync(out, html, { flag: 'wx' });
   }
   process.stdout.write(`${summaryLine(report)} — ${report.verdict}\n`);
-  process.stdout.write(`Review map: ${out}\n`);
+  process.stdout.write(`Review map: ${inert(out)}\n`);
   if (!v['no-open'] && process.stdout.isTTY) openFile(out);
 }
 
@@ -216,7 +220,8 @@ async function cmdInit(v: Parsed['values']) {
   });
   for (const s of steps) {
     const status = s.status === 'created' ? pc.green('created ') : s.status === 'updated' ? pc.green('updated ') : s.status === 'skipped' ? pc.yellow('skipped ') : pc.dim('kept    ');
-    process.stdout.write(`  ${status} ${s.what.padEnd(20)} ${pc.cyan(s.path)}${s.note ? pc.dim(`  ${s.note}`) : ''}\n`);
+    // Paths and notes can come from the repository (core.hooksPath, a Husky hook's command).
+    process.stdout.write(`  ${status} ${s.what.padEnd(20)} ${pc.cyan(inert(s.path))}${s.note ? pc.dim(`  ${inert(s.note)}`) : ''}\n`);
   }
   if (!any && !all) process.stdout.write(pc.dim(`\nAlso available: --cursor, --codex, --git-hook, --github-action, --agents-md, or --all.\n`));
   process.stdout.write(`\nCommit ${pc.cyan('goalposts.config.json')} so agents can't change the rules in the same change they're checked on.\n`);
@@ -234,11 +239,11 @@ function cmdTask(v: Parsed['values'], positionals: string[]) {
   if (!description && !scope.length) {
     const t = loadTask(root);
     if (!t) process.stdout.write('No task declared. Set one with: goalposts task "Fix the date parser" --scope "src/date/**"\n');
-    else process.stdout.write(`${t.description}\nscope: ${t.scope.join(', ') || '(none)'}\nset ${t.at}\n`);
+    else process.stdout.write(`${inert(t.description)}\nscope: ${inert(t.scope.join(', ')) || '(none)'}\nset ${inert(t.at)}\n`);
     return;
   }
   saveTask(root, { description: description || '(no description)', scope, at: new Date().toISOString() });
-  process.stdout.write(`Task set${scope.length ? `; changes outside ${scope.join(', ')} will be flagged` : ''}.\n`);
+  process.stdout.write(`Task set${scope.length ? `; changes outside ${inert(scope.join(', '))} will be flagged` : ''}.\n`);
 }
 
 async function cmdAccept(v: Parsed['values'], ids: string[]) {
@@ -250,11 +255,20 @@ async function cmdAccept(v: Parsed['values'], ids: string[]) {
   if (!process.stdin.isTTY || !process.stdout.isTTY) fail('accept has to be run by a person in a terminal.');
   // Only the report goalposts saved outside the repository: what is shown here, and stored with the
   // accept, is what goalposts found, not text an agent wrote into a report of its own.
-  const last = loadLastReport(root);
-  const found = ids.map((id) => ({ id, f: last?.findings.find((x) => x.id === id) }));
+  let found: ReturnType<typeof findToAccept>;
+  try {
+    found = findToAccept(loadLastReport(root), ids);
+  } catch (e) {
+    if (e instanceof AcceptError) fail(e.message);
+    throw e;
+  }
   const missing = found.filter((x) => !x.f).map((x) => x.id);
-  if (missing.length && !v.force) fail(`not in the last check: ${missing.join(', ')}. Run \`goalposts check\` first, or pass --force.`);
-  for (const { id, f } of found) process.stdout.write(`  ${pc.dim(id)}  ${f ? `${f.rule}  ${f.file}${f.line ? `:${f.line}` : ''}\n        ${f.message}` : '(not in the last check)'}\n`);
+  if (missing.length && !v.force) fail(`not in the last check: ${missing.join(', ')}. Run \`goalposts check\` first, or pass --force with the finding's full digest.`);
+  // Without the finding, only its full digest says what is accepted: an id alone would cover any finding that shares it.
+  const partial = missing.filter((id) => !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id));
+  if (partial.length) fail(`--force needs the finding's full digest (40 characters, in \`goalposts check --format json\` or a report), not ${partial.join(', ')}.`);
+  // What the person is asked to accept: text from the change, made inert so it can't rewrite these lines.
+  for (const { id, f } of found) process.stdout.write(`  ${pc.dim(f?.id ?? id.slice(0, 8))}  ${f ? `${inert(f.rule)}  ${inert(f.file)}${f.line ? `:${f.line}` : ''}\n        ${inert(f.message)}` : '(not in the last check)'}\n`);
   if (!v.yes) {
     const rl = createInterface({ input: process.stdin, output: process.stdout });
     const answer = (await rl.question(`Accept ${ids.length === 1 ? 'this finding' : `these ${ids.length} findings`}? [y/N] `)).trim().toLowerCase();
@@ -265,7 +279,11 @@ async function cmdAccept(v: Parsed['values'], ids: string[]) {
     }
   }
   const at = new Date().toISOString();
-  addAccepted(root, found.map(({ id, f }) => ({ id, reason, at, rule: f?.rule, file: f?.file, message: f?.message })), Boolean(v.shared));
+  addAccepted(
+    root,
+    found.map(({ id, f }) => (f ? { id: f.id, ...(f.digest ? { digest: f.digest } : {}), reason, at, rule: f.rule, file: f.file, message: f.message } : { id: id.slice(0, 8), digest: id, reason, at })),
+    Boolean(v.shared),
+  );
   process.stdout.write(`Accepted ${ids.length} finding${ids.length === 1 ? '' : 's'}${v.shared ? ' on this machine and in goalposts.accepted.json (it counts in CI from the next change after it is committed)' : ' on this machine'}.\n`);
 }
 
@@ -291,7 +309,7 @@ function cmdHistory(v: Parsed['values']) {
   if (top.length) {
     process.stdout.write(`  ${pc.bold('Most common')}\n`);
     const w = Math.max(...top.map(([r]) => r.length));
-    for (const [r, n] of top) process.stdout.write(`    ${r.padEnd(w)}  ${n}\n`);
+    for (const [r, n] of top) process.stdout.write(`    ${inert(r.padEnd(w))}  ${n}\n`);
   }
 }
 

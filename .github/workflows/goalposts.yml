@@ -92,11 +92,21 @@ jobs:
             fail) ;;
             *) echo "::error title=goalposts::goalposts did not produce a result."; exit 1;;
           esac
-          # Each reviewer's latest review on this exact commit.
+          # Only reviews given since the base branch last changed: one from before approved the
+          # comparison with another base, whose findings can be far fewer. GitHub lists the change
+          # (base_ref_changed) among the issue events, not in the timeline. Each one's time is checked
+          # in the query (gh prints a missing one as an empty line): a real time, or "invalid".
+          if ! changed=$(gh api "repos/$REPO/issues/$PR/events" --paginate --jq '.[] | select(.event == "base_ref_changed") | .created_at | if type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$") and ((try (fromdateiso8601 | todateiso8601) catch "") == .) then . else "invalid" end') \
+            || printf '%s\n' "$changed" | grep -qvE '^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?$'; then
+            echo "::error title=goalposts::Could not read when this pull request's base branch last changed; re-run this check."
+            exit 1
+          fi
+          since=$(printf '%s\n' "$changed" | sort | tail -n 1)
+          # Each reviewer's latest review on this exact commit, given since then.
           approvers=$(gh api "repos/$REPO/pulls/$PR/reviews" --paginate --jq '.[]' | jq -rs \
-            --arg sha "$HEAD_SHA" --arg author "$AUTHOR" '
+            --arg sha "$HEAD_SHA" --arg author "$AUTHOR" --arg since "$since" '
               map(select(.commit_id == $sha and .user.type == "User" and .user.login != $author))
-              | group_by(.user.login) | map(last) | map(select(.state == "APPROVED")) | .[].user.login')
+              | group_by(.user.login) | map(last) | map(select(.state == "APPROVED" and .submitted_at > $since)) | .[].user.login')
           for user in $approvers; do
             permission=$(gh api "repos/$REPO/collaborators/$user/permission" --jq .permission)
             case "$permission" in admin|maintain|write)

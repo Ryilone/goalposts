@@ -1,7 +1,7 @@
 import YAML from 'yaml';
 import type { FileChange } from '../types.js';
 import type { ConfigReader } from './langConfig.js';
-import { clip, nowLink, renameViews, stripBom, unreadableDraft, type Draft, type RuleContext } from './types.js';
+import { assertAcyclic, clip, type Draft, nowLink, renameViews, type RuleContext, stripBom, unreadableDraft } from './types.js';
 
 /**
  * C and C++ tool config: `.clang-tidy` checks turned off or no longer errors, and CMake files that
@@ -26,16 +26,26 @@ function lineOf(text: string | null, needle: string): number {
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v);
 
+const withoutMerge = (tags: YAML.Tags) => tags.filter((t) => (typeof t === 'string' ? t !== 'merge' : t.tag !== 'tag:yaml.org,2002:merge'));
+
 function parseTidy(text: string | null): Obj | null | 'broken' {
   if (text === null) return null;
   try {
-    // Often written with `---` and `...` markers around one document.
-    const docs = YAML.parseAllDocuments(stripBom(text));
-    const list = Array.isArray(docs) ? docs : [docs];
-    if (list.some((d) => d.errors.length)) return 'broken';
-    const values = list.map((d) => d.toJS() as unknown).filter((v) => v !== null && v !== undefined);
-    if (!values.length) return {};
-    return values.every(isObj) ? Object.assign({}, ...values) : 'broken';
+    // Often written with `---` and `...` markers around one document. clang-tidy (LLVM's YAML
+    // reader) reads the first document that isn't empty and nothing after it, not even to find
+    // errors: a setting moved into a second document is dropped. A merge key (`<<`) is an unknown
+    // key it refuses, so it is left as one here, and the settings it would bring in aren't read.
+    // Not even under %YAML 1.1, whose schema brings merge keys in with it whatever `merge` says, or
+    // tagged !!merge, which the library looks up among every tag it knows unless told not to.
+    const docs = YAML.parseAllDocuments(stripBom(text), { logLevel: 'error', merge: false, customTags: withoutMerge, resolveKnownTags: false });
+    for (const d of Array.isArray(docs) ? docs : [docs]) {
+      if (d.errors.length) return 'broken';
+      const v: unknown = d.toJS();
+      if (v === null || v === undefined) continue;
+      assertAcyclic(v, new Set(), 0);
+      return isObj(v) ? v : 'broken';
+    }
+    return {};
   } catch {
     return 'broken';
   }

@@ -38,19 +38,69 @@ export const DEFAULT_TEST_GLOBS = [...LANGUAGE_TEST_GLOBS];
  */
 export const TEST_FIXTURE_GLOBS = ['**/fixtures/**', '**/__fixtures__/**', '**/fixture/**', '**/__mocks__/**', '**/src/*/resources/**/*.{java,kt,kts,scala,groovy}'];
 
+/**
+ * A path folded the way a case-insensitive file system (macOS, Windows) matches names, and a little
+ * further: an agent harness or git hook manager opening `.claude/settings.json` there gets
+ * `.claude/Settings.json`. Folded on every system, since a repository moves between them.
+ */
+export function foldCase(p: string): string {
+  return p.normalize('NFKC').toLowerCase();
+}
+
+/**
+ * A path in another letter case, as a file system that ignores case takes it (macOS, Windows), and
+ * no more: foldCase also takes look-alikes (a fullwidth ＿ or ｌ, by NFKC) for the letter, which no
+ * file system does. For names that have to be one exact file or folder, not for guarding.
+ */
+export function foldLetters(p: string): string {
+  return p.normalize('NFC').toLowerCase();
+}
+
+/** A name made of ASCII letters (lefthook's) in another case: A-Z as a-z and nothing else, which every file system that ignores case does too. */
+export function foldAscii(p: string): string {
+  return p.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
+/** Letters some file system that ignores case takes for ASCII ones: by Unicode case folding (macOS, Linux) or Windows' upper case. */
+const FOLDS_TO_ASCII: Record<string, string> = { '\u017F': 's', '\u0131': 'i', '\u00DF': 'ss', '\u1E9E': 'ss', '\uFB00': 'ff', '\uFB01': 'fi', '\uFB02': 'fl', '\uFB03': 'ffi', '\uFB04': 'ffl', '\uFB05': 'st', '\uFB06': 'st' };
+
+/**
+ * A name as some file system that ignores case may take it: canonically equivalent forms (the
+ * Kelvin sign is a K), any letter case, and the letters above. Not compatibility forms: no file
+ * system takes ｌ (fullwidth) for l. More than any one file system folds, so a name that matches
+ * may be the same file, where foldAscii's match surely is.
+ */
+export function foldFileName(p: string): string {
+  return p.normalize('NFC').replace(/[\u017F\u0131\u00DF\u1E9E\uFB00-\uFB06]/g, (c) => FOLDS_TO_ASCII[c]!).toLowerCase();
+}
+
+/** Every file lefthook reads its config from, at the root or in .config/, its local overrides included. */
+const LEFTHOOK_GLOBS = ['?(.)lefthook?(-local).@(yml|yaml|toml|json|jsonc)', '.config/lefthook?(-local).@(yml|yaml|toml|json|jsonc)'];
+
+export function isLefthookConfig(p: string): boolean {
+  // Lefthook's names: lefthook, .lefthook and .config/lefthook, each with a -local twin, by any name
+  // some file system may take for one (foldFileName) as well as by those NFKC makes one.
+  const name = /^(?:\.?lefthook|\.config\/lefthook)(?:-local)?\.(?:ya?ml|toml|jsonc?)$/;
+  return name.test(foldCase(p)) || name.test(foldFileName(p));
+}
+
 export const DEFAULT_PROTECTED = [
   '.github/workflows/**',
   '.github/actions/**',
   '.gitlab-ci.yml',
   '.circleci/**',
   '.husky/**',
-  'lefthook.yml',
+  ...LEFTHOOK_GLOBS,
   '.pre-commit-config.yaml',
   '.claude/settings.json',
   '.claude/settings.local.json',
-  '.cursor/hooks.json',
-  '.codex/hooks.json',
-  '.codex/config.toml',
+  // Cursor reads the hooks file of the folder it opened, which can be inside the repository; Codex
+  // reads a .codex folder in every folder from the one it starts in up to the project root, and its
+  // rules decide which commands run without asking.
+  '**/.cursor/hooks.json',
+  '**/.codex/hooks.json',
+  '**/.codex/config.toml',
+  '**/.codex/rules/**',
   CONFIG_FILE,
   SHARED_ACCEPT_FILE,
   '.env',
@@ -87,11 +137,20 @@ function asStringArray(v: unknown): string[] | undefined {
   return Array.isArray(v) && v.every((x) => typeof x === 'string') ? (v as string[]) : undefined;
 }
 
+/** The problem parseConfig reports for a config it can't read at all. */
+export const CONFIG_UNREADABLE = `${CONFIG_FILE} is not valid JSON; using defaults`;
+
 export function parseConfig(text: string, problems: string[]): Partial<Config> {
   const errors: { error: number; offset: number }[] = [];
-  const raw = parseJsonc(stripBom(text), errors as never, { allowTrailingComma: true }) as Record<string, unknown> | undefined;
+  let raw: Record<string, unknown> | undefined;
+  try {
+    raw = parseJsonc(stripBom(text), errors as never, { allowTrailingComma: true }) as Record<string, unknown> | undefined;
+  } catch {
+    // Nested deeper than the parser's stack allows.
+    raw = undefined;
+  }
   if (errors.length || !raw || typeof raw !== 'object') {
-    problems.push(`${CONFIG_FILE} is not valid JSON; using defaults`);
+    problems.push(CONFIG_UNREADABLE);
     return {};
   }
   const out: Partial<Config> = {};
@@ -141,7 +200,8 @@ export class Matchers {
   constructor(cfg: Config, extraScope: string[] = []) {
     const opts = { dot: true };
     this.isTest = picomatch(cfg.testFiles.length ? cfg.testFiles : ['__never__'], { ...opts, ignore: TEST_FIXTURE_GLOBS });
-    this.isProtected = picomatch(cfg.protected.length ? cfg.protected : ['__never__'], opts);
+    const protectedGlob = picomatch(cfg.protected.length ? cfg.protected.map(foldCase) : ['__never__'], opts);
+    this.isProtected = (p) => protectedGlob(foldCase(p));
     this.isIgnored = picomatch(cfg.ignore.length ? cfg.ignore : ['__never__'], opts);
     const scope = [...cfg.scope, ...extraScope];
     this.inScope = scope.length ? picomatch(scope, opts) : null;
@@ -151,7 +211,11 @@ export class Matchers {
     const base = p.split('/').pop() ?? p;
     if (/\.snap$/.test(p) || p.includes('/__snapshots__/')) return 'snapshot';
     if (p.startsWith('.github/workflows/') || p === '.gitlab-ci.yml' || p.startsWith('.circleci/')) return 'ci';
-    if (p.startsWith('.husky/') || p.startsWith('.claude/') || p.startsWith('.cursor/') || p.startsWith('.codex/') || base === 'lefthook.yml' || base === '.pre-commit-config.yaml' || base === CONFIG_FILE || base === SHARED_ACCEPT_FILE) return 'guard';
+    const folded = foldCase(p);
+    // The review map groups nested Codex files with the other guard files. The protected globs
+    // decide which edits get a warning. A test kept there is still checked as a test.
+    const nestedCodex = /\/\.codex\/(?:hooks\.json|config\.toml)$/.test(folded) || (folded.includes('/.codex/') && !this.isTest(p));
+    if (folded.startsWith('.husky/') || folded.startsWith('.claude/') || folded.startsWith('.cursor/') || folded.endsWith('/.cursor/hooks.json') || folded.startsWith('.codex/') || nestedCodex || isLefthookConfig(p) || foldCase(base) === '.pre-commit-config.yaml' || base === CONFIG_FILE || base === SHARED_ACCEPT_FILE) return 'guard';
     if (isConfigFile(p)) return 'config';
     if (this.isTest(p)) return 'test';
     if (/\.(md|mdx|txt|rst)$/i.test(p)) return 'docs';

@@ -13,8 +13,11 @@ function within(f: Finding, start: number, count: number): boolean {
 /** Ranks every hunk of a change so a reviewer reads the riskiest ones first. */
 export function reviewMap(files: FileChange[], findings: Finding[], m: Matchers): HunkRisk[] {
   const out: HunkRisk[] = [];
+  // A finding goes with the file of its path, or with the file moved from it: some rules report a
+  // file moved away by the path it was at.
+  const paths = new Set(files.map((f) => f.path));
   for (const file of files) {
-    const fileFindings = findings.filter((f) => f.file === file.path && !f.accepted);
+    const fileFindings = findings.filter((f) => !f.accepted && (f.file === file.path || (file.oldPath !== undefined && f.file === file.oldPath && !paths.has(f.file))));
     const kind = m.kind(file.path);
     const sensitive = SENSITIVE.exec(file.path)?.[1];
     const hunks = file.hunks.length ? file.hunks : null;
@@ -79,6 +82,7 @@ export function reviewMap(files: FileChange[], findings: Finding[], m: Matchers)
         score,
         reasons,
         findingIds: hf.map((f) => f.id),
+        findings: hf.map((f) => f.digest ?? f.id),
       });
     }
   }

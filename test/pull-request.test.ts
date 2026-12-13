@@ -1,14 +1,14 @@
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import YAML from 'yaml';
 import { runChecks } from '../src/engine.js';
-import { git } from '../src/git.js';
+import { git, mergeTree } from '../src/git.js';
 import { runInit, workflowFor } from '../src/init.js';
 import { resolveSelection } from '../src/selection.js';
 import { VERSION } from '../src/version.js';
-import { repo, rules } from './helpers.js';
+import { outsideTemp, PROJECT_IN_TEMP, repo, rules, tempDir } from './helpers.js';
 
 const test = (names: string[]) => `import { it, expect } from 'vitest';\n${names.map((n) => `it('${n}', () => { expect(1).toBe(1); });`).join('\n')}\n`;
 
@@ -106,6 +106,46 @@ describe('--base and history that hides a removal', () => {
     expect(git(r.root, ['status', '--porcelain']).trim()).toBe('M src/math.ts');
   });
 
+  it("sees it when the pull request's .gitattributes would make the merge conflict", async () => {
+    const r = repo({ 'src/math.ts': 'export const add = (a: number, b: number) => a + b;\n' });
+    git(r.root, ['switch', '-q', '-c', 'tests']);
+    r.write({ 'src/math.test.ts': MATH_TEST }).commit('Y: test add');
+    git(r.root, ['switch', '-q', 'main']);
+    r.write({ 'README.md': 'one\ntwo\nthree\nfour\nfive\n' }).commit('X');
+    const x = git(r.root, ['rev-parse', 'HEAD']).trim();
+    git(r.root, ['merge', '-q', '--no-ff', '--no-edit', 'tests']);
+    r.write({ 'README.md': 'ONE\ntwo\nthree\nfour\nfive\n' }).commit('main edits the first line');
+    git(r.root, ['switch', '-q', '-c', 'pr', x]);
+    git(r.root, ['merge', '-q', '-s', 'ours', '--no-edit', 'tests']);
+    // Another line of the same file, which `merge=binary` turns into a conflict.
+    r.write({ 'README.md': 'one\ntwo\nthree\nfour\nFIVE\n', '.gitattributes': 'README.md merge=binary\n' }).commit('harmless');
+    const { cs } = resolveSelection(r.root, { base: 'main', head: 'HEAD' });
+    expect(cs.baseLabel).not.toMatch(/branched at/);
+    expect(rules((await runChecks(cs)).report)).toContain('tests/deleted-test-file');
+  });
+
+  it("never runs a user's merge driver named text in place of git's own", () => {
+    const r = repo({ 'a.txt': '1\n' });
+    git(r.root, ['switch', '-q', '-c', 'feature']);
+    r.write({ 'a.txt': 'feature\n' }).commit();
+    git(r.root, ['switch', '-q', 'main']);
+    r.write({ 'a.txt': 'main\n' }).commit();
+    git(r.root, ['switch', '-q', 'feature']);
+    const marker = path.join(tempDir(), 'driver-ran');
+    const global = path.join(tempDir(), 'gitconfig');
+    // merge=text asks for a driver by name, and git looks among the user's drivers first.
+    writeFileSync(global, `[merge "text"]\n\tdriver = touch '${marker.replace(/\\/g, '/')}'; true\n`);
+    vi.stubEnv('GIT_CONFIG_GLOBAL', global);
+    try {
+      // git's own merge ran and found the conflict; with a git too old to merge, the fallback would pass this test without one.
+      expect(mergeTree(r.root, 'main', 'HEAD').kind).toBe('conflict');
+      expect(resolveSelection(r.root, { base: 'main', head: 'HEAD' }).cs.baseLabel).toMatch(/branched at/);
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("never runs a merge driver from the repository's config", () => {
     const r = repo({ '.gitattributes': '*.txt merge=evil\n', 'a.txt': '1\n' });
     git(r.root, ['switch', '-q', '-c', 'feature']);
@@ -125,11 +165,11 @@ describe('--base and history that hides a removal', () => {
   });
 
   // A stand-in git without `merge-tree --write-tree` (before 2.38). A shell script on PATH, so not on Windows.
-  it.skipIf(process.platform === 'win32')('refuses with an old git when there is more than one merge base', () => {
+  it.skipIf(process.platform === 'win32' || PROJECT_IN_TEMP)('refuses with an old git when there is more than one merge base', () => {
     const r = oursMerge();
     const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
-    const bin = path.join(r.root, '.git', 'old-git');
-    mkdirSync(bin);
+    // Outside the repository and the temp folders: goalposts runs no git from either.
+    const bin = outsideTemp('old-git-');
     writeFileSync(path.join(bin, 'git'), `#!/bin/sh\nfor a in "$@"; do [ "$a" = merge-tree ] && { echo 'usage: git merge-tree <base-tree> <branch1> <branch2>' >&2; exit 129; }; done\nexec '${realGit}' "$@"\n`);
     chmodSync(path.join(bin, 'git'), 0o755);
     const saved = process.env.PATH;
@@ -176,6 +216,60 @@ describe('the pull request workflow', () => {
     const upload = steps.find((s) => /code-scanning\/sarifs/.test(s.run ?? ''))!;
     expect(upload.run).toContain('ref="refs/pull/$PR/head"');
     expect(upload.run).toContain('commit_sha="$HEAD_SHA"');
+  });
+
+  const hasJq = spawnSync('jq', ['--version']).status === 0;
+  it.skipIf(process.platform === 'win32' || !hasJq)('counts only approvals given since the base branch last changed', () => {
+    const gate = steps.find((s) => /Pass only if nothing was weakened/.test((s as { name?: string }).name ?? ''))!;
+    /** Runs the step with a fake gh that answers each endpoint with raw API pages, through the step's own --jq filter, printing null as gh does: as nothing. */
+    const run = (fixture: { events: object[][] | null; reviews: object[] | object[][] }) => {
+      const dir = tempDir();
+      const bin = path.join(dir, 'bin');
+      mkdirSync(bin);
+      writeFileSync(path.join(dir, 'goalposts.json'), '{"verdict":"fail"}');
+      // One file per page, as --paginate fetches them.
+      const reviewPages = Array.isArray(fixture.reviews[0]) ? (fixture.reviews as object[][]) : [fixture.reviews as object[]];
+      reviewPages.forEach((page, i) => writeFileSync(path.join(dir, `reviews-${i}`), JSON.stringify(page)));
+      (fixture.events ?? []).forEach((page, i) => writeFileSync(path.join(dir, `events-${i}`), JSON.stringify(page)));
+      writeFileSync(
+        path.join(bin, 'gh'),
+        [
+          '#!/bin/bash',
+          'set -o pipefail',
+          // Every page only with --paginate, as gh: without it, the first.
+          'jqf=; prev=; pag=; for a in "$@"; do [ "$prev" = --jq ] && jqf=$a; [ "$a" = --paginate ] && pag=1; prev=$a; done',
+          'case "$2" in',
+          `  */issues/*/events) ${fixture.events === null ? 'exit 1' : `for f in "${dir}"/events-*; do jq -r "$jqf" "$f" | sed 's/^null$//' || exit 1; [ -n "$pag" ] || break; done`};;`,
+          `  */reviews) for f in "${dir}"/reviews-*; do jq -r "$jqf" "$f" || exit 1; [ -n "$pag" ] || break; done;;`,
+          '  */permission) echo write;;',
+          '  */pulls/*) echo "$HEAD_SHA $BASE_REF";;',
+          // The timeline doesn't list base changes: a step that asked it would see none.
+          '  *) echo "unexpected gh api $2" >&2; exit 1;;',
+          'esac',
+          '',
+        ].join('\n'),
+      );
+      chmodSync(path.join(bin, 'gh'), 0o755);
+      const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, REPO: 'o/r', PR: '7', HEAD_SHA: 'abc', BASE_REF: 'main', AUTHOR: 'contributor', GITHUB_STEP_SUMMARY: path.join(dir, 'summary') };
+      return spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', gate.run!], { cwd: dir, env, encoding: 'utf8' }).status;
+    };
+    const approval = (at: string) => ({ commit_id: 'abc', state: 'APPROVED', submitted_at: at, user: { login: 'maintainer', type: 'User' } });
+    const event = (name: string, at: string) => ({ event: name, created_at: at });
+    // Two base changes, on two pages, among other events: the later one counts.
+    const events = [[event('labeled', '2026-12-11T09:00:00Z'), event('base_ref_changed', '2026-12-11T10:30:00Z')], [event('base_ref_changed', '2026-12-11T11:00:00Z'), event('labeled', '2026-12-11T13:00:00Z')]];
+    expect(run({ events, reviews: [approval('2026-12-11T10:45:00Z')] })).toBe(1);
+    expect(run({ events, reviews: [approval('2026-12-11T12:00:00Z')] })).toBe(0);
+    expect(run({ events: [[event('labeled', '2026-12-11T09:00:00Z')]], reviews: [approval('2026-12-11T10:00:00Z')] })).toBe(0);
+    // Reviews on two pages: an approval, then a later review by the same person asking for changes.
+    const changes = { ...approval('2026-12-11T11:00:00Z'), state: 'CHANGES_REQUESTED' };
+    expect(run({ events: [[event('labeled', '2026-12-11T09:00:00Z')]], reviews: [[approval('2026-12-11T10:00:00Z')], [changes]] })).toBe(1);
+    // When the events can't be read, or don't read as times, no approval counts.
+    expect(run({ events: null, reviews: [approval('2026-12-11T12:00:00Z')] })).toBe(1);
+    expect(run({ events: [[event('base_ref_changed', 'yesterday')]], reviews: [approval('2026-12-11T12:00:00Z')] })).toBe(1);
+    // Nor when one has no time (gh prints null as an empty line), or a day that doesn't exist.
+    for (const at of [null, '', '2026-02-30T10:00:00Z']) {
+      expect(run({ events: [[event('base_ref_changed', '2026-12-11T09:00:00Z'), { event: 'base_ref_changed', created_at: at }]], reviews: [approval('2026-12-11T12:00:00Z')] }), String(at)).toBe(1);
+    }
   });
 
   it('is what init writes, pinned to this version', () => {

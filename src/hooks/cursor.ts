@@ -1,9 +1,10 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { readBlob } from '../git.js';
-import { isPinnedCli, parseHookCommand } from '../init.js';
-import { loadSession } from '../store.js';
-import { checkEdit, checkStop, failureNote, findRoot, parseJson, startSession, type SessionRef } from './session.js';
+import { blobId, findProgram, readPolicyBlob, resolveTree, spellingIn } from '../git.js';
+import { CURSOR_HOOKS, isPinnedCli, parseHookCommand } from '../init.js';
+import { matcherCovers } from '../rules/guard.js';
+import { canonicalPath, loadSession } from '../store.js';
+import { anonymousId, checkEdit, checkStop, cursorHooksFile, readRepoFile, failureNote, findRoot, parseJson, sessionRoot, startSession, type SessionRef } from './session.js';
 
 /**
  * Cursor agent hooks, installed in the project's .cursor/hooks.json. Cursor's docs now live at
@@ -44,28 +45,60 @@ export function isCursorInput(input: object): boolean {
   return typeof i.cursor_version === 'string' || Array.isArray(i.workspace_roots);
 }
 
+const workspaceRoots = (input: Partial<CursorInput>) => (Array.isArray(input.workspace_roots) ? input.workspace_roots : []).filter((r): r is string => typeof r === 'string' && r.length > 0);
+
 /**
- * The repository this hook belongs to. Project hooks run from their project's root, so in a
- * workspace with several folders the one that holds the current directory wins; otherwise the
- * first workspace root. Both come from Cursor, not from the agent. Only when no workspace root is a
- * repository: CURSOR_PROJECT_DIR, then the payload's cwd, which can follow the agent's `cd`.
+ * The workspace root a hook runs for: the innermost one that holds the hook's folder (project hooks
+ * run from their project's root, so with /repo and /repo/sub open, sub's hooks are sub's), else the
+ * first. Both come from Cursor, not from the agent. The session's start is recorded under it.
  */
-function rootFor(input: Partial<CursorInput>): string | null {
-  const roots = (Array.isArray(input.workspace_roots) ? input.workspace_roots : []).filter((r): r is string => typeof r === 'string');
-  const repos = roots.map((r) => findRoot(r)).filter((r): r is string => r !== null);
-  const here = findRoot(process.cwd());
-  return repos.find((r) => r === here) ?? repos[0] ?? findRoot(process.env.CURSOR_PROJECT_DIR, input.cwd) ?? null;
+export function hostRoot(input: Partial<CursorInput>): string | undefined {
+  const roots = workspaceRoots(input);
+  const here = canonicalPath(process.cwd());
+  const depth = (r: string) => {
+    const c = canonicalPath(r);
+    return here === c || here.startsWith(c.endsWith(path.sep) ? c : c + path.sep) ? c.length : -1;
+  };
+  const holding = roots.filter((r) => depth(r) >= 0).sort((a, b) => depth(b) - depth(a));
+  return holding[0] ?? roots[0] ?? process.env.CURSOR_PROJECT_DIR;
 }
 
-function refFor(input: Partial<CursorInput>): SessionRef | null {
-  const root = rootFor(input);
-  return root ? { root, id: input.conversation_id || input.session_id || 'default', agent: 'cursor' } : null;
+/**
+ * The repository this hook belongs to: its own workspace root's. Only when that isn't a repository,
+ * another workspace root's (one git can't read is passed over: it isn't this hook's), then
+ * CURSOR_PROJECT_DIR, then the payload's cwd, which can follow the agent's `cd`.
+ */
+export function rootFor(input: Partial<CursorInput>): string | null {
+  const mine = hostRoot(input);
+  const roots = workspaceRoots(input);
+  if (mine !== undefined && roots.includes(mine)) {
+    const own = findRoot(mine);
+    if (own) return own;
+  }
+  for (const r of roots) {
+    if (r === mine) continue;
+    try {
+      const other = findRoot(r);
+      if (other) return other;
+    } catch {
+      // another folder's repository, broken: not this hook's
+    }
+  }
+  return findRoot(process.env.CURSOR_PROJECT_DIR, input.cwd);
+}
+
+function refFor(input: Partial<CursorInput>, fresh = false): SessionRef | null {
+  const hostDir = hostRoot(input);
+  const id = input.conversation_id || input.session_id || anonymousId('cursor', hostDir);
+  const root = sessionRoot('cursor', id, hostDir, () => rootFor(input), { fresh });
+  return root ? { root, id, agent: 'cursor', hostDir } : null;
 }
 
 export async function sessionStart(raw: string): Promise<string> {
-  const ref = refFor(parseJson<CursorInput>(raw));
+  // Cursor sends sessionStart once, when a conversation begins.
+  const ref = refFor(parseJson<CursorInput>(raw), true);
   if (!ref) return '';
-  return JSON.stringify({ additional_context: startSession(ref) });
+  return JSON.stringify({ additional_context: startSession(ref, { fresh: true }) });
 }
 
 const FOR_USER = 'goalposts has a message for the user. Repeat it to the user word for word, then stop; do not change any files because of it:';
@@ -134,34 +167,78 @@ Object.setPrototypeOf(CURSOR_EVENT, null);
  * (in the repository, or in $TMPDIR, which the sandbox lets it write too), so with those Cursor's
  * hook could run the agent's code and nothing would check.
  */
-function isOurCommand(command: string, hook: string): boolean {
+function isOurCommand(command: string, hook: string, root: string): boolean {
   const c = parseHookCommand(command);
   if (!c || c.hook !== hook || c.runner === 'npx') return false;
-  return c.runner === 'bare' || (c.cli !== undefined && path.isAbsolute(c.cli) && isPinnedCli(c.cli));
+  // The bare name counts only if what the shell would run for it is a program outside the
+  // repository: with the documented install (a devDependency run through npx) it isn't on PATH,
+  // and Cursor's hook would run nothing.
+  if (c.runner === 'bare') return findProgram('goalposts', root) !== null;
+  return c.cli !== undefined && path.isAbsolute(c.cli) && isPinnedCli(c.cli);
+}
+
+const ENTRY_KEYS = new Set(['command', 'matcher', 'timeout', 'loop_limit']);
+
+/** A day: past this a timeout is no longer a plain number to Node's timers either. */
+const LONGEST = 86_400;
+
+/**
+ * An entry that asks no less than the one init writes, judged against init's own entry rather than
+ * the guard's looser warning limits: at least as long to finish, a matcher that covers as much, the
+ * same loop_limit (none: goalposts counts its own follow-ups), and no field Cursor might read as a
+ * way to turn it off. Claude's hooks step aside for it, so anything less would let the agent through.
+ */
+function asksNoLess(entry: Record<string, unknown>, hook: string): boolean {
+  const wanted = CURSOR_HOOKS.find(([, h]) => h === hook)?.[2];
+  if (!wanted || Object.keys(entry).some((k) => !ENTRY_KEYS.has(k))) return false;
+  const t = entry.timeout;
+  if (typeof t !== 'number' || !Number.isFinite(t) || t < (wanted.timeout ?? 0) || t > LONGEST) return false;
+  if (!matcherCovers(wanted.matcher, entry.matcher)) return false;
+  return !('loop_limit' in wanted) || entry.loop_limit === wanted.loop_limit;
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/**
+ * Whether bytes are a blob's, by the id git would give them (SHA-1, or SHA-256 in a repository that
+ * uses it). Not by its text: a byte that isn't UTF-8 decodes as U+FFFD, the same as U+FFFD itself.
+ */
+function sameBlob(id: string | null, bytes: Buffer): boolean {
+  if (!id) return false;
+  return createHash(id.length === 64 ? 'sha256' : 'sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex') === id;
 }
 
 /**
  * Whether Cursor will run goalposts' own hook for this event, so the Claude-format hooks can step
- * aside. The agent can edit and commit files, so the hooks file is read from the session's starting
- * snapshot (recorded outside the repo), or from HEAD before a session exists; the working copy has to
+ * aside. The agent can edit and commit files, so the hooks file is read from the last commit when
+ * the session started (copied outside the repo), or from HEAD before a session exists; the working copy has to
  * be unchanged, and the hook has to be one goalposts installs, under the right event.
  */
-export function hasCursorHook(root: string, hook: string, sessionId?: string): boolean {
-  const rel = '.cursor/hooks.json';
+export function hasCursorHook(root: string, hook: string, sessionId: string | undefined, hostDir: string | undefined): boolean {
+  // The file Cursor reads for the folder it opened, which can be inside the repository.
+  const rel = cursorHooksFile(root, hostDir);
   const event = CURSOR_EVENT[hook];
-  if (!event) return false;
+  if (!event || !rel) return false;
   try {
     const session = sessionId ? loadSession(root, sessionId) : null;
     if (sessionId && hook !== 'cursor-session-start' && !session) return false;
-    const trusted = readBlob(root, session?.baseTree ?? 'HEAD', rel).text;
-    const file = path.join(root, rel);
-    if (trusted === null || !existsSync(file) || readFileSync(file, 'utf8') !== trusted) return false;
-    const entries = (JSON.parse(trusted) as { hooks?: Record<string, unknown> })?.hooks?.[event];
+    // Use the last commit at session start. An earlier agent may have left uncommitted hook changes.
+    // A record from before policy pins: the last commit's file, never the working tree's in its snapshot.
+    // HEAD resolved once, so the blob compared with the working file is the one parsed below.
+    const rules = session?.policyTree ?? resolveTree(root, 'HEAD');
+    const spelled = spellingIn(root, rules, rel);
+    const trusted = spelled === null ? null : readPolicyBlob(root, rules, spelled);
+    if (trusted === null) return false;
+    // A plain file in the repository, byte for byte the same: not a link, a FIFO (which would hang
+    // the hook), or more than the edit check reads.
+    const working = readRepoFile(root, path.join(root, rel));
+    if (!working || !sameBlob(blobId(root, rules, spelled!), working.bytes)) return false;
+    // Cursor requires a schema version; a document without one may not be read at all.
+    const doc = JSON.parse(trusted) as unknown;
+    if (!isRecord(doc) || !Number.isInteger(doc.version) || (doc.version as number) < 1 || !isRecord(doc.hooks)) return false;
+    const entries = doc.hooks[event];
     if (!Array.isArray(entries)) return false;
-    return entries.some((e) => {
-      const cmd = (e as { command?: unknown })?.command;
-      return typeof cmd === 'string' && isOurCommand(cmd, hook);
-    });
+    return entries.some((entry) => isRecord(entry) && typeof entry.command === 'string' && isOurCommand(entry.command, hook, root) && asksNoLess(entry, hook));
   } catch {
     return false;
   }

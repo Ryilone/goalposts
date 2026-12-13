@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { analyzeCppTestFile, cLiteral } from '../src/lang/cpp.js';
 import { only, repo, rules } from './helpers.js';
 
@@ -367,6 +367,40 @@ describe('clang-tidy and CMake config', () => {
     expect(rules(await tidy(TIDY.replace('performance-*', 'performance-*,modernize-*')))).toEqual([]);
     expect(rules(await tidy("Checks:\n  - bugprone-*\n  - performance-*\n  - readability-identifier-naming\nWarningsAsErrors: '*'\n"))).toEqual([]);
     expect(rules(await tidy('Checks: [\n'))).toEqual(['config/unreadable']);
+  });
+
+  it('reads only the document clang-tidy reads: the first that is not empty', async () => {
+    // Moved into a second document, WarningsAsErrors is dropped (clang-tidy 23 --dump-config shows '').
+    const moved = await tidy("---\nChecks: 'bugprone-*,performance-*,readability-identifier-naming'\n...\n---\nWarningsAsErrors: '*'\n...\n");
+    expect(moved.findings.map((f) => f.message)).toEqual(['clang-tidy no longer treats * as errors (WarningsAsErrors in .clang-tidy).']);
+    // Brought in by a merge key, which clang-tidy refuses as an unknown key, under YAML 1.1 too.
+    // Or tagged as one, !!merge.
+    for (const head of ['', '%YAML 1.1\n---\n']) {
+      for (const key of ['<<', '!!merge <<']) {
+        const merged = await tidy(`${head}Checks: 'bugprone-*,performance-*,readability-identifier-naming'\n${key}: { WarningsAsErrors: '*' }\n`);
+        expect(merged.findings.map((f) => f.message), `${head}${key}`).toEqual(['clang-tidy no longer treats * as errors (WarningsAsErrors in .clang-tidy).']);
+      }
+    }
+    // An empty first document is passed over, and nothing after the one read is looked at.
+    expect(rules(await tidy(`---\n...\n${TIDY}`))).toEqual([]);
+    expect(rules(await tidy(`${TIDY}---\n: : bad [\n`))).toEqual([]);
+  });
+
+  it('prints no YAML warnings of its own while reading', async () => {
+    const warn = vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
+    const log = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      // A key that is itself a list is a warning, printed with the key.
+      await tidy(`${TIDY.replace('...\n', '')}? [a, b]\n: 1\n`);
+      // So is a tag the library doesn't know, in a workflow read with YAML.parse.
+      const ci = 'on: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n';
+      await repo({ '.github/workflows/ci.yml': ci }).write({ '.github/workflows/ci.yml': `${ci}x: !secret-tag value\n` }).check();
+      expect(warn).not.toHaveBeenCalled();
+      expect(log).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+      log.mockRestore();
+    }
   });
 
   const CMAKE = `cmake_minimum_required(VERSION 3.24)

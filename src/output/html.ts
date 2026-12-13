@@ -1,13 +1,37 @@
+import { createHash } from 'node:crypto';
 import type { HistoryEntry } from '../store.js';
 import type { FileChange, Finding, HunkRisk, Report, Severity } from '../types.js';
+import { maxOf } from '../rules/types.js';
+import { inert } from './inert.js';
 
-const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+/**
+ * Text for the page, made inert first as for a terminal: control and bidi characters would reorder
+ * what is shown, and a byte of a name that isn't UTF-8, written as UTF-8, would show as U+FFFD,
+ * like a real U+FFFD in a name beside it.
+ */
+const esc = (s: string) => inert(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
 const SEV_LABEL: Record<Severity, string> = { error: 'Error', warning: 'Warning', info: 'Note' };
 const MAX_HUNK_LINES = 80;
 
+/**
+ * A file's id in the page: readable, and unique by a hash of the path, since a-b.ts and a/b.ts read
+ * the same once cleaned. Hashed as JSON, which keeps a byte that isn't UTF-8 (a lone surrogate) apart
+ * from U+FFFD. The whole hash: the agent names the files, and a few hex digits can be made to match.
+ */
 function anchor(file: string): string {
-  return `f-${file.replace(/[^A-Za-z0-9]+/g, '-').replace(/^-|-$/g, '')}`;
+  const hash = createHash('sha1').update(JSON.stringify(file)).digest('hex');
+  return `f-${file.replace(/[^A-Za-z0-9]+/g, '-').replace(/^-|-$/g, '')}-${hash}`;
+}
+
+/**
+ * Where a finding's file is shown: under its own path, or, for a file reported by the path it was
+ * moved from, under the path it moved to.
+ */
+function placeOf(r: Report): (file: string) => string {
+  const shown = new Set(r.files.map((f) => f.path));
+  const moved = new Map(r.files.filter((f) => f.oldPath !== undefined).map((f) => [f.oldPath!, f.path]));
+  return (file) => (shown.has(file) ? file : (moved.get(file) ?? file));
 }
 
 function where(f: Finding): string {
@@ -43,13 +67,13 @@ function evidence(f: Finding): string {
   return `<div class="evidence">${lines.join('')}</div>`;
 }
 
-function findingCard(f: Finding): string {
+function findingCard(f: Finding, place: (file: string) => string): string {
   const accepted = f.accepted ? `<p class="accepted">Accepted ${esc(when(f.accepted.at))}: ${esc(f.accepted.reason)}</p>` : '';
-  return `<article class="finding sev-${f.severity}${f.accepted ? ' is-accepted' : ''}" data-sev="${f.accepted ? 'accepted' : f.severity}" id="finding-${f.id}">
+  return `<article class="finding sev-${f.severity}${f.accepted ? ' is-accepted' : ''}" data-sev="${f.accepted ? 'accepted' : f.severity}" id="finding-${f.digest ?? f.id}">
   <div class="f-head">
     <span class="sev-dot" aria-hidden="true"></span><span class="sev-label">${SEV_LABEL[f.severity]}</span>
     <span class="rule">${esc(f.rule)}</span>
-    <a class="loc" href="#${anchor(f.file)}">${esc(where(f))}</a>
+    <a class="loc" href="#${anchor(place(f.file))}">${esc(where(f))}</a>
     <button class="id" type="button" data-copy="goalposts accept ${f.id} --reason &quot;&quot;" title="Copy the accept command">${f.id}</button>
   </div>
   <p class="msg">${esc(f.message)}</p>
@@ -61,10 +85,10 @@ function findingCard(f: Finding): string {
 }
 
 /** Files changed outside the task scope read better as one card than as one card each. */
-function scopeCard(fs: Finding[], scope: string[]): string {
+function scopeCard(fs: Finding[], scope: string[], place: (file: string) => string): string {
   const sev = fs[0]!.severity;
   const rows = fs
-    .map((f) => `<li id="finding-${f.id}"><a class="loc" href="#${anchor(f.file)}">${esc(f.file)}</a><button class="id" type="button" data-copy="goalposts accept ${f.id} --reason &quot;&quot;" title="Copy the accept command">${f.id}</button></li>`)
+    .map((f) => `<li id="finding-${f.digest ?? f.id}"><a class="loc" href="#${anchor(place(f.file))}">${esc(f.file)}</a><button class="id" type="button" data-copy="goalposts accept ${f.id} --reason &quot;&quot;" title="Copy the accept command">${f.id}</button></li>`)
     .join('');
   return `<article class="finding sev-${sev}" data-sev="${sev}">
   <div class="f-head">
@@ -96,32 +120,33 @@ function diffTable(file: FileChange, hunkIndex: number, findings: Finding[]): st
     rows.push(`<tr class="${cls}"><td class="ln">${l.oldNo ?? ''}</td><td class="ln">${l.newNo ?? ''}</td><td class="sg">${sign}</td><td class="code"><code>${esc(l.text) || ' '}</code></td></tr>`);
     const here = [...((l.newNo !== undefined && l.kind !== 'del' ? byNew.get(l.newNo) : undefined) ?? []), ...((l.oldNo !== undefined && l.kind === 'del' ? byOld.get(l.oldNo) : undefined) ?? [])];
     for (const f of here) {
-      if (placed.has(f.id)) continue;
-      placed.add(f.id);
-      rows.push(`<tr class="note sev-${f.severity}"><td colspan="3"></td><td><a href="#finding-${f.id}"><span class="sev-dot" aria-hidden="true"></span>${esc(f.message)}</a></td></tr>`);
+      if (placed.has(f.digest ?? f.id)) continue;
+      placed.add(f.digest ?? f.id);
+      rows.push(`<tr class="note sev-${f.severity}"><td colspan="3"></td><td><a href="#finding-${f.digest ?? f.id}"><span class="sev-dot" aria-hidden="true"></span>${esc(f.message)}</a></td></tr>`);
     }
   }
   if (h.lines.length > shown.length) rows.push(`<tr class="more"><td colspan="3"></td><td>${plural(h.lines.length - shown.length, 'more line')} in this hunk</td></tr>`);
-  const unplaced = findings.filter((f) => !placed.has(f.id));
-  const notes = unplaced.map((f) => `<li class="sev-${f.severity}"><a href="#finding-${f.id}"><span class="sev-dot" aria-hidden="true"></span>${esc(f.message)}</a></li>`).join('');
+  const unplaced = findings.filter((f) => !placed.has(f.digest ?? f.id));
+  const notes = unplaced.map((f) => `<li class="sev-${f.severity}"><a href="#finding-${f.digest ?? f.id}"><span class="sev-dot" aria-hidden="true"></span>${esc(f.message)}</a></li>`).join('');
   return `${notes ? `<ul class="hunk-notes">${notes}</ul>` : ''}<div class="diff-wrap"><table class="diff">${rows.join('')}</table></div>`;
 }
 
 function reviewMap(r: Report, files: FileChange[]): string {
   const byPath = new Map(files.map((f) => [f.path, f]));
-  const findingById = new Map(r.findings.map((f) => [f.id, f]));
+  // By digest: two findings can share the 8 characters shown.
+  const findingByDigest = new Map(r.findings.map((f) => [f.digest ?? f.id, f]));
   const ranked = r.reviewMap.filter((h) => h.score > 0);
   if (!ranked.length) return '';
-  const max = Math.max(...ranked.map((h) => h.score));
+  const max = maxOf(ranked.map((h) => h.score));
   const seenFile = new Set<string>();
   const items = ranked.map((h: HunkRisk, i) => {
     const file = byPath.get(h.file);
-    const fs = h.findingIds.map((id) => findingById.get(id)).filter((x): x is Finding => Boolean(x));
+    const fs = (h.findings ?? h.findingIds).map((d) => findingByDigest.get(d)).filter((x): x is Finding => Boolean(x));
     const id = seenFile.has(h.file) ? '' : ` id="${anchor(h.file)}"`;
     seenFile.add(h.file);
     const top = fs.reduce<Severity | null>((acc, f) => (acc === 'error' || f.severity === 'error' ? 'error' : acc === 'warning' || f.severity === 'warning' ? 'warning' : 'info'), null);
     const loc = h.hunkIndex >= 0 ? `line ${h.newStart || h.oldStart}` : file?.status === 'deleted' ? 'deleted' : 'whole file';
-    const body = file && h.hunkIndex >= 0 ? diffTable(file, h.hunkIndex, fs) : fs.length ? `<ul class="hunk-notes">${fs.map((f) => `<li class="sev-${f.severity}"><a href="#finding-${f.id}"><span class="sev-dot" aria-hidden="true"></span>${esc(f.message)}</a></li>`).join('')}</ul>` : '';
+    const body = file && h.hunkIndex >= 0 ? diffTable(file, h.hunkIndex, fs) : fs.length ? `<ul class="hunk-notes">${fs.map((f) => `<li class="sev-${f.severity}"><a href="#finding-${f.digest ?? f.id}"><span class="sev-dot" aria-hidden="true"></span>${esc(f.message)}</a></li>`).join('')}</ul>` : '';
     return `<details class="hunk"${id}${i < 6 ? ' open' : ''}>
   <summary>
     <span class="rank">${i + 1}</span>
@@ -162,12 +187,13 @@ function headline(r: Report): string {
   return 'No tests or checks were weakened';
 }
 
-function sidebar(r: Report): string {
+function sidebar(r: Report, place: (file: string) => string): string {
   const sevByFile = new Map<string, Severity>();
   for (const f of r.findings) {
     if (f.accepted) continue;
-    const cur = sevByFile.get(f.file);
-    if (!cur || (f.severity === 'error') || (f.severity === 'warning' && cur === 'info')) sevByFile.set(f.file, f.severity);
+    const at = place(f.file);
+    const cur = sevByFile.get(at);
+    if (!cur || (f.severity === 'error') || (f.severity === 'warning' && cur === 'info')) sevByFile.set(at, f.severity);
   }
   const rows = [...r.files]
     .sort((a, b) => {
@@ -191,6 +217,7 @@ function sidebar(r: Report): string {
 
 export function formatHtml(r: Report, history: HistoryEntry[] = [], files: FileChange[] = []): string {
   const live = r.findings.filter((f) => !f.accepted);
+  const place = placeOf(r);
   const adds = r.files.reduce((s, f) => s + f.additions, 0);
   const dels = r.files.reduce((s, f) => s + f.deletions, 0);
   const verdictText = r.verdict === 'fail' ? 'Fails' : r.verdict === 'warn' ? 'Passes with warnings' : 'Passes';
@@ -203,12 +230,12 @@ export function formatHtml(r: Report, history: HistoryEntry[] = [], files: FileC
   const cards: string[] = [];
   for (const f of live) {
     if (grouped && f.rule === 'scope/outside-task') {
-      if (f === outside[0]) cards.push(scopeCard(outside, r.scope));
+      if (f === outside[0]) cards.push(scopeCard(outside, r.scope, place));
       continue;
     }
-    cards.push(findingCard(f));
+    cards.push(findingCard(f, place));
   }
-  for (const f of r.findings.filter((x) => x.accepted)) cards.push(findingCard(f));
+  for (const f of r.findings.filter((x) => x.accepted)) cards.push(findingCard(f, place));
 
   return `<!doctype html>
 <html lang="en">
@@ -221,7 +248,7 @@ export function formatHtml(r: Report, history: HistoryEntry[] = [], files: FileC
 </head>
 <body>
 <div class="shell">
-${sidebar(r)}
+${sidebar(r, place)}
 <main class="main">
   <header class="top">
     <span class="range"><span>${esc(r.base)}</span><span class="arrow" aria-hidden="true">→</span><span>${esc(r.head)}</span></span>

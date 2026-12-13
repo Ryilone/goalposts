@@ -118,6 +118,7 @@ function sameSource(a: Source, b: Source, specA: string, specB: string): boolean
 }
 
 export const depRules: RuleGroup = {
+  name: 'dependency',
   rules: [{ id: 'deps/new-dependency', title: 'New dependency', severity: 'info', description: 'A package was added, or now installs from somewhere else. With --online, packages missing from npm (hallucinated names) are errors, and very new ones and ones installed from outside the registry are warnings.' }],
   async run(ctx: RuleContext) {
     const out: Draft[] = [];

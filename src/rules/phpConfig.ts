@@ -1,11 +1,10 @@
-import { parse as parseJsonc } from 'jsonc-parser';
 import { PHP_SYNTAX, phpCode } from '../lang/php.js';
 import { readSource } from '../lang/source.js';
 import type { FileChange } from '../types.js';
 import { checkScripts } from './config.js';
 import type { Shape } from './configShape.js';
 import type { ConfigReader } from './langConfig.js';
-import { clip, nowLink, renameViews, stripBom, unreadableDraft, type Draft, type RuleContext } from './types.js';
+import { clip, nowLink, parseJsonText, renameViews, stripBom, unreadableDraft, type Draft, type RuleContext } from './types.js';
 
 /**
  * PHP tool configs: PHPStan (`phpstan.neon` and its baseline), Psalm (`psalm.xml` and its
@@ -452,7 +451,7 @@ function phpcsCompare(f: FileChange, b: XmlEl, a: XmlEl, out: Draft[]) {
  */
 function composerShape(text: string): Shape | 'broken' {
   const errors: unknown[] = [];
-  const v = parseJsonc(stripBom(text), errors as never) as unknown;
+  const v = parseJsonText(stripBom(text), errors);
   if (errors.length || !v || typeof v !== 'object' || Array.isArray(v)) return 'broken';
   const shape: Shape = { values: new Map(), arrays: new Map(), presets: new Set(), ok: true };
   const scripts = (v as Record<string, unknown>).scripts;
