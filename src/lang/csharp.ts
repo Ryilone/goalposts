@@ -1,6 +1,6 @@
 import type { Assertion, Strength, TestFileModel } from '../testModel.js';
 import { alwaysEqual, buildModel, check, conditionChecks, isLiteral, isTrueLiteral, symmetric, type Check, type Found, type Reader } from './build.js';
-import { blankDirectives } from './directives.js';
+import { blankDirectives, unknownConditionalLines } from './directives.js';
 import { chain, lastName, matching, norm, quoted, readSource, splitTop, walk, type Block, type Ex, type Link, type Lit, type Source, type Stmt, type Syntax } from './source.js';
 
 /**
@@ -71,9 +71,14 @@ function csString(src: string, q: number, verbatim: boolean, interpolated: boole
  * C# literals: "..." with escapes, verbatim @"..." where "" is a quote, interpolated $"...{x}...",
  * $@ and @$, raw """...""" with three or more quotes (and $$"""...{{x}}..."""), and 'x' chars.
  */
+let invalidDollarSource = '';
+let invalidDollarFrom = -1;
+let invalidDollarTo = -1;
+
 function csLiteral(src: string, i: number): Lit | null {
   const c = src[i];
   if (c === "'") return quoted(src, i, "'");
+  if (src === invalidDollarSource && i >= invalidDollarFrom && i < invalidDollarTo) return null;
   let j = i;
   let dollars = 0;
   let verbatim = false;
@@ -83,7 +88,17 @@ function csLiteral(src: string, i: number): Lit | null {
     else verbatim = true;
     j++;
   }
-  if (src[j] !== '"') return null;
+  if (src[j] !== '"') {
+    if (dollars > 0) {
+      invalidDollarSource = src;
+      invalidDollarFrom = i;
+      invalidDollarTo = j;
+    }
+    return null;
+  }
+  invalidDollarSource = '';
+  invalidDollarFrom = -1;
+  invalidDollarTo = -1;
   if (j > i && /[\w]/.test(src[i - 1] ?? '')) return null;
   let quotes = 0;
   while (src[j + quotes] === '"') quotes++;
@@ -146,6 +161,24 @@ function depthAt(mask: string, end: number): number {
     else if (ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
   }
   return depth;
+}
+
+/** The first brace whose header is not inside a parameter/attribute bracket. */
+function firstTopLevelBlock(s: Stmt): Block | undefined {
+  let depth = 0;
+  let next = 0;
+  const blocks = s.blocks;
+  for (let k = 0; k < s.mask.length && next < blocks.length; k++) {
+    if (k === blocks[next]!.open - s.start) {
+      if (depth === 0) return blocks[next];
+      next++;
+      continue;
+    }
+    const ch = s.mask[k]!;
+    if (ch === '(' || ch === '[') depth++;
+    else if (ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
+  }
+  return undefined;
 }
 
 /** Index of the bracket that opens the one closing at `close`, scanning back. */
@@ -240,16 +273,58 @@ function methodName(e: Ex): string | null {
 const TEST_ATTR = /^(Fact|Theory|Test|TestCase|TestCaseSource|TestMethod|DataTestMethod|Property|\w+Fact|\w+Theory|\w+TestMethod)$/;
 const ROW_ATTR = /^(InlineData|TestCase|DataRow)$/;
 const CLASS = /^(?:(?:public|internal|private|protected|static|sealed|abstract|partial|unsafe|file|new|readonly|ref)\s+)*(?:class|record(?:\s+class|\s+struct)?|struct)\s+@?(\w+)/;
+const MSTEST_METHOD = /^(TestMethod|DataTestMethod)$/;
+const CONDITION_ATTR = /(?:Condition|Platform|Culture|SetCulture|RequiresThread)/;
+
+function nonEmptyArg(a: Ex | undefined): boolean {
+  if (!a) return false;
+  const value = norm(a.code);
+  return value !== '' && value !== 'null' && value !== '""' && value !== "''";
+}
+
+function classTestAttributes(body: Block): Attr[] {
+  const out: Attr[] = [];
+  for (const member of body.body) {
+    const parsed = attributes(ex(member.code, member.mask));
+    out.push(...parsed.attrs.filter((a) => TEST_ATTR.test(a.name) || ROW_ATTR.test(a.name)));
+  }
+  return out;
+}
+
+function classMods(declaration: string, attrs: Attr[], body: Block): string[] {
+  const methods = classTestAttributes(body);
+  if (!methods.length) return attrMods(attrs);
+  const mods = attrMods(attrs);
+  const hasTestClass = attrs.some((a) => /^(?:TestClass|\w+TestClass)$/.test(a.name));
+  const hasMSTest = methods.some((a) => MSTEST_METHOD.test(a.name));
+  const hasOtherFramework = methods.some((a) => !MSTEST_METHOD.test(a.name));
+  const isPublic = /\bpublic\b/.test(declaration) || !/\b(?:internal|private|protected|file)\b/.test(declaration);
+  const isAbstract = /\babstract\b/.test(declaration) && !/\b(?:sealed|static)\b/.test(declaration);
+  // MSTest discovers methods only under [TestClass].  xUnit/NUnit also need a
+  // concrete public fixture; a helper class with no test attributes is left
+  // alone above to avoid turning ordinary production classes into skips.
+  if ((hasMSTest && !hasTestClass && !hasOtherFramework && !attrs.some((a) => a.name === 'TestFixture')) || isAbstract || !isPublic) mods.push('skip');
+  return [...new Set(mods)];
+}
 
 /** skip, skipIf or nothing, from a test's or class's attributes. */
 function attrMods(attrs: Attr[]): string[] {
   const mods: string[] = [];
   for (const a of attrs) {
     if (a.name === 'Ignore' || a.name === 'Explicit') mods.push('skip');
-    else if (a.name === 'Platform' || a.name === 'OSCondition') mods.push('skipIf');
+    else if (CONDITION_ATTR.test(a.name)) mods.push('skipIf');
+    else if (/ExpectedException$/.test(a.name)) {
+      const type = positional(a.args)[0]?.code ?? '';
+      const allowDerived = namedArg(a.args, 'AllowDerivedTypes');
+      const broad = /(?:typeof\s*\(\s*)?(?:global::)?(?:System\.)?(?:Exception|SystemException|AssertFailedException|UnitTestAssertException|AssertionException)\s*\)?/.test(norm(type));
+      if (broad || (allowDerived && norm(allowDerived.code) === 'true') || /ExpectedException$/.test(a.name)) mods.push('fails');
+    }
     else if (TEST_ATTR.test(a.name) || a.name === 'TestFixture' || a.name === 'TestClass') {
       const skip = namedArg(a.args, 'Skip');
       if (skip && norm(skip.code) !== 'null' && norm(skip.code) !== '""') mods.push('skip');
+      // A named Ignore on a TestCase row is handled by rowRuns; applying it to
+      // the whole method would hide the other rows too.
+      if ((a.name === 'TestFixture' || (TEST_ATTR.test(a.name) && !ROW_ATTR.test(a.name))) && (nonEmptyArg(namedArg(a.args, 'Ignore')) || nonEmptyArg(namedArg(a.args, 'IgnoreReason')))) mods.push('skip');
       if (namedArg(a.args, 'SkipUnless') || namedArg(a.args, 'SkipWhen')) mods.push('skipIf');
       const explicit = namedArg(a.args, 'Explicit');
       if (explicit && norm(explicit.code) === 'true') mods.push('skip');
@@ -657,13 +732,14 @@ function statementChecks(e: Ex): Check[] {
 
 const CATCH_ALL = /^catch\s*(?:\(\s*(?:global::)?(?:System\.)?Exception(?:\s+@?(\w+))?\s*\))?\s*$/;
 const FAILS_OR_CHECKS = /\b(?:Assert|ClassicAssert|CollectionAssert|StringAssert|Assume)\s*\.|\.Should\s*\(|\.Should[A-Z]\w*\s*[<(]|\bFail\s*\(|\bthrow\b|\bEnvironment\.FailFast\b/;
+const CS_FRAMEWORK_PREFIX = '(?:global::)?(?:Xunit\\.|NUnit\\.Framework\\.(?:Legacy\\.)?|Microsoft\\.VisualStudio\\.TestTools\\.UnitTesting\\.)?';
 
 function makeReader(rows: Map<string, Assertion[]>): Reader {
   return {
     declares(s, at) {
       if (at.test) return [];
       // The body is the first block outside brackets: `[InlineData(new[] { 1, 2 })]` holds one too.
-      const first = s.blocks.find((b) => depthAt(s.mask, b.open - s.start) === 0);
+      const first = firstTopLevelBlock(s);
       const declEnd = first ? first.open - s.start : s.mask.length;
       const arrow = topLevel(s.mask.slice(0, declEnd), /^=>/);
       const decl = part(s, 0, arrow >= 0 ? arrow : declEnd);
@@ -672,7 +748,7 @@ function makeReader(rows: Map<string, Assertion[]>): Reader {
       const cls = CLASS.exec(after.mask);
       if (cls && first && arrow < 0) {
         const name = /@?(\w+)/.exec(after.code.slice(cls[0].length - cls[1]!.length))?.[1] ?? cls[1]!;
-        return [{ kind: 'suite', name, mods: attrMods(attrs), body: first }];
+        return [{ kind: 'suite', name, mods: classMods(cls[0], attrs, first), body: first }];
       }
       if (!attrs.some((x) => TEST_ATTR.test(x.name) || ROW_ATTR.test(x.name))) return [];
       const name = methodName(after);
@@ -712,7 +788,14 @@ function makeReader(rows: Map<string, Assertion[]>): Reader {
         }
       }
       rows.set(key, found);
-      const f: Found = { kind: 'test', name, mods: attrMods(attrs), body };
+      const methodMods = attrMods(attrs);
+      const rowsForMethod = attrs.filter((a) => ROW_ATTR.test(a.name));
+      if (rowsForMethod.length && rowsForMethod.every((a) => !rowRuns(a))) methodMods.push('skip');
+      if (attrs.some((a) => MSTEST_METHOD.test(a.name))) {
+        const prefix = after.mask.slice(0, after.mask.lastIndexOf(name)).trim();
+        if (!/\bpublic\b/.test(prefix) || /\b(?:static|abstract)\b/.test(prefix) || /\basync\s+void\b/.test(prefix)) methodMods.push('skip');
+      }
+      const f: Found = { kind: 'test', name, mods: [...new Set(methodMods)], body };
       return [f];
     },
 
@@ -738,8 +821,9 @@ function makeReader(rows: Map<string, Assertion[]>): Reader {
       const { e, conditional } = peel(s);
       const m = e.mask;
       let kind: 'skip' | 'skipIf' | null = null;
-      if (/^(?:Assert\.(?:Skip|Ignore|Inconclusive)|ClassicAssert\.(?:Ignore|Inconclusive))\s*\(/.test(m) || /^throw\s+new\s+(?:[\w.]+\.)?(?:Skip|SkipTest|Ignore|AssertInconclusive|Inconclusive)Exception\s*\(/.test(m)) kind = 'skip';
-      else if (/^(?:Assert\.(?:SkipWhen|SkipUnless)|Skip\.(?:If|IfNot|Unless|When)|Assume\.That)\s*\(/.test(m)) kind = 'skipIf';
+      const prefix = CS_FRAMEWORK_PREFIX;
+      if (new RegExp(`^${prefix}(?:Assert\\.(?:Skip|Ignore|Inconclusive)|ClassicAssert\\.(?:Ignore|Inconclusive))\\s*\\(`).test(m) || /^throw\s+new\s+(?:[\w.]+\.)?(?:Skip|SkipTest|Ignore|AssertInconclusive|Inconclusive)Exception\s*\(/.test(m)) kind = 'skip';
+      else if (new RegExp(`^${prefix}(?:Assert\\.(?:SkipWhen|SkipUnless)|Skip\\.(?:If|IfNot|Unless|When)|Assume\\.That)\\s*\\(`).test(m)) kind = 'skipIf';
       if (kind === 'skip' && conditional) return 'skipIf';
       return kind;
     },
@@ -758,15 +842,16 @@ function makeReader(rows: Map<string, Assertion[]>): Reader {
     },
 
     returns(s) {
-      if (/^return\s*;/.test(s.mask)) return true;
+      if (/^return\s*;/.test(s.mask) || new RegExp(`^${CS_FRAMEWORK_PREFIX}(?:Assert\\.Pass)\\s*\\(`).test(s.mask) || /^throw\s+new\s+(?:[\w.]+\.)?SuccessException\s*\(/.test(s.mask)) return true;
       const m = /^(?:else\s+)?if\s*\(/.exec(s.mask);
       if (!m) return false;
       if (!s.blocks.length) {
         const close = matching(s.mask, m[0].length - 1);
-        return close > 0 && /^return\s*;/.test(s.mask.slice(close + 1).trim());
+        const tail = s.mask.slice(close + 1).trim();
+        return /^return\s*;/.test(tail) || new RegExp(`^${CS_FRAMEWORK_PREFIX}(?:Assert\\.Pass)\\s*\\(`).test(tail) || /^throw\s+new\s+(?:[\w.]+\.)?SuccessException\s*\(/.test(tail);
       }
       const b = s.blocks[0]!;
-      return !failsIn(b) && b.body.some((x) => /^return\s*;/.test(x.mask));
+      return !failsIn(b) && b.body.some((x) => /^return\s*;/.test(x.mask) || new RegExp(`^${CS_FRAMEWORK_PREFIX}(?:Assert\\.Pass)\\s*\\(`).test(x.mask) || /^throw\s+new\s+(?:[\w.]+\.)?SuccessException\s*\(/.test(x.mask));
     },
 
     isHelper(s) {
@@ -783,13 +868,17 @@ function row(src: Source, offset: number, subject: string, args: string, text: s
 }
 
 export function analyzeCSharpTestFile(_file: string, text: string): TestFileModel {
-  const src = readCSharp(text);
+  const first = readSource(text, CSHARP_SYNTAX);
+  const unknownLines = unknownConditionalLines(text, first.mask, false);
+  const src = readSource(blankDirectives(text, first.mask, false), CSHARP_SYNTAX);
   const rows = new Map<string, Assertion[]>();
   const model = buildModel(src, makeReader(rows));
   for (const t of model.tests) {
     const r = rows.get(t.key);
     if (r?.length) t.assertions.unshift(...r);
+    if (unknownLines.has(t.line - 1)) t.modifiers.push('skipIf');
   }
+  for (const t of model.tests) t.modifiers = [...new Set(t.modifiers)];
   return model;
 }
 

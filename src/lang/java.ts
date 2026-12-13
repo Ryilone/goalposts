@@ -2,6 +2,8 @@ import type { TestFileModel } from '../testModel.js';
 import { buildModel, conditionChecks, type Check, type Found, type Reader } from './build.js';
 import {
   annotationMods,
+  annotationContext,
+  annotationHasName,
   annotationRaises,
   annotationRows,
   annotations,
@@ -11,9 +13,11 @@ import {
   jvmChecks,
   jvmPredicate,
   lambdaChecks,
+  isTestAnnotation,
   rowCheck,
   stmtEx,
   styleOf,
+  type AnnotationContext,
   type Annotation,
   type Ctx,
   type Providers,
@@ -43,6 +47,8 @@ export interface Decl {
   /** The declaration's text after its annotations, masked. */
   header: string;
   modifiers: string[];
+  /** Return type before a method name, empty for a constructor. */
+  returnType: string;
   params: string;
   body: Block;
 }
@@ -52,15 +58,27 @@ function header(rest: Ex): Omit<Decl, 'anns' | 'body'> | null {
   const r = rest.mask.slice(mods.length);
   const modifiers = mods.split(/\s+/).filter(Boolean);
   const cls = /^(?:class|interface|enum|record)\s+([\w$]+)/.exec(r);
-  if (cls) return { kind: 'class', name: cls[1]!, header: r, modifiers, params: '' };
+  if (cls) return { kind: 'class', name: cls[1]!, header: r, modifiers, returnType: '', params: '' };
   const m = /^(?:<[^()]*>\s*)?(?:[\w$.]+(?:\s*<[^()]*>)?(?:\s*\[\s*\])*\s+)?([\w$]+)\s*\(/.exec(r);
   if (!m || KEYWORDS.has(m[1]!)) return null;
   const open = mods.length + m[0].length - 1;
   const close = matching(rest.mask, open);
   if (close < 0) return null;
   const after = rest.mask.slice(close + 1).trim();
-  if (after && !/^throws\s+[\w$.,\s<>]+$/.test(after)) return null;
-  return { kind: 'method', name: m[1]!, header: r, modifiers, params: rest.code.slice(open + 1, close).trim() };
+  if (after && !isThrowsClause(after)) return null;
+  const nameAt = m[0].lastIndexOf(m[1]!);
+  const returnType = nameAt > 0 ? r.slice(0, nameAt).trim().replace(/^<[^>]*>\s*/, '') : '';
+  return { kind: 'method', name: m[1]!, header: r, modifiers, returnType, params: rest.code.slice(open + 1, close).trim() };
+}
+
+function isThrowsClause(text: string): boolean {
+  let k = 0;
+  if (!text.startsWith('throws', k) || /[\w$]/.test(text[6] ?? '')) return false;
+  k += 6;
+  while (k < text.length && /\s/.test(text[k]!)) k++;
+  if (k >= text.length || !/[\w$.,<>]/.test(text[k]!)) return false;
+  for (; k < text.length; k++) if (!/[\w$.,<>\s]/.test(text[k]!)) return false;
+  return true;
 }
 
 /** The class or method a statement declares, with its annotations and body. */
@@ -91,7 +109,6 @@ function providers(src: Source): Providers {
   return out;
 }
 
-const TEST_ANNOTATION = /^(Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate|Theory|RetryingTest|CartesianTest|ArchTest|FuzzTest)$/;
 const JQWIK = /^(Property|Example)$/;
 const CONFIG_ANNOTATION = /^(Before\w*|After\w*|DataProvider|Factory|Parameters|BeforeEach|AfterEach)$/;
 
@@ -125,26 +142,109 @@ export function ifFailChecks(s: Stmt): Check[] {
   return out;
 }
 
-const ASSUME = /^(?:[\w.]+\.)?assume(?:True|False|That|NotNull|NoException)\s*\(/;
-const ABORT = /^(?:throw\s+(?:new\s+)?(?:[\w.]+\.)?(?:SkipException|AssumptionViolatedException|TestAbortedException|TestSkippedException)\b|(?:[\w.]+\.)?Assumptions\.abort\s*\()/;
+const ASSUME_NAME = /^assume[\w$]*/;
 
-/** A statement that skips the rest of the test: an assumption, or an exception that aborts it. */
-export function jvmSkip(mask: string): 'skip' | 'skipIf' | null {
-  if (ASSUME.test(mask)) return /^(?:[\w.]+\.)?(?:assumeTrue\s*\(\s*false|assumeFalse\s*\(\s*true)\s*[,)]/.test(mask) ? 'skip' : 'skipIf';
-  if (ABORT.test(mask)) return 'skip';
-  const c = ifCondition({ code: mask, mask });
-  if (c) {
-    const rest = mask.slice(c.end).trim().replace(/^\{\s*/, '');
-    if (ASSUME.test(rest) || ABORT.test(rest)) return 'skipIf';
+interface CallAt {
+  name: string;
+  open: number;
+  at: number;
+}
+
+/** Find a call by its method name, accepting Java type witnesses without regex backtracking. */
+function callNamed(mask: string, wanted: (name: string) => boolean): CallAt | null {
+  for (let i = 0; i < mask.length; i++) {
+    if (/[\w$]/.test(mask[i - 1] ?? '') || !/[\w$]/.test(mask[i]!)) continue;
+    let k = i;
+    while (k < mask.length && /[\w$]/.test(mask[k]!)) k++;
+    if (k === i) continue;
+    const name = mask.slice(i, k);
+    if (!wanted(name)) continue;
+    let j = k;
+    while (j < mask.length && /\s/.test(mask[j]!)) j++;
+    if (mask[j] === '<') {
+      j++;
+      while (j < mask.length && mask[j] !== '>') j++;
+      if (j >= mask.length) return null;
+      j++;
+      while (j < mask.length && /\s/.test(mask[j]!)) j++;
+    }
+    if (mask[j] === '(') return { name, open: j, at: i };
   }
   return null;
 }
 
-const LOG_ONLY = /^(?:(?:[\w$]+\.)*(?:printStackTrace|println|print|printf|trace|debug|info|warn|warning|error|fine|finer|finest|severe|log)\s*\(|(?:Log|Timber|android\.util\.Log)\.[a-z]+\s*\(|(?:return|continue|break)\b\s*(?:null|false|true|\(\s*\)|Unit)?\s*$|\(\s*\)$|Unit$)/;
+function hasAssumptionsAbort(mask: string): CallAt | null {
+  const call = callNamed(mask, (name) => name === 'abort');
+  if (!call) return null;
+  let k = call.at - 1;
+  while (k >= 0 && /\s/.test(mask[k]!)) k--;
+  if (mask[k] === '>') {
+    let depth = 1;
+    for (k--; k >= 0 && depth > 0; k--) {
+      if (mask[k] === '>') depth++;
+      else if (mask[k] === '<') depth--;
+    }
+    while (k >= 0 && /\s/.test(mask[k]!)) k--;
+  }
+  if (mask[k] !== '.') return null;
+  k--;
+  while (k >= 0 && /\s/.test(mask[k]!)) k--;
+  const end = k + 1;
+  while (k >= 0 && /[\w$.]/.test(mask[k]!)) k--;
+  return /(?:^|\.)Assumptions$/.test(mask.slice(k + 1, end)) ? call : null;
+}
+
+const ABORT_EXCEPTION = /\bthrow\s+(?:new\s+)?(?:[\w.]+\.)?(?:SkipException|AssumptionViolatedException|TestAbortedException|TestSkippedException)\b/;
+
+/** A statement that skips the rest of the test: an assumption, or an exception that aborts it. */
+export function jvmSkip(mask: string): 'skip' | 'skipIf' | null {
+  const assume = callNamed(mask, (name) => ASSUME_NAME.test(name));
+  if (assume) {
+    const close = matching(mask, assume.open);
+    const first = close < 0 ? '' : mask.slice(assume.open + 1, close).split(',')[0]!.trim();
+    return (assume.name === 'assumeTrue' && first === 'false') || (assume.name === 'assumeFalse' && first === 'true') ? 'skip' : 'skipIf';
+  }
+  if (hasAssumptionsAbort(mask) || ABORT_EXCEPTION.test(mask)) return 'skip';
+  const c = ifCondition({ code: mask, mask });
+  if (c) {
+    const rest = mask.slice(c.end).trim().replace(/^\{\s*/, '');
+    if (callNamed(rest, (name) => ASSUME_NAME.test(name)) || hasAssumptionsAbort(rest) || ABORT_EXCEPTION.test(rest)) return 'skipIf';
+  }
+  return null;
+}
+
+const LOG_ONLY = /^(?:(?:[\w$]+\.)*(?:printStackTrace|println|print|printf|trace|debug|info|warn|warning|error|fine|finer|finest|severe|log)\s*\(|(?:Log|Timber|android\.util\.Log)\.[a-z]+\s*\(|\(\s*\)$|Unit$)/;
+
+function quietReturn(text: string): boolean {
+  let k = 0;
+  const m = /^(return|continue|break)\b/.exec(text);
+  if (!m) return false;
+  k = m[0].length;
+  while (k < text.length && /\s/.test(text[k]!)) k++;
+  if (k === text.length) return true;
+  for (const value of ['null', 'false', 'true', 'Unit']) {
+    if (text.startsWith(value, k) && !/[\w$]/.test(text[k + value.length] ?? '')) {
+      k += value.length;
+      while (k < text.length && /\s/.test(text[k]!)) k++;
+      return k === text.length;
+    }
+  }
+  if (text[k] === '(') {
+    const close = matching(text, k);
+    if (close < 0 || text.slice(k + 1, close).trim()) return false;
+    k = close + 1;
+    while (k < text.length && /\s/.test(text[k]!)) k++;
+    return k === text.length;
+  }
+  return false;
+}
 
 /** A catch that does nothing but log, print or return. */
 export function quietBody(stmts: Stmt[]): boolean {
-  return [...walk(stmts)].every((x) => LOG_ONLY.test(x.mask.replace(/;$/, '').trim()) || !x.mask.replace(/;/g, '').trim());
+  return [...walk(stmts)].every((x) => {
+    const text = x.mask.replace(/;$/, '').trim();
+    return !text || LOG_ONLY.test(text) || quietReturn(text);
+  });
 }
 
 /** The try block ends by failing, as in `try { call(); fail("expected X"); } catch (X e) { }`. */
@@ -171,8 +271,84 @@ function expression(e: Ex): Ex {
   return m ? sliceEx(e, m[0].length) : e;
 }
 
+function isLambdaAssignment(mask: string): boolean {
+  let k = 0;
+  if (mask.startsWith('final') && !/[\w$]/.test(mask[5] ?? '')) {
+    k = 5;
+    while (k < mask.length && /\s/.test(mask[k]!)) k++;
+  }
+  let eq = -1;
+  let depth = 0;
+  for (let i = k; i < mask.length; i++) {
+    const ch = mask[i]!;
+    if ('([{'.includes(ch)) depth++;
+    else if (')]}'.includes(ch)) depth = Math.max(0, depth - 1);
+    else if (depth === 0 && ch === '=' && mask[i + 1] !== '=') {
+      eq = i;
+      break;
+    }
+  }
+  if (eq < 0) return false;
+  const left = mask.slice(k, eq).trim();
+  const name = /[\w$]+$/.exec(left)?.[0];
+  if (!name) return false;
+  const type = left.slice(0, left.length - name.length).trim();
+  if (!type || !/^[\w$.<>[\],?\s]+$/.test(type)) return false;
+  k = eq + 1;
+  while (k < mask.length && /\s/.test(mask[k]!)) k++;
+  if (mask[k] === '(') {
+    k++;
+    while (k < mask.length && mask[k] !== ')') {
+      if (mask[k] === '(') return false;
+      k++;
+    }
+    if (k >= mask.length) return false;
+    k++;
+  } else {
+    const start = k;
+    while (k < mask.length && /[\w$]/.test(mask[k]!)) k++;
+    if (k === start) return false;
+  }
+  while (k < mask.length && /\s/.test(mask[k]!)) k++;
+  return mask.startsWith('->', k);
+}
+
+/** True for `new Type<Args>(args) { ... }`, using one balanced scan per candidate. */
+function hasAnonymousClass(mask: string): boolean {
+  for (let i = 0; i + 3 <= mask.length; i++) {
+    if (mask.slice(i, i + 3) !== 'new' || /[\w$]/.test(mask[i - 1] ?? '') || /[\w$]/.test(mask[i + 3] ?? '')) continue;
+    let k = i + 3;
+    while (k < mask.length && /\s/.test(mask[k]!)) k++;
+    const type = k;
+    while (k < mask.length && /[\w$.]/.test(mask[k]!)) k++;
+    if (k === type) continue;
+    while (k < mask.length && /\s/.test(mask[k]!)) k++;
+    if (mask[k] === '<') {
+      const close = matching(mask, k);
+      if (close < 0) return false;
+      k = close + 1;
+      while (k < mask.length && /\s/.test(mask[k]!)) k++;
+    }
+    if (mask[k] !== '(') continue;
+    const close = matching(mask, k);
+    if (close < 0) return false;
+    k = close + 1;
+    while (k < mask.length && /\s/.test(mask[k]!)) k++;
+    if (mask[k] === '{') return true;
+    i = k - 1;
+  }
+  return false;
+}
+
+/** Whether a Java statement defines a helper whose failures do not belong to the enclosing test. */
+function isJavaHelperStatement(s: Stmt): boolean {
+  return isLambdaAssignment(s.mask) || hasAnonymousClass(s.mask) || /^(?:(?:static|final|abstract)\s+)*(?:class|interface|record|enum)\b/.test(s.mask);
+}
+
 function makeReader(text: string, src: Source): { reader: Reader; pending: Map<string, { checks: Check[]; line: number; text: string }> } {
   const ctx: Ctx = { style: styleOf(text, 'java'), lang: 'java' };
+  const annCtx: AnnotationContext = annotationContext(text);
+  const junit5 = ctx.style === 'junit5' && !/\bimport\s+org\.junit\.Test\b/.test(text);
   const testng = /\borg\.testng\b/.test(text);
   const jqwik = /\bnet\.jqwik\b/.test(text);
   const index = providers(src);
@@ -194,12 +370,16 @@ function makeReader(text: string, src: Source): { reader: Reader; pending: Map<s
       if (d.kind === 'class') {
         if (/\bextends\s+[\w$.]*TestCase\b/.test(d.header)) allPublic.set(key, 'junit3');
         else if (testng && d.anns.some((a) => a.name === 'Test')) allPublic.set(key, 'testng');
-        return [{ kind: 'suite', name: d.name, mods: annotationMods(d.anns), body: d.body }];
+        const mods = annotationMods(d.anns, annCtx);
+        const nested = at.suitePath.length > 0;
+        const nestedAnnotation = d.anns.some((a) => a.name === 'Nested' || annCtx.aliases.get(a.name)?.endsWith('.Nested') || annCtx.typeAliases.get(a.name)?.endsWith('.Nested'));
+        if (d.modifiers.includes('abstract') || d.modifiers.includes('private') || (junit5 && nested && (!nestedAnnotation || d.modifiers.includes('static')))) mods.push('skip');
+        return [{ kind: 'suite', name: d.name, mods: [...new Set(mods)], body: d.body }];
       }
       const style = allPublic.get(at.suitePath.join(' › '));
       const isPublic = d.modifiers.includes('public');
       const isTest =
-        d.anns.some((a) => TEST_ANNOTATION.test(a.name) || (jqwik && JQWIK.test(a.name))) ||
+        d.anns.some((a) => isTestAnnotation(a, annCtx) || (jqwik && JQWIK.test(a.name))) ||
         (style === 'junit3' && isPublic && /^test/.test(d.name) && !d.params && !d.modifiers.includes('static')) ||
         (style === 'testng' && isPublic && !d.modifiers.includes('static') && !d.anns.some((a) => CONFIG_ANNOTATION.test(a.name)));
       if (!isTest) return [];
@@ -207,7 +387,10 @@ function makeReader(text: string, src: Source): { reader: Reader; pending: Map<s
       const raises = annotationRaises(d.anns);
       if (raises) checks.push(raises);
       if (checks.length) pending.set(key, { checks, line: s.line, text: s.code.slice(0, d.body.open - s.start) });
-      const found: Found = { kind: 'test', name: d.name, mods: annotationMods(d.anns), body: d.body };
+      const mods = annotationMods(d.anns, annCtx);
+      const j5Annotation = d.anns.some((a) => isTestAnnotation(a, annCtx) && !annotationHasName(a, 'TestFactory', annCtx));
+      if (junit5 && j5Annotation && (d.modifiers.includes('private') || d.modifiers.includes('static') || d.modifiers.includes('abstract') || (!!d.returnType && d.returnType !== 'void'))) mods.push('skip');
+      const found: Found = { kind: 'test', name: d.name, mods: [...new Set(mods)], body: d.body };
       return [found];
     },
 
@@ -229,11 +412,7 @@ function makeReader(text: string, src: Source): { reader: Reader; pending: Map<s
     returns: returnsEarly,
 
     isHelper(s) {
-      return (
-        /^(?:final\s+)?[\w$.<>[\], ?]+\s+[\w$]+\s*=\s*(?:\([^()]*\)|[\w$]+)\s*->/.test(s.mask) ||
-        /\bnew\s+[\w$.]+(?:\s*<[^()]*>)?\s*\([^()]*\)\s*\{/.test(s.mask) ||
-        /^(?:(?:static|final|abstract)\s+)*(?:class|interface|record|enum)\b/.test(s.mask)
-      );
+      return isJavaHelperStatement(s);
     },
   };
   return { reader, pending };
@@ -247,9 +426,63 @@ export function addPending(model: TestFileModel, pending: Map<string, { checks: 
   }
 }
 
+/**
+ * Java turns Unicode escapes into characters before it recognizes comments. Preserve source
+ * offsets while exposing escaped line terminators to the reader; other escapes are left alone so
+ * a string's value cannot be changed by analysis.
+ */
+function decodeJavaLineEscapes(text: string): string {
+  const out = text.split('');
+  let state: 'code' | 'line' | 'block' | 'string' | 'char' = 'code';
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (state === 'string' || state === 'char') {
+      if (escaped) escaped = false;
+      else if (c === '\\') escaped = true;
+      else if ((state === 'string' && c === '"') || (state === 'char' && c === "'")) state = 'code';
+      continue;
+    }
+    if (state === 'line') {
+      if (c === '\n' || c === '\r') state = 'code';
+    } else if (state === 'block') {
+      if (c === '*' && text[i + 1] === '/') {
+        state = 'code';
+        i++;
+      }
+    } else if (c === '/' && text[i + 1] === '/') {
+      state = 'line';
+      i++;
+      continue;
+    } else if (c === '/' && text[i + 1] === '*') {
+      state = 'block';
+      i++;
+      continue;
+    } else if (c === '"') {
+      state = 'string';
+      continue;
+    } else if (c === "'") {
+      state = 'char';
+      continue;
+    }
+    if (c !== '\\' || text[i + 1] !== 'u') continue;
+    let j = i + 1;
+    while (text[j] === 'u') j++;
+    if (j + 4 > text.length || !/^[0-9a-fA-F]{4}$/.test(text.slice(j, j + 4))) continue;
+    const value = Number.parseInt(text.slice(j, j + 4), 16);
+    if (value !== 0x000a && value !== 0x000d) continue;
+    out[i] = '\n';
+    for (let k = i + 1; k < j + 4; k++) out[k] = ' ';
+    i = j + 3;
+    if (state === 'line') state = 'code';
+  }
+  return out.join('');
+}
+
 export function analyzeJavaTestFile(_file: string, text: string): TestFileModel {
-  const src = readSource(text, JAVA_SYNTAX);
-  const { reader, pending } = makeReader(text, src);
+  const decoded = decodeJavaLineEscapes(text);
+  const src = readSource(decoded, JAVA_SYNTAX);
+  const { reader, pending } = makeReader(decoded, src);
   const model = buildModel(src, reader);
   addPending(model, pending);
   return model;

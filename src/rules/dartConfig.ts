@@ -1,6 +1,7 @@
 import type { FileChange } from '../types.js';
 import type { ConfigReader } from './langConfig.js';
 import { clip, type Draft, maxOf, nowLink, parseYaml, renameViews, type RuleContext, stripBom, unreadableDraft } from './types.js';
+import path from 'node:path';
 
 /**
  * Dart and Flutter tool configs: `analysis_options.yaml` (lint presets, rules, analyzer error
@@ -27,10 +28,80 @@ function parse(text: string | null): Obj | null | 'broken' {
   }
 }
 
-function lineOf(text: string | null, needle: string): number {
-  if (!text || !needle) return 1;
-  const i = text.indexOf(needle);
-  return i < 0 ? 1 : text.slice(0, i).split('\n').length;
+function mergeOptions(baseOptions: Obj, overlay: Obj): Obj {
+  const out: Obj = { ...baseOptions };
+  for (const [key, value] of Object.entries(overlay)) {
+    if (isObj(out[key]) && isObj(value)) out[key] = mergeOptions(out[key] as Obj, value);
+    else out[key] = value;
+  }
+  return out;
+}
+
+function localInclude(from: string, include: string): string | null {
+  if (!include || include.startsWith('package:')) return null;
+  return path.posix.normalize(path.posix.join(path.posix.dirname(from), include));
+}
+
+function effectiveAnalysis(ctx: RuleContext, file: string, text: string | null, side: 'base' | 'head', seen = new Set<string>()): Obj {
+  if (text === null) return {};
+  const parsed = parse(text);
+  if (!isObj(parsed)) return {};
+  const token = `${side}:${file}`;
+  if (seen.has(token)) return parsed;
+  seen.add(token);
+  let out: Obj = {};
+  const includes = strings(parsed.include);
+  const effectiveIncludes: string[] = [];
+  for (const include of includes) {
+    const local = localInclude(file, include);
+    if (!local) {
+      effectiveIncludes.push(include);
+      continue;
+    }
+    const childText = side === 'base' ? ctx.cs.readBase(local) : ctx.cs.readHead(local);
+    if (childText === null) {
+      effectiveIncludes.push(include);
+      continue;
+    }
+    const child = effectiveAnalysis(ctx, local, childText, side, seen);
+    effectiveIncludes.push(...strings(child.include));
+    out = mergeOptions(out, child);
+  }
+  out = mergeOptions(out, parsed);
+  // A resolvable local include contributes its effective package includes, not its local path.
+  // Keep an explicit empty list for an empty local file so it cannot hide removed rules merely by
+  // being named in `include:`.
+  if (includes.length) out.include = [...new Set(effectiveIncludes)];
+  seen.delete(token);
+  return out;
+}
+
+const MAX_DRAFTS_PER_FILE = 256;
+
+function lineFinder(text: string | null): (needle: string) => number {
+  if (!text) return () => 1;
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) if (text[i] === '\n') starts.push(i + 1);
+  const lineAt = (offset: number) => {
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (starts[mid]! <= offset) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+  const cache = new Map<string, number>();
+  return (needle: string) => {
+    if (!needle) return 1;
+    const known = cache.get(needle);
+    if (known !== undefined) return known;
+    const i = text.indexOf(needle);
+    const line = i < 0 ? 1 : lineAt(i);
+    cache.set(needle, line);
+    return line;
+  };
 }
 
 // ------------------------------------------------------------------ analysis_options.yaml
@@ -72,8 +143,10 @@ const REMOVED_LINTS = new Set([
 ]);
 
 function analysisCompare(f: FileChange, b: Obj, a: Obj, out: Draft[]) {
+  const line = lineFinder(f.after);
+  let emitted = 0;
   const push = (rule: 'config/lint-weakened' | 'config/typecheck-loosened', message: string, needle: string, key: string, extra: Partial<Draft> = {}) =>
-    out.push({ rule, file: f.path, line: lineOf(f.after, needle), message, hint: 'Undo the change and fix what the analyzer reports.', key, ...extra });
+    emitted < MAX_DRAFTS_PER_FILE && (emitted++, out.push({ rule, file: f.path, line: line(needle), message, hint: 'Undo the change and fix what the analyzer reports.', key, ...extra }));
 
   // Presets
   const ib = strings(get(b, 'include'));
@@ -84,18 +157,17 @@ function analysisCompare(f: FileChange, b: Obj, a: Obj, out: Draft[]) {
     if (ia.includes(inc)) continue;
     const rank = presetRank(inc);
     if (!ia.length) push('config/lint-weakened', `Removed the lint preset ${inc} from ${f.path}, so its rules no longer run.`, 'include', `include:${inc}`);
-    else if (rank !== null && !unknownAfter && bestAfter < rank) push('config/lint-weakened', `Replaced the lint preset ${inc} with the smaller ${ia.join(', ')} in ${f.path}.`, 'include', `include:${inc}`, { evidence: { before: `include: ${inc}`, after: `include: ${ia.join(', ')}` } });
+    else if (rank !== null && bestAfter < rank) push('config/lint-weakened', `Replaced the lint preset ${inc} with the smaller ${ia.join(', ') || 'unranked includes'} in ${f.path}.`, 'include', `include:${inc}`, { evidence: { before: `include: ${inc}`, after: `include: ${ia.join(', ')}` } });
   }
 
   // Rules. A rule dropped from the list while a new preset comes in may well be in that preset.
   const rb = lintRules(b);
   const ra = lintRules(a);
-  const newPreset = ia.some((x) => !ib.includes(x));
   for (const [name, on] of rb) {
     if (!on || REMOVED_LINTS.has(name)) continue;
     const now = ra.get(name);
     if (now === false) push('config/lint-weakened', `Turned off lint rule ${name} in ${f.path}.`, name, `off:${name}`, { evidence: { before: `${name}: true`, after: `${name}: false` } });
-    else if (now === undefined && !newPreset) push('config/lint-weakened', `Lint rule ${name} is no longer enabled in ${f.path}.`, 'rules', `gone:${name}`, { severity: 'warning' });
+    else if (now === undefined && (!unknownAfter || !ib.some((x) => ia.includes(x) && presetRank(x) !== null))) push('config/lint-weakened', `Lint rule ${name} is no longer enabled in ${f.path}.`, 'rules', `gone:${name}`, { severity: 'warning' });
   }
 
   // Analyzer severities
@@ -144,13 +216,37 @@ const selectorTags = (v: unknown) => new Set(typeof v === 'string' ? (v.match(/[
 const skipped = (v: unknown) => v === true || (typeof v === 'string' && v.trim() !== '' && v !== 'false');
 
 function dartTestCompare(f: FileChange, b: Obj, a: Obj, out: Draft[]) {
+  const line = lineFinder(f.after);
+  let emitted = 0;
   const push = (message: string, needle: string, key: string, extra: Partial<Draft> = {}) =>
-    out.push({ rule: 'config/test-config-weakened', file: f.path, line: lineOf(f.after, needle), message, hint: 'Undo the change and make those tests pass.', key, ...extra });
+    emitted < MAX_DRAFTS_PER_FILE && (emitted++, out.push({ rule: 'config/test-config-weakened', file: f.path, line: line(needle), message, hint: 'Undo the change and make those tests pass.', key, ...extra }));
   if (!skipped(b.skip) && skipped(a.skip)) push(`Every test is now skipped by skip: in ${f.path}.`, 'skip', 'skip');
   const tags = (c: Obj) => (isObj(c.tags) ? c.tags : {});
   for (const [tag, cfg] of Object.entries(tags(a))) {
     if (skipped(get(cfg, 'skip')) && !skipped(get(tags(b)[tag], 'skip'))) push(`Tests tagged "${tag}" are now skipped (${f.path}).`, tag, `tag:${tag}`);
   }
+  const skipPaths = (root: unknown, pathParts: string[] = [], outMap = new Map<string, unknown>()) => {
+    if (Array.isArray(root)) {
+      for (const value of root) skipPaths(value, pathParts, outMap);
+      return outMap;
+    }
+    if (!isObj(root)) return outMap;
+    for (const [key, value] of Object.entries(root)) {
+      const next = [...pathParts, key];
+      if (key === 'skip') outMap.set(next.slice(0, -1).join('.'), value);
+      if (isObj(value) || Array.isArray(value)) skipPaths(value, next, outMap);
+    }
+    return outMap;
+  };
+  const beforeSkips = skipPaths(b);
+  for (const [where, value] of skipPaths(a)) {
+    if (!where || where === 'tags' || where.startsWith('tags.')) continue;
+    if (!skipped(value) || skipped(beforeSkips.get(where))) continue;
+    push(`Tests under ${where} are now skipped (${f.path}).`, where, `skip:${where}`);
+  }
+  const beforeTestOn = b.test_on ?? b.testOn;
+  const afterTestOn = a.test_on ?? a.testOn;
+  if (afterTestOn !== undefined && JSON.stringify(afterTestOn) !== JSON.stringify(beforeTestOn)) push(`Tests are now restricted by test_on in ${f.path}.`, 'test_on', 'test_on');
   for (const key of ['exclude_tags', 'exclude-tags']) {
     const had = selectorTags(b[key]);
     const added = [...selectorTags(a[key])].filter((t) => !had.has(t));
@@ -162,24 +258,30 @@ function dartTestCompare(f: FileChange, b: Obj, a: Obj, out: Draft[]) {
   const paths = (c: Obj) => strings(c.paths);
   const now = new Set(paths(a));
   for (const p of paths(b)) if (now.size && !now.has(p)) push(`Tests in "${p}" are no longer run (removed from paths in ${f.path}).`, 'paths', `paths:${p}`);
+  for (const key of ['filename', 'paths']) {
+    if (b[key] === undefined && a[key] !== undefined) push(`${f.path} now limits tests with ${key}: ${clip(String(a[key]), 80)}.`, key, `new:${key}`);
+  }
+  if (b.filename !== undefined && a.filename !== undefined && JSON.stringify(b.filename) !== JSON.stringify(a.filename)) push(`${f.path} changed filename selection to ${clip(String(a.filename), 80)}.`, 'filename', 'filename:changed');
   const retry = (c: Obj) => (typeof c.retry === 'number' ? c.retry : 0);
   if (retry(a) > retry(b)) push(`Raised test retries to ${retry(a)} (was ${retry(b)}) in ${f.path}, which hides flaky failures.`, 'retry', 'retry', { severity: 'warning' });
 }
 
 // ------------------------------------------------------------------ the reader
 
-/** Whether a folder above `p` still has an analysis_options.yaml, which the analyzer then uses. */
-function parentOptions(ctx: RuleContext, p: string): boolean {
-  const dirs = p.split('/').slice(0, -2);
-  for (let k = dirs.length; k >= 0; k--) {
+/** The nearest parent analysis_options.yaml and its effective options. */
+function parentOptions(ctx: RuleContext, p: string): { path: string; options: Obj } | null {
+  const dirs = p.split('/').slice(0, -1);
+  for (let k = dirs.length - 1; k >= 0; k--) {
     const candidate = [...dirs.slice(0, k), 'analysis_options.yaml'].join('/');
-    if (ctx.cs.readHead(candidate) !== null) return true;
+    const text = ctx.cs.readHead(candidate);
+    if (text !== null) return { path: candidate, options: effectiveAnalysis(ctx, candidate, text, 'head') };
   }
-  return false;
+  return null;
 }
 
 function check(ctx: RuleContext, f: FileChange, out: Draft[]) {
-  const before = f.status === 'added' ? null : parse(f.before);
+  const parent = ANALYSIS.test(f.path) ? parentOptions(ctx, f.path) : null;
+  const before = f.status === 'added' ? (parent?.options ?? {}) : parse(f.before);
   const after = f.status === 'deleted' ? null : parse(f.after);
   if (f.status !== 'deleted' && (after === 'broken' || after === null)) {
     if (!nowLink(f) && (f.status === 'added' || (before !== null && before !== 'broken'))) out.push(unreadableDraft('config/unreadable', f.path, f.status === 'added'));
@@ -193,7 +295,11 @@ function check(ctx: RuleContext, f: FileChange, out: Draft[]) {
     return;
   }
   if (!after || after === 'broken') return;
-  if (ANALYSIS.test(f.path)) analysisCompare(f, before, after, out);
+  if (ANALYSIS.test(f.path)) {
+    const oldOptions = f.status === 'added' ? before : effectiveAnalysis(ctx, f.path, f.before, 'base');
+    const newOptions = effectiveAnalysis(ctx, f.path, f.after, 'head');
+    analysisCompare(f, oldOptions, newOptions, out);
+  }
   else dartTestCompare(f, before, after, out);
 }
 

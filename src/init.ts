@@ -579,6 +579,7 @@ permissions:
 jobs:
   goalposts:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/setup-node@v4
         with:

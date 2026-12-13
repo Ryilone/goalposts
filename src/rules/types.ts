@@ -9,6 +9,8 @@ export interface RuleContext {
   m: Matchers;
   /** Changed files minus ignored paths. */
   files: FileChange[];
+  /** Paths directly inside a folder in either snapshot, when a full tree is available. */
+  filesIn?(dir: string): string[];
   online: boolean;
   /** Each rule's built-in severity, before any config. */
   ruleDefaults: Map<string, Severity>;

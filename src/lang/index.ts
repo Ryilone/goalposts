@@ -123,7 +123,8 @@ export const LANGUAGES: Language[] = [
       { rule: 'suppress/type-check', re: /@(?:java\.lang\.)?SuppressWarnings\b(?!\s*\(\s*(?:value\s*=\s*)?\{?\s*"(?:PMD|checkstyle|CheckStyle|squid:|java:S|[Ss]onar))/, label: '@SuppressWarnings', hint: 'Remove the annotation and fix the compiler warning.' },
       { rule: 'suppress/lint', re: /@(?:java\.lang\.)?SuppressWarnings\s*\(\s*(?:value\s*=\s*)?\{?\s*"(?:PMD|checkstyle|CheckStyle|squid:|java:S|[Ss]onar)/, label: '@SuppressWarnings for PMD, Checkstyle or Sonar', hint: 'Remove the annotation and fix the lint finding.' },
       { rule: 'suppress/lint', re: /@(?:[\w.]+\.)?SuppressFBWarnings\b/, label: '@SuppressFBWarnings', hint: 'Remove the annotation and fix what SpotBugs reports.' },
-      { rule: 'suppress/lint', re: /\/\/.*\bNOSONAR\b/, label: '// NOSONAR', hint: 'Remove the comment and fix the Sonar finding.' },
+      // Do not let a run of `//` restart a greedy search at every slash.
+      { rule: 'suppress/lint', re: /\/\/(?:[^\/\r\n]|\/(?!\/))*\bNOSONAR\b/, label: '// NOSONAR', hint: 'Remove the comment and fix the Sonar finding.' },
       { rule: 'suppress/lint', re: /\/\/\s*NOPMD\b/, label: '// NOPMD', hint: 'Remove the comment and fix the PMD finding.' },
       { rule: 'suppress/lint', re: /\/\/\s*noinspection\b/, label: '//noinspection', hint: 'Remove the comment and fix the inspection finding.' },
       { rule: 'suppress/lint', re: /\/[/*]\s*CHECKSTYLE\s*[:.]\s*OFF\b/i, label: 'CHECKSTYLE:OFF', hint: 'Remove the comment and fix the Checkstyle findings.' },
@@ -226,12 +227,14 @@ export const LANGUAGES: Language[] = [
     subjectsOf: rustSubjects,
     labels: { fileSuite: 'a file-wide #![cfg(...)] attribute' },
     suppressions: [
-      { rule: 'suppress/lint', re: /#!\s*\[\s*(?:allow|expect)\s*\(|#!\s*\[\s*cfg_attr\s*\(.*\b(?:allow|expect)\s*\(/, label: '#![allow(...)] (whole crate or module)', severity: 'error', code: true, hint: 'Remove the attribute and fix the lint warnings it hides.' },
-      { rule: 'suppress/lint', re: /#\s*\[\s*allow\s*\(|#\s*\[\s*cfg_attr\s*\(.*\ballow\s*\(/, label: '#[allow(...)]', code: true, hint: 'Remove the attribute and fix the lint warning.' },
-      { rule: 'suppress/lint', re: /#\s*\[\s*expect\s*\(|#\s*\[\s*cfg_attr\s*\(.*\bexpect\s*\(/, label: '#[expect(...)]', code: true, hint: 'Remove the attribute and fix the lint warning.' },
+      // Attribute bodies are capped so an unclosed cfg_attr does not make every later opener
+      // rescan the whole line.
+      { rule: 'suppress/lint', re: /#!\s*\[\s*(?:allow|expect)\s*\(|#!\s*\[\s*cfg_attr\s*\([^()\r\n]{0,4096}\b(?:allow|expect)\s*\(/, label: '#![allow(...)] (whole crate or module)', severity: 'error', code: true, hint: 'Remove the attribute and fix the lint warnings it hides.' },
+      { rule: 'suppress/lint', re: /#\s*\[\s*allow\s*\(|#\s*\[\s*cfg_attr\s*\([^()\r\n]{0,4096}\ballow\s*\(/, label: '#[allow(...)]', code: true, hint: 'Remove the attribute and fix the lint warning.' },
+      { rule: 'suppress/lint', re: /#\s*\[\s*expect\s*\(|#\s*\[\s*cfg_attr\s*\([^()\r\n]{0,4096}\bexpect\s*\(/, label: '#[expect(...)]', code: true, hint: 'Remove the attribute and fix the lint warning.' },
       {
         rule: 'suppress/coverage',
-        re: /#!?\s*\[\s*(?:coverage\s*\(\s*off\s*\)|no_coverage\b|cfg_attr\s*\(.*\bcoverage\s*\(\s*off\s*\)|cfg\s*\(\s*not\s*\(\s*tarpaulin_include\s*\)\s*\)|tarpaulin\s*::\s*skip\b)/,
+        re: /#!?\s*\[\s*(?:coverage\s*\(\s*off\s*\)|no_coverage\b|cfg_attr\s*\([^()\r\n]{0,4096}\bcoverage\s*\(\s*off\s*\)|cfg\s*\(\s*not\s*\(\s*tarpaulin_include\s*\)\s*\)|tarpaulin\s*::\s*skip\b)/,
         label: 'coverage(off)',
         code: true,
         hint: 'Test the code instead of hiding it from coverage.',

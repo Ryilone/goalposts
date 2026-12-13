@@ -452,27 +452,147 @@ Object.setPrototypeOf(SUITES, null);
 const INCLUDES = new Set(['it_behaves_like', 'it_should_behave_like', 'include_examples']);
 
 /** Metadata on an example or group: `:focus`, `skip: "why"`, `if: cond`. Returns the description arguments and modifiers. */
+interface RubyMetaKey {
+  key: string;
+  end: number;
+  symbol: boolean;
+  quoted: boolean;
+}
+
+/** Reads a Ruby symbol, quoted symbol/string key, or bare keyword from the start of an argument. */
+function rubyMetaKey(raw: string): RubyMetaKey | null {
+  const text = raw.trim();
+  let k = 0;
+  let symbol = false;
+  let quoted = false;
+  if (text[k] === ':') {
+    symbol = true;
+    k++;
+  }
+  const q = text[k];
+  if (q === '"' || q === "'") {
+    quoted = true;
+    const from = ++k;
+    while (k < text.length) {
+      if (text[k] === '\\') {
+        k += 2;
+        continue;
+      }
+      if (text[k] === q) {
+        const value = text.slice(from, k).replace(/\\([\\'\"])/g, '$1');
+        return { key: value, end: k + 1, symbol, quoted };
+      }
+      k++;
+    }
+    return null;
+  }
+  const m = /^[A-Za-z_]\w*[?!]?/.exec(text.slice(k));
+  return m ? { key: m[0]!, end: k + m[0].length, symbol, quoted } : null;
+}
+
+function metaValueTruthy(value: string): boolean {
+  return !/^(?:false|nil)$/.test(norm(value));
+}
+
+/** Ruby metadata hashes are sometimes blanked by the shared block mask; split their source text safely. */
+function rubyMetaParts(text: string): Array<[number, number]> {
+  const out: Array<[number, number]> = [];
+  let from = 0;
+  const stack: string[] = [];
+  let quote = '';
+  for (let k = 0; k < text.length; k++) {
+    const ch = text[k]!;
+    if (quote) {
+      if (ch === '\\') k++;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if ('([{'.includes(ch)) stack.push(ch);
+    else if (')]}'.includes(ch)) stack.pop();
+    else if (ch === ',' && stack.length === 0) {
+      if (text.slice(from, k).trim()) out.push([from, k]);
+      from = k + 1;
+    }
+  }
+  if (text.slice(from).trim()) out.push([from, text.length]);
+  return out;
+}
+
+function rubyMetaMatching(text: string): number {
+  const close = text[0] === '{' ? '}' : text[0] === '[' ? ']' : text[0] === '(' ? ')' : '';
+  if (!close) return -1;
+  let depth = 0;
+  let quote = '';
+  for (let k = 0; k < text.length; k++) {
+    const ch = text[k]!;
+    if (quote) {
+      if (ch === '\\') k++;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === text[0]) depth++;
+    else if (ch === close && --depth === 0) return k;
+  }
+  return -1;
+}
+
 function metadata(args: Ex[]): { desc: Ex[]; mods: string[] } {
   const desc: Ex[] = [];
   const mods: string[] = [];
-  const truthy = (v: string) => !/^(false|nil)$/.test(norm(v));
-  for (const arg of args) {
-    const t = arg.mask.trim();
-    const sym = /^:(\w+)$/.exec(t);
-    const pair = /^(?::(\w+)\s*=>|(\w+):(?!:))\s*/.exec(t);
-    if (sym) {
-      if (sym[1] === 'skip') mods.push('skip');
-      else if (sym[1] === 'pending') mods.push('fails');
-      else if (sym[1] === 'focus') mods.push('only');
-    } else if (pair) {
-      const key = pair[1] ?? pair[2]!;
-      const value = arg.code.trim().slice(pair[0].length);
-      if (key === 'skip' && truthy(value)) mods.push('skip');
-      else if (key === 'pending' && truthy(value)) mods.push('fails');
-      else if (key === 'focus' && truthy(value)) mods.push('only');
-      else if (key === 'if') mods.push(/^true$/.test(norm(value)) ? '' : /^(false|nil)$/.test(norm(value)) ? 'skip' : 'skipIf');
-      else if (key === 'unless') mods.push(/^(false|nil)$/.test(norm(value)) ? '' : /^true$/.test(norm(value)) ? 'skip' : 'skipIf');
-    } else desc.push(arg);
+  const parts: Ex[] = [];
+  /** Unwrap a braced hash or a double-splat hash, preserving each top-level pair. */
+  const collect = (arg: Ex) => {
+    let t = arg.code.trim();
+    while (t.startsWith('**')) t = t.slice(2).trimStart();
+    const close = rubyMetaMatching(t);
+    if (!t.startsWith('{') || close !== t.length - 1) {
+      parts.push(arg);
+      return;
+    }
+    const inner = t.slice(1, -1);
+    const spans = rubyMetaParts(inner);
+    // `{:skip, true}` / `{"skip", true}` is a tuple, not two independent metadata arguments.
+    if (spans.length === 2) {
+      const firstCode = inner.slice(spans[0]![0], spans[0]![1]);
+      const key = rubyMetaKey(firstCode);
+      if (key?.symbol || key?.quoted) {
+        parts.push({ code: `${firstCode} => ${inner.slice(spans[1]![0], spans[1]![1])}`, mask: `${firstCode} => ${inner.slice(spans[1]![0], spans[1]![1])}` });
+        return;
+      }
+    }
+    const innerEx: Ex = { code: inner, mask: inner };
+    for (const [from, to] of spans) collect(sliceEx(innerEx, from, to));
+  };
+  args.forEach(collect);
+
+  const apply = (key: string, value: string | undefined) => {
+    if (key === 'skip' && (value === undefined || metaValueTruthy(value))) mods.push('skip');
+    else if (key === 'pending' && (value === undefined || metaValueTruthy(value))) mods.push('fails');
+    else if (key === 'focus' && (value === undefined || metaValueTruthy(value))) mods.push('only');
+    else if (key === 'if' && value !== undefined) mods.push(/^true$/.test(norm(value)) ? '' : /^(false|nil)$/.test(norm(value)) ? 'skip' : 'skipIf');
+    else if (key === 'unless' && value !== undefined) mods.push(/^(false|nil)$/.test(norm(value)) ? '' : /^true$/.test(norm(value)) ? 'skip' : 'skipIf');
+  };
+  for (const arg of parts) {
+    const text = arg.code.trim();
+    const key = rubyMetaKey(text);
+    if (!key) {
+      desc.push(arg);
+      continue;
+    }
+    const tail = text.slice(key.end).trimStart();
+    const op = tail.startsWith('=>') ? 2 : tail.startsWith(':') && !tail.startsWith('::') ? 1 : 0;
+    if (op) apply(key.key, tail.slice(op).trim());
+    else if (key.symbol) apply(key.key, undefined);
+    else if (key.quoted && key.key === 'skip') desc.push(arg);
+    else desc.push(arg);
   }
   return { desc, mods: mods.filter(Boolean) };
 }
@@ -530,9 +650,54 @@ function wordLists(e: Ex): Ex {
 const FAILS = /^\s*(?:flunk\b(?![?!:=.])|fail\b(?![?!:=.])(?=[ \t]*(?:\(?[ \t]*["'%]|\n|$|(?:if|unless)\b)))/;
 const fails = (e: { code: string }) => FAILS.test(e.code);
 
+/** Exceptions used by Minitest and RSpec to terminate an example as skipped/pending. */
+const SKIP_RAISE = /^\s*raise\s+(?:new\s+)?(?:::)?(?:Minitest::Skip|(?:RSpec(?:::\w+)*::)(?:Skip\w*|Skipped\w*|Pending\w*)(?:Error)?)\b/;
+
 const ASSIGN = /^\s*[@$]?[A-Za-z_]\w*\s*(?:\|\||&&)?=(?![=~>])\s*/;
 
+interface RubyClassState {
+  visibility: 'public' | 'private' | 'protected';
+  nonPublic: Set<string>;
+  /** Visibility already resolved for test methods, including `private :test_name` after a def. */
+  testVisibility: Map<string, boolean>;
+}
+
+const TEST_BASE = /(?:TestCase|(?:^|::)Test)$/;
+
+function rubyClassHeader(head: string): { name: string; parent: string } | null {
+  const m = /^class\s+([A-Z][\w:]*)\s*(?:<\s*([A-Z][\w:]*(?:\s*::\s*[A-Z][\w:]*)*))?/.exec(head);
+  if (!m) return null;
+  return { name: m[1]!, parent: (m[2] ?? '').replace(/\s+/g, '') };
+}
+
+function rubyClassState(body: EBlock): RubyClassState {
+  let visibility: RubyClassState['visibility'] = 'public';
+  const nonPublic = new Set<string>();
+  const testVisibility = new Map<string, boolean>();
+  for (const member of body.body) {
+    const first = openers(member)[0];
+    const method = first?.kw === 'def' ? /^def\s+(test_\w*[?!]?)/.exec(first.head)?.[1] : undefined;
+    if (method) {
+      testVisibility.set(method, visibility !== 'public' || nonPublic.has(method));
+      continue;
+    }
+    const directive = /^\s*(private|protected|public)\b/.exec(member.mask)?.[1] as RubyClassState['visibility'] | undefined;
+    if (!directive) continue;
+    const names = [...member.mask.slice(directive.length).matchAll(/:([A-Za-z_]\w*[?!]?)/g)].map((x) => x[1]!);
+    if (names.length) {
+      for (const name of names) {
+        if (directive === 'public') nonPublic.delete(name);
+        else nonPublic.add(name);
+        if (testVisibility.has(name)) testVisibility.set(name, directive !== 'public');
+      }
+    } else visibility = directive;
+  }
+  return { visibility, nonPublic, testVisibility };
+}
+
 function makeReader(src: EndSource, declared: Array<{ s: Stmt; body: EBlock; name: string }>): Reader {
+  const classStates = new Map<string, RubyClassState>();
+  const classKey = (suitePath: string[]) => suitePath.join(' › ');
   /** Heredoc openers in an argument, replaced by the heredoc's text so a changed body reads as a changed expectation. */
   const withHeredocs = (s: Stmt, args: string): string => {
     if (!/<<[~-]?/.test(args)) return args;
@@ -551,12 +716,32 @@ function makeReader(src: EndSource, declared: Array<{ s: Stmt; body: EBlock; nam
       if (first?.kw === 'def' && first.at === s.start) {
         const m = /^def\s+(test_\w*[?!]?)/.exec(first.head);
         if (!m) return [];
+        const state = classStates.get(classKey(at.suitePath));
+        const nonPublic = !!state && (state.testVisibility.get(m[1]!) ?? (state.visibility !== 'public' || state.nonPublic.has(m[1]!)));
         declared.push({ s, body: first, name: m[1]! });
-        return [{ kind: 'test', name: m[1]!, mods: [], body: first }];
+        return [{ kind: 'test', name: m[1]!, mods: nonPublic ? ['skip'] : [], body: first }];
       }
       if (first?.kw === 'class' && first.at === s.start) {
-        const m = /^class\s+([A-Z][\w:]*)/.exec(first.head);
-        return m ? [{ kind: 'suite', name: m[1]!, mods: [], body: first }] : [];
+        const header = rubyClassHeader(first.head);
+        if (!header) return [];
+        classStates.set(classKey([...at.suitePath, header.name]), rubyClassState(first));
+        const mods = /Test$/.test(header.name) && !TEST_BASE.test(header.parent) ? ['skip'] : [];
+        return [{ kind: 'suite', name: header.name, mods, body: first }];
+      }
+      const classState = classStates.get(classKey(at.suitePath));
+      if (classState && first?.kw !== 'def' && first?.kw !== 'class') {
+        const visibility = /^\s*(private|protected|public)\b/.exec(s.mask)?.[1] as RubyClassState['visibility'] | undefined;
+        if (visibility) {
+          const rest = s.mask.slice(visibility.length);
+          const names = [...rest.matchAll(/:([A-Za-z_]\w*[?!]?)/g)].map((x) => x[1]!);
+          if (names.length) {
+            for (const name of names) {
+              if (visibility === 'public') classState.nonPublic.delete(name);
+              else classState.nonPublic.add(name);
+            }
+          } else classState.visibility = visibility;
+          return [];
+        }
       }
       const link = calls(flat(s), 'ruby').links[0];
       if (!link) return [];
@@ -593,7 +778,7 @@ function makeReader(src: EndSource, declared: Array<{ s: Stmt; body: EBlock; nam
       // `do_thing rescue nil` hides any error; `x = parse(y) rescue nil` keeps a value to check.
       if (modifier === 'rescue' && !ASSIGN.test(core.mask)) tc.swallowingTry.push(s.line);
       // `skip "why" if cond`
-      if ((modifier === 'if' || modifier === 'unless') && /^\s*(skip|omit|pend)\b(?![?!:=.])/.test(core.mask)) {
+      if ((modifier === 'if' || modifier === 'unless') && /^\s*(skip|skip_until|omit|omit_if|omit_unless|pend|pend_if|pend_unless)\b(?![?!:=.])/.test(core.mask)) {
         tc.modifiers.push('skipIf');
         return [];
       }
@@ -657,16 +842,19 @@ function makeReader(src: EndSource, declared: Array<{ s: Stmt; body: EBlock; nam
 
     skip(s) {
       const { e, modifier } = withoutModifier(flat(s));
-      const m = /^\s*(skip|pending|omit|pend)\b(?![?!:=.])/.exec(e.mask);
+      if (SKIP_RAISE.test(e.mask)) return 'skip';
+      const m = /^\s*(skip|skip_until|pending|omit|omit_if|omit_unless|pend|pend_if|pend_unless)\b(?![?!:=.])/.exec(e.mask);
       if (!m) return null;
       if (m[1] === 'pending') return 'fails';
-      return modifier === 'if' || modifier === 'unless' ? null : 'skip';
+      if (/^(?:omit_|pend_)/.test(m[1]!) || modifier === 'if' || modifier === 'unless') return 'skipIf';
+      return 'skip';
     },
 
     swallows: swallowsIn,
 
     returns(s) {
       if (/^\s*(return|next)\b(?![?!:])/.test(s.mask)) return true;
+      if (/^\s*raise\b/.test(s.mask) && !SKIP_RAISE.test(s.mask)) return true;
       const b = openers(s)[0];
       return !!b && b.at === s.start && (b.kw === 'if' || b.kw === 'unless') && b.body.some((x) => /^\s*(return|next)\b(?![?!:])/.test(x.mask)) && !b.body.some((x) => fails(x));
     },
@@ -719,27 +907,51 @@ export function rubySubjects(testPath: string): string[] {
 const COPS = /#\s*rubocop\s*:\s*(?:disable|todo)\s+([^#\n]*)/;
 const copList = (text: string) => text.split(',').map((c) => c.trim().split(/\s+/)[0]!).filter(Boolean);
 
+const disableToEndCache = new WeakMap<string[], Uint8Array>();
+const nocovPrefixCache = new WeakMap<string[], Uint32Array>();
+
+/** Computes which own-line disable directives have no matching enable later in one reverse pass. */
+function disabledToEndFlags(lines: string[]): Uint8Array {
+  const cached = disableToEndCache.get(lines);
+  if (cached) return cached;
+  const flags = new Uint8Array(lines.length);
+  const enabled = new Set<string>();
+  let allEnabled = false;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    if (/^\s*#/.test(line)) {
+      const cops = copList(COPS.exec(line)?.[1] ?? '');
+      if (cops.length && !cops.every((c) => SIGIL_COP.test(c)) && !allEnabled && !cops.some((c) => enabled.has(c))) flags[i] = 1;
+      const m = /#\s*rubocop\s*:\s*enable\s+([^#\n]*)/.exec(line);
+      if (m) {
+        const next = copList(m[1]!);
+        if (next.includes('all')) allEnabled = true;
+        for (const cop of next) enabled.add(cop);
+      }
+    }
+  }
+  disableToEndCache.set(lines, flags);
+  return flags;
+}
+
 /** An own-line `# rubocop:disable X` with no later `# rubocop:enable X`: X is off to the end of the file. */
 function disabledToEnd(lines: string[], i: number): boolean {
-  const line = lines[i]!;
-  if (!/^\s*#/.test(line)) return false;
-  const cops = copList(COPS.exec(line)?.[1] ?? '');
-  // Sorbet's sigil cops only look at the `# typed:` line, so the range of the directive changes nothing.
-  if (!cops.length || cops.every((c) => SIGIL_COP.test(c))) return false;
-  for (let j = i + 1; j < lines.length; j++) {
-    const m = /#\s*rubocop\s*:\s*enable\s+([^#\n]*)/.exec(lines[j]!);
-    if (!m) continue;
-    const enabled = copList(m[1]!);
-    if (enabled.includes('all') || cops.some((c) => enabled.includes(c))) return false;
-  }
-  return true;
+  return !!disabledToEndFlags(lines)[i];
 }
 
 /** `:nocov:` comes in pairs; the first of each pair starts the hidden region. */
 function opensRegion(lines: string[], i: number): boolean {
-  let n = 0;
-  for (let j = 0; j <= i; j++) if (/#\s*:nocov:/.test(lines[j]!)) n++;
-  return n % 2 === 1;
+  let prefix = nocovPrefixCache.get(lines);
+  if (!prefix) {
+    prefix = new Uint32Array(lines.length);
+    let n = 0;
+    for (let j = 0; j < lines.length; j++) {
+      if (/#\s*:nocov:/.test(lines[j]!)) n++;
+      prefix[j] = n;
+    }
+    nocovPrefixCache.set(lines, prefix);
+  }
+  return !!(prefix[i]! & 1);
 }
 
 const SIGIL_COP = /^Sorbet\/\w*Sigil$/;
