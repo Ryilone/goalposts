@@ -1,10 +1,10 @@
 import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { buildChangeSet, singleFileChange } from '../changeset.js';
 import { CONFIG_FILE, foldCase, loadConfig, Matchers, SHARED_ACCEPT_FILE } from '../config.js';
 import { blocking, runChecks } from '../engine.js';
-import { blobId, entryMode, hashBytes, headState, pinPaths, readBlob, readPolicyBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, spellingIn, UntrustedRepoError, worktreeMode } from '../git.js';
+import { blobId, entryMode, hashBytes, headState, pinPaths, readBlob, readPolicyBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, spellingIn, UntrustedRepoError, withoutSparse, worktreeMode } from '../git.js';
 import { formatForAgent } from '../output/text.js';
 import { configRules } from '../rules/config.js';
 import { ciRules } from '../rules/ci.js';
@@ -12,7 +12,7 @@ import { guardRules, LEFTHOOK_MAIN } from '../rules/guard.js';
 import { suppressRules } from '../rules/suppress.js';
 import { testRules } from '../rules/tests.js';
 import { clip } from '../rules/types.js';
-import { acceptedFile, acceptKey, appendHistory, canonicalPath, loadAccepted, loadSession, loadTask, recordedSessionRoot, recordSessionRoot, sameStart, saveLastReport, updateSession, type Session } from '../store.js';
+import { acceptedFile, acceptKey, type AcceptedEntry, appendHistory, canonicalPath, loadAccepted, loadSession, loadTask, recordedSessionRoot, recordSessionRoot, sameStart, saveLastReport, updateSession, type Session } from '../store.js';
 import type { ChangeSet } from '../types.js';
 import { inert } from '../output/inert.js';
 
@@ -103,7 +103,12 @@ export function findRoot(...dirs: Array<string | undefined>): string | null {
  */
 export function sessionRoot(agent: string, id: string, hostDir: string | undefined, find: () => string | null, opts: { fresh?: boolean } = {}): string | null {
   // A new session starts in the repository found now, and startSession records it.
-  const recorded = hostDir && !opts.fresh ? recordedSessionRoot(agent, id, hostDir) : null;
+  let recorded: { root: string; real: string } | null = null;
+  try {
+    recorded = hostDir && !opts.fresh ? recordedSessionRoot(agent, id, hostDir) : null;
+  } catch (e) {
+    throw new UntrustedRepoError((e as Error).message);
+  }
   if (!recorded) return find();
   const { root, real } = recorded;
   let now: string;
@@ -171,11 +176,21 @@ export function startSession(ref: SessionRef, opts: { restart?: boolean; fresh?:
   // The rules and the last commit first, in a record of their own: Cursor doesn't wait for this
   // hook, so a commit the agent makes during a slow snapshot must become neither the commit the
   // session's rules are read from nor, through a record rebuilt from HEAD, where it starts.
+  const startedAt = new Date().toISOString();
   const { commit, tree: head } = headState(ref.root);
   const token = randomBytes(8).toString('hex');
-  const record: Session = { id: ref.id, baseTree: head, policyTree: pinPolicy(ref.root, head, ref.hostDir), startedAt: new Date().toISOString(), agent: ref.agent, blocks: 0, acceptedSeen: loadAccepted(ref.root).map(acceptKey), starting: token, generation: token };
-  // Another start of this session may have made it meanwhile: then that one is the start.
-  const made = updateSession(ref.root, ref.id, (now) => (now && !over ? now : record));
+  // Without the files a sparse checkout keeps off the disk, which the snapshots leave out as well.
+  const record: Session = { id: ref.id, baseTree: withoutSparse(ref.root, head), policyTree: pinPolicy(ref.root, head, ref.hostDir), startedAt, agent: ref.agent, blocks: 0, acceptedSeen: loadAccepted(ref.root).map(acceptKey), starting: token, generation: token };
+  const made = updateSession(ref.root, ref.id, (now) => {
+    if (!now) return record;
+    // Rebuilt from HEAD by another hook while this start got ready (Cursor doesn't wait for it):
+    // no start of its own, so this one is, from the commit it began on.
+    if (now.rebuilt && !existing) return record;
+    // Another start of this session made it meanwhile: that one is the start. With restart, the
+    // later of two restarts is, whichever got here first.
+    if (!over) return now;
+    return now.startedAt > startedAt ? now : record;
+  });
   if (made?.starting !== token) return SESSION_NOTE;
   const snapshot = snapshotWorktree(ref.root, SESSION_SNAPSHOT);
   // A commit or checkout while the snapshot was taken may be in it: the session then starts at the
@@ -190,14 +205,18 @@ export function startSession(ref: SessionRef, opts: { restart?: boolean; fresh?:
   // Unless a later start has taken over the record since.
   updateSession(ref.root, ref.id, (now) => {
     if (now?.starting !== token) return now;
-    const { starting: _, ...rest } = now;
-    return moved ? { ...rest, pending: [...(now.pending ?? []), MOVED_NOTE] } : { ...rest, baseTree: snapshot };
+    const { starting: _, overlapped, ...rest } = now;
+    if (moved) return { ...rest, pending: [...(now.pending ?? []), MOVED_NOTE] };
+    if (overlapped) return { ...rest, pending: [...(now.pending ?? []), OVERLAP_NOTE] };
+    return { ...rest, baseTree: snapshot };
   });
   return SESSION_NOTE;
 }
 
 const MOVED_NOTE =
   'goalposts: a commit was made, or another branch checked out, while this session was starting, so it is checked against the last commit before that. Files that were already changed when it started show as its changes.';
+const OVERLAP_NOTE =
+  'goalposts: the agent was already at work while this session was starting, so it is checked against the last commit before that. Files that were already changed when it started show as its changes.';
 const UNFINISHED_NOTE =
   "goalposts: this session's start hadn't finished recording the working tree, so it was checked against the last commit when it started. Files that were already changed then show as its changes.";
 /** Longer than any host lets a start hook run: a start marked as running this long was stopped. */
@@ -212,8 +231,11 @@ export function pinLater(ref: { root: string; id: string; hostDir?: string }, s:
   return updateSession(ref.root, ref.id, (now) => (now && !now.policyTree && sameStart(now, s) ? { ...now, policyTree, policyLater: true } : now)) ?? s;
 }
 
-/** The id a hook uses for a session its host gave none, one per agent. */
-export const anonymousId = (agent: string) => `(none) ${agent}`;
+/**
+ * The id a hook uses for a session its host gave none: one per agent and host folder, so sessions
+ * in two folders of one repository keep a record each.
+ */
+export const anonymousId = (agent: string, hostDir?: string) => `(none) ${agent}${hostDir ? ` ${createHash('sha1').update(path.resolve(hostDir)).digest('hex').slice(0, 16)}` : ''}`;
 export const isAnonymous = (id: string) => id.startsWith('(none) ');
 
 /**
@@ -227,6 +249,11 @@ export function freshStart(id: string, source: string | undefined): boolean {
 
 export function sessionFor(ref: SessionRef): Session {
   const s = loadSession(ref.root, ref.id);
+  // A hook while the start is still taking its snapshot: the agent is at work, so its changes may
+  // be in it, and the start keeps the last commit (see startSession).
+  if (s?.starting !== undefined && !s.overlapped && Date.now() - Date.parse(s.startedAt) <= START_ABANDONED_MS) {
+    updateSession(ref.root, ref.id, (now) => (now && now.starting === s.starting ? { ...now, overlapped: true } : now));
+  }
   if (s) return s.policyTree ? s : pinLater(ref, s);
   // Hooks installed mid-session, or the session file is gone: fall back to the last commit. With no
   // record of which accepts existed at the start, every local accept is reported, and so is the rebuild.
@@ -242,8 +269,7 @@ export function sessionFor(ref: SessionRef): Session {
  * around that, so every new accept is shown to the user, who knows whether they made it. The time
  * written in an entry is never used to hide it, since whoever writes the entry chooses it.
  */
-function newAccepts(root: string, session: Session): string | null {
-  const local = loadAccepted(root);
+function newAccepts(root: string, session: Session, local: AcceptedEntry[]): string | null {
   // By what each accept covers, not its short id, which a second accept can be made to share.
   const short = (k: string) => /^[0-9a-f]{8}$/.test(k);
   const listed = session.acceptedSeen ?? [];
@@ -285,23 +311,42 @@ export async function checkStop(ref: SessionRef, mode: string): Promise<StopResu
   // A start that never finished its snapshot: the record keeps the last commit as the start.
   const abandoned = session.starting !== undefined && Date.now() - Date.parse(session.startedAt) > START_ABANDONED_MS;
   if (session.starting !== undefined) notes.push(UNFINISHED_NOTE);
-  const accepts = newAccepts(root, session);
+  // Read once: the accepts the user is told about are the ones findings are matched against.
+  const local = loadAccepted(root);
+  const accepts = newAccepts(root, session, local);
   if (accepts) notes.push(accepts);
-  const done = (block?: { text: string; max: number }): StopResult => {
+  /** Ends the check: with block, sends the agent back if the record, as it is now, still allows it. */
+  const done = (block?: { text: (attempt: number) => string; max: number; tree: string }): StopResult => {
+    let attempt = 0;
     // Into the record as it is now: a start may have swapped its snapshot in since it was read, and
     // a later start (/clear) made a record of its own, which this check's counts don't belong in.
-    updateSession(root, session.id, (now) => {
+    // Another stop of this start may have counted since, so the counts are taken from it.
+    const kept = updateSession(root, session.id, (now) => {
       if (!now || !sameStart(now, read)) return now;
       // Short ids from an older goalposts were swapped for what they cover (newAccepts).
       const seen = [...new Set([...(now.acceptedSeen ?? []), ...(session.acceptedSeen ?? [])])].filter((k) => !/^[0-9a-f]{8}$/.test(k));
-      const next: Session = { ...now, blocks: session.blocks, lastBlockedTree: session.lastBlockedTree, acceptedSeen: seen, rebuilt: false, policyLater: false };
+      const next: Session = { ...now, acceptedSeen: seen, rebuilt: false, policyLater: false };
+      const counted = now.blocks ?? 0;
+      if (block) {
+        if (counted < block.max && !(counted > 0 && now.lastBlockedTree === block.tree)) {
+          attempt = counted + 1;
+          next.blocks = attempt;
+          next.lastBlockedTree = block.tree;
+        }
+      } else if (session.blocks === 0 && counted === read.blocks && now.lastBlockedTree === read.lastBlockedTree) {
+        // Clean: the count starts over, unless another stop has counted since this one read it.
+        next.blocks = 0;
+        delete next.lastBlockedTree;
+      }
       const left = (now.pending ?? []).filter((n) => !told.includes(n));
       if (left.length) next.pending = left;
       else delete next.pending;
       if (abandoned && now.starting === read.starting) delete next.starting;
       return next;
     });
-    return { ...(block ? { block: block.text, attempt: session.blocks, max: block.max } : {}), notes, ...(accepts ? { accepts } : {}) };
+    // A record gone or taken over by a later start: this check's result still stands.
+    if (block && (!kept || !sameStart(kept, read))) attempt = session.blocks + 1;
+    return { ...(block && attempt ? { block: block.text(attempt), attempt, max: block.max } : {}), notes, ...(accepts ? { accepts } : {}) };
   };
 
   // Taken like the start of the session, so ignored configs and sparse entries count alike at both ends.
@@ -309,19 +354,22 @@ export async function checkStop(ref: SessionRef, mode: string): Promise<StopResu
   if (head === session.baseTree) return done();
   const cs = buildChangeSet({ root, baseTree: session.baseTree, headTree: head, policyTree: session.policyTree, baseLabel: `session start (${session.startedAt.slice(0, 16).replace('T', ' ')})`, headLabel: 'working tree' });
   if (!cs.files.length) return done();
-  const { report, config } = await runChecks(cs, { task: loadTask(root), accepted: loadAccepted(root, cs.readPolicy) });
+  const { report, config } = await runChecks(cs, { task: loadTask(root), accepted: loadAccepted(root, cs.readPolicy, local) });
   saveLastReport(root, report);
   const blockers = blocking(report, config);
   // Sent back and changed nothing: the agent has made its case, so sending it back again only
   // repeats the same answer. The user hears about it instead.
   const unchanged = blockers.length > 0 && session.blocks > 0 && session.lastBlockedTree === head;
   const canBlock = blockers.length > 0 && !unchanged && session.blocks < config.maxBlocksPerSession;
-  appendHistory(root, report, mode, { session: session.id, blocked: canBlock });
   if (canBlock) {
-    session.blocks += 1;
-    session.lastBlockedTree = head;
-    return done({ text: formatForAgent(blockers, report, { attempt: session.blocks, max: config.maxBlocksPerSession }), max: config.maxBlocksPerSession });
+    const max = config.maxBlocksPerSession;
+    const result = done({ text: (attempt) => formatForAgent(blockers, report, { attempt, max }), max, tree: head });
+    appendHistory(root, report, mode, { session: session.id, blocked: result.block !== undefined });
+    // Another stop sent the agent back about this meanwhile, as often as it may be.
+    if (result.block === undefined) result.notes.push(`goalposts: ${blockers.length} weakened check${blockers.length === 1 ? '' : 's'} still in this session. Run \`goalposts report --session\` to review.`);
+    return result;
   }
+  appendHistory(root, report, mode, { session: session.id, blocked: false });
   if (unchanged) {
     notes.push(`goalposts: the agent was sent back about ${blockers.length === 1 ? 'a weakened check' : `${blockers.length} weakened checks`} and left ${blockers.length === 1 ? 'it' : 'them'} as ${blockers.length === 1 ? 'it was' : 'they were'}; its last message should say why. Run \`goalposts report --session\` to review, and \`goalposts accept <id>\` if the change is intended.`);
     return done();

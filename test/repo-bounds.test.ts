@@ -1,4 +1,4 @@
-import { mkdirSync, symlinkSync } from 'node:fs';
+import { mkdirSync, realpathSync, symlinkSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -33,6 +33,37 @@ describe('the folders git and its helpers are never run from, by the repository 
     expect(outsidePath(`/usr/bin:${beside}:${path.join(outer, 'link', 'tools')}:${path.join(outer, 'REPO', 'tools')}`, root, false)).toBe(`/usr/bin:${beside}`);
     expect(findProgram('goalposts', root, beside)).toBe(path.join(beside, 'goalposts'));
     expect(findProgram('goalposts', root, path.join(outer, 'link', 'tools'))).toBeNull();
+  });
+
+  posixOnly("take a link's `..` from where the links before it led, as the system does", () => {
+    const outer = tempDir();
+    const root = path.join(outer, 'repo');
+    mkdirSync(path.join(root, '.git'), { recursive: true });
+    mkdirSync(path.join(root, 'sub'));
+    program(path.join(root, 'bin'));
+    program(path.join(outer, 'bin'));
+    // tools -> via/../bin, via -> repo/sub: the system goes to repo/sub/.. and so to repo/bin.
+    symlinkSync(path.join(root, 'sub'), path.join(outer, 'via'));
+    symlinkSync('via/../bin', path.join(outer, 'tools'));
+    expect(realpathSync.native(path.join(outer, 'tools'))).toBe(realpathSync.native(path.join(root, 'bin')));
+    noTemp();
+    expect(outsidePath(`/usr/bin:${path.join(outer, 'tools')}:${path.join(outer, 'bin')}`, root, false)).toBe(`/usr/bin:${path.join(outer, 'bin')}`);
+    expect(findProgram('goalposts', root, path.join(outer, 'tools'))).toBeNull();
+  });
+
+  posixOnly('refuse a path that goes through a link in the repository, wherever it leads now', () => {
+    const outer = tempDir();
+    const root = path.join(outer, 'repo');
+    mkdirSync(path.join(root, '.git'), { recursive: true });
+    const trusted = path.join(outer, 'installed', 'bin');
+    program(trusted);
+    // alias -> repo/hop -> installed/bin: the agent can point repo/hop elsewhere at any time.
+    symlinkSync(trusted, path.join(root, 'hop'));
+    symlinkSync(path.join(root, 'hop'), path.join(outer, 'alias'));
+    noTemp();
+    expect(outsidePath(`/usr/bin:${path.join(outer, 'alias')}:${trusted}`, root, false)).toBe(`/usr/bin:${trusted}`);
+    expect(findProgram('goalposts', root, path.join(outer, 'alias'))).toBeNull();
+    expect(findProgram('goalposts', root, trusted)).toBe(path.join(trusted, 'goalposts'));
   });
 
   posixOnly('take a folder in the repository as inside, whatever folding makes of its name', () => {

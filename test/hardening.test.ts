@@ -426,6 +426,23 @@ describe('writes in the repository never follow a link', () => {
     }
   });
 
+  it("writes where the system would, taking a link's `..` from where the links before it led", (ctx) => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const outside = mkdtempSync(path.join(process.cwd(), '.goalposts-test-'));
+    try {
+      mkdirSync(path.join(outside, 'a', 'sub'), { recursive: true });
+      mkdirSync(path.join(outside, 'a', 'dest'));
+      // tools -> via/../dest, via -> a/sub: the system goes to a/sub/.. and so to a/dest.
+      if (!link(path.join(outside, 'a', 'sub'), path.join(outside, 'via'), 'dir')) ctx.skip();
+      symlinkSync(process.platform === 'win32' ? 'via\\..\\dest' : 'via/../dest', path.join(outside, 'tools'), 'dir');
+      writeUserFile(r.root, path.join(outside, 'tools', 'report.html'), 'here');
+      expect(readFileSync(path.join(outside, 'a', 'dest', 'report.html'), 'utf8')).toBe('here');
+      expect(existsSync(path.join(outside, 'dest'))).toBe(false);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
   it('follows no link in a temp folder, where the agent can make one too', (ctx) => {
     const r = repo({ 'a.ts': 'a\n' });
     const victim = tempDir();

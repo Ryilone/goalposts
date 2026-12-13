@@ -35,7 +35,7 @@ interface CodexInput {
  * one doesn't move the session.
  */
 function refFor(input: Partial<CodexInput>, fresh = false): SessionRef | null {
-  const id = input.session_id || anonymousId('codex');
+  const id = input.session_id || anonymousId('codex', input.cwd);
   // The agent can still write in that folder: a repository it makes there isn't the session's (see sessionRoot).
   const root = sessionRoot('codex', id, input.cwd, () => findRoot(input.cwd), { fresh });
   return root ? { root, id, agent: 'codex', hostDir: input.cwd } : null;
@@ -44,7 +44,7 @@ function refFor(input: Partial<CodexInput>, fresh = false): SessionRef | null {
 export async function sessionStart(raw: string): Promise<string> {
   const input = parseJson<CodexInput>(raw);
   // Only a new session looks its repository up; /clear starts over in the one recorded.
-  const fresh = freshStart(input.session_id || anonymousId('codex'), input.source);
+  const fresh = freshStart(input.session_id || anonymousId('codex', input.cwd), input.source);
   const ref = refFor(input, fresh);
   if (!ref) return '';
   // Resumed, compacted and forked sessions keep their starting point; /clear starts over.

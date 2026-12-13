@@ -1,10 +1,16 @@
+import { spawnSync } from 'node:child_process';
+import { readdirSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { sessionStart, stop } from '../src/hooks/claude.js';
 import * as codex from '../src/hooks/codex.js';
+import { runChecks } from '../src/engine.js';
 import { git, SESSION_SNAPSHOT, snapshotWorktree } from '../src/git.js';
 import { resolveSelection } from '../src/selection.js';
-import { addAccepted, loadSession, saveSession } from '../src/store.js';
+import { addAccepted, loadSession, privateStateHome, saveSession, trustedDir, updateSession } from '../src/store.js';
+import * as cursor from '../src/hooks/cursor.js';
+import { callHook } from '../src/hooks/index.js';
 import { repo } from './helpers.js';
 
 const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
@@ -60,15 +66,27 @@ describe('session records', () => {
     expect(JSON.parse(await stop(JSON.stringify({ session_id: 'old3', cwd: r.root }))).reason).toContain('a.test.ts');
   });
 
-  it('pins them, and says so, when the CLI checks such a session first', () => {
-    const r = repo({ 'a.test.ts': TEST });
+  it("checks such a session with the last commit's rules when the CLI checks it first, and leaves keeping them to its hooks", async () => {
+    const r = repo({ 'a.test.ts': TEST, 'pkg/b.ts': 'x\n' });
     saveSession(r.root, { id: 'old4', baseTree: snapshotWorktree(r.root, SESSION_SNAPSHOT), startedAt: '2026-12-01T00:00:00.000Z', agent: 'claude-code', blocks: 0 });
+    // Rules left uncommitted that turn the test rules off: not the session's.
+    r.write({ 'goalposts.config.json': '{ "rules": { "tests/*": "off" } }\n', 'a.test.ts': SKIPPED });
     const resolved = resolveSelection(r.root, { session: 'old4' });
     expect(resolved.notes?.join('')).toContain('started under an older goalposts');
-    const pinned = loadSession(r.root, 'old4')!;
-    expect(pinned.policyTree).toBeDefined();
-    expect(pinned.policyTree).toBe(resolved.session?.policyTree);
-    expect(pinned.policyLater).toBe(true);
+    const { report } = await runChecks(resolved.cs, {});
+    expect(report.findings.map((f) => f.rule)).toContain('tests/skipped-test');
+    // Not kept: the CLI doesn't know which folder Cursor opened, whose hooks file belongs in the pin.
+    expect(loadSession(r.root, 'old4')!.policyTree).toBeUndefined();
+    // The session's next hook keeps them, and says so.
+    vi.stubEnv('CLAUDE_PROJECT_DIR', r.root);
+    try {
+      const out = JSON.parse(await stop(JSON.stringify({ session_id: 'old4', cwd: r.root })));
+      expect(out.decision).toBe('block');
+      expect(out.systemMessage).toContain('started under an older goalposts');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(loadSession(r.root, 'old4')!.policyTree).toBeDefined();
   });
 
   it("says when a session's start never finished its snapshot, once it can't still be running", async () => {
@@ -98,5 +116,47 @@ describe('a session with no id', () => {
     r.write({ 'a.test.ts': SKIPPED });
     await sessionStart(JSON.stringify({ cwd: r.root }));
     expect(await stop(JSON.stringify({ cwd: r.root }))).toBe('');
+  });
+
+  it("takes over at once a lock left by a hook that is gone, and removes only its own", () => {
+    const r = repo({ 'a.ts': '1\n' });
+    saveSession(r.root, { id: 'lk1', baseTree: 'x', startedAt: new Date().toISOString(), agent: 'claude-code', blocks: 0 });
+    const lock = path.join(trustedDir(r.root), 'sessions', 'lk1.json.lock');
+    // Left by a process that has exited, a moment ago.
+    const gone = spawnSync(process.execPath, ['-e', '']).pid;
+    writeFileSync(lock, JSON.stringify({ pid: gone, host: os.hostname(), token: 'old' }));
+    const began = Date.now();
+    expect(updateSession(r.root, 'lk1', (now) => (now ? { ...now, blocks: 1 } : now))?.blocks).toBe(1);
+    expect(Date.now() - began).toBeLessThan(5000);
+    // Taken over while held, by a hook that found it left behind: that one's lock stays.
+    updateSession(r.root, 'lk1', (now) => {
+      writeFileSync(lock, JSON.stringify({ pid: process.pid, host: os.hostname(), token: 'theirs' }));
+      return now;
+    });
+    expect(readdirSync(path.dirname(lock))).toContain('lk1.json.lock');
+  });
+
+  it("tells the user, rather than finding the repository again, when the record of where a session started is damaged", async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    vi.stubEnv('CLAUDE_PROJECT_DIR', r.root);
+    try {
+      await sessionStart(JSON.stringify({ session_id: 'dm1', cwd: r.root, source: 'startup' }));
+      const dir = path.join(privateStateHome(), 'session-roots');
+      for (const f of readdirSync(dir)) writeFileSync(path.join(dir, f), '{"root": "/somewh');
+      r.write({ 'a.test.ts': SKIPPED });
+      const { out } = await callHook('claude-stop', JSON.stringify({ session_id: 'dm1', cwd: r.root }));
+      expect(out ? JSON.parse(out).systemMessage : 'nothing said').toMatch(/could not check this session \(the record of where this session started is damaged/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("has the Claude-format hooks under Cursor find where Cursor's own noted the session started", async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    const common = { conversation_id: 'cm1', generation_id: 'g1', model: 'm', cursor_version: '3.12.10', workspace_roots: [r.root], user_email: null, transcript_path: null };
+    await cursor.sessionStart(JSON.stringify({ ...common, hook_event_name: 'sessionStart', session_id: 'cm1' }));
+    writeFileSync(path.join(r.root, '.git', 'HEAD'), 'junk\n');
+    const { out } = await callHook('claude-stop', JSON.stringify({ ...common, hook_event_name: 'stop', status: 'completed', loop_count: 0, session_id: 'cm1' }));
+    expect(out ? JSON.parse(out).systemMessage : 'nothing said').toMatch(/could not check this session \(the repository this session started in, /);
   });
 });

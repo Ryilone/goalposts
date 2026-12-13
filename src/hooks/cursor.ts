@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { blobId, findProgram, readPolicyBlob, spellingIn } from '../git.js';
+import { blobId, findProgram, readPolicyBlob, resolveTree, spellingIn } from '../git.js';
 import { CURSOR_HOOKS, isPinnedCli, parseHookCommand } from '../init.js';
 import { matcherCovers } from '../rules/guard.js';
 import { canonicalPath, loadSession } from '../store.js';
@@ -88,8 +88,8 @@ export function rootFor(input: Partial<CursorInput>): string | null {
 }
 
 function refFor(input: Partial<CursorInput>, fresh = false): SessionRef | null {
-  const id = input.conversation_id || input.session_id || anonymousId('cursor');
   const hostDir = hostRoot(input);
+  const id = input.conversation_id || input.session_id || anonymousId('cursor', hostDir);
   const root = sessionRoot('cursor', id, hostDir, () => rootFor(input), { fresh });
   return root ? { root, id, agent: 'cursor', hostDir } : null;
 }
@@ -224,7 +224,8 @@ export function hasCursorHook(root: string, hook: string, sessionId: string | un
     if (sessionId && hook !== 'cursor-session-start' && !session) return false;
     // From the last commit when the session started: a hooks file left uncommitted then is the agent's as much as any.
     // A record from before policy pins: the last commit's file, never the working tree's in its snapshot.
-    const rules = session?.policyTree ?? 'HEAD';
+    // HEAD resolved once, so the blob compared with the working file is the one parsed below.
+    const rules = session?.policyTree ?? resolveTree(root, 'HEAD');
     const spelled = spellingIn(root, rules, rel);
     const trusted = spelled === null ? null : readPolicyBlob(root, rules, spelled);
     if (trusted === null) return false;

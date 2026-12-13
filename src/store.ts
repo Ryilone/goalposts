@@ -339,8 +339,9 @@ export function writeUserFile(root: string, file: string, content: string, opts:
   const temps = tempFolders();
   const realRoot = realpathSync.native(root);
   const rootId = statSync(realRoot, { bigint: true });
-  // path.resolve has already dropped `.` and `..`, here and in each link's target below.
-  const split = (p: string) => p.slice(path.parse(p).root.length).split(path.sep).filter(Boolean);
+  // path.resolve has already dropped `.` and `..` from the path; a link's target keeps them, to be
+  // taken one at a time from where the links before them led, as the system does.
+  const split = (p: string) => p.slice(path.parse(p).root.length).split(process.platform === 'win32' ? /[\\/]/ : '/').filter(Boolean);
   let at = path.parse(abs).root;
   let atId = statSync(at, { bigint: true });
   let rest = split(abs);
@@ -353,6 +354,14 @@ export function writeUserFile(root: string, file: string, content: string, opts:
     // The file itself is never followed: writeInside replaces whatever is at that name.
     if (rest.length <= 1) return done(at, atId);
     const [part, ...more] = rest as [string, ...string[]];
+    if (part === '.' || part === '..') {
+      if (part === '..') {
+        at = path.dirname(at);
+        atId = statSync(at, { bigint: true });
+      }
+      rest = more;
+      continue;
+    }
     const next = path.join(at, part);
     let st;
     try {
@@ -367,9 +376,11 @@ export function writeUserFile(root: string, file: string, content: string, opts:
       if (temps.some((t) => isWithin(t, at))) throw new UnsafePathError(`${linkRefusal(file, next)} Links in a temp folder are not followed: anything on the machine could have made them.`);
       // Outside the repository, so the user's own: follow it, from the top of where it points.
       if (++links > 40) throw new UnsafePathError(`refusing to write ${file}: too many links on its path`);
-      const target = path.resolve(at, readlinkSync(next));
-      at = path.parse(target).root;
-      atId = statSync(at, { bigint: true });
+      const target = readlinkSync(next);
+      if (path.isAbsolute(target)) {
+        at = path.parse(path.resolve(target)).root;
+        atId = statSync(at, { bigint: true });
+      }
       rest = [...split(target), ...more];
       continue;
     }
@@ -391,13 +402,18 @@ export function writeUserFile(root: string, file: string, content: string, opts:
 export function tempFolders(): string[] {
   const found = new Set<string>();
   for (const p of [os.tmpdir(), process.env.TMPDIR, process.env.TMP, process.env.TEMP, '/tmp', '/var/tmp']) {
-    if (!p) continue;
-    try {
-      const real = realpathSync.native(p);
-      found.add(real);
-      found.add(path.resolve(p));
-    } catch {
-      // not on this system
+    if (!p || !path.isAbsolute(p)) continue;
+    // As written even when it isn't there yet: whoever makes it first owns what is under it.
+    found.add(path.resolve(p));
+    found.add(canonicalPath(p));
+    // And where its nearest folder that is there leads, the rest as written.
+    const tail: string[] = [];
+    for (let at = path.resolve(p); path.dirname(at) !== at; at = path.dirname(at)) {
+      if (lstatSync(at, { throwIfNoEntry: false })) {
+        found.add(path.join(canonicalPath(at), ...tail));
+        break;
+      }
+      tail.unshift(path.basename(at));
     }
   }
   return [...found];
@@ -411,9 +427,16 @@ function readJson<T>(file: string, fallback: T): T {
   }
 }
 
+/** Written whole or not at all: a reader never sees half a file, nor one a killed writer left half done. */
 function writeJson(file: string, value: unknown) {
   mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
+  const temp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`);
+    renameSync(temp, file);
+  } finally {
+    rmSync(temp, { force: true });
+  }
 }
 
 // ---------------------------------------------------------------- sessions
@@ -451,6 +474,11 @@ export interface Session {
   generation?: string;
   /** Notes for the user at the next stop, about how the session is checked. */
   pending?: string[];
+  /**
+   * Another hook of the session ran while its start was taking the snapshot: the agent was at work
+   * then, and what it changed may be in the snapshot, so the start keeps the last commit instead.
+   */
+  overlapped?: boolean;
 }
 
 const safeId = (id: string) => id.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 100);
@@ -459,15 +487,7 @@ const sessionFile = (root: string, id: string) => path.join(trustedDir(root), 's
 
 /** Written whole or not at all: a hook reading the record while another writes it reads one or the other. */
 export function saveSession(root: string, s: Session) {
-  const file = sessionFile(root, s.id);
-  mkdirSync(path.dirname(file), { recursive: true });
-  const temp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  try {
-    writeFileSync(temp, `${JSON.stringify(s, null, 2)}\n`);
-    renameSync(temp, file);
-  } finally {
-    rmSync(temp, { force: true });
-  }
+  writeJson(sessionFile(root, s.id), s);
 }
 
 export function loadSession(root: string, id: string): Session | null {
@@ -475,32 +495,112 @@ export function loadSession(root: string, id: string): Session | null {
   return existsSync(file) ? readJson<Session | null>(file, null) : null;
 }
 
-/** As long as any one update holds the lock; one held longer was left by a hook that was killed. */
+/** A lock whose owner can't be told (not written yet, or from another machine) counts as left behind when this old. */
 const LOCK_STALE_MS = 10_000;
+/** One whose owner is still running, this old: its process id was taken by another since. No hook runs this long. */
+const LOCK_OWNED_MS = 10 * 60 * 1000;
 const LOCK_WAIT_MS = 15_000;
+
+interface LockOwner {
+  pid: number;
+  host: string;
+  token: string;
+}
+
+function lockOwner(lock: string): LockOwner | null {
+  try {
+    const o = JSON.parse(readFileSync(lock, 'utf8')) as Partial<LockOwner> | null;
+    return typeof o?.pid === 'number' && typeof o.host === 'string' && typeof o.token === 'string' ? (o as LockOwner) : null;
+  } catch {
+    return null;
+  }
+}
+
+function running(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+interface FoundLock {
+  token: string | null;
+  ino: bigint;
+  mtimeNs: bigint;
+}
+
+/** The lock as found, when it was left behind by a hook that is gone; null while its owner may still hold it. */
+function leftBehind(lock: string): FoundLock | null {
+  const st = statSync(lock, { bigint: true, throwIfNoEntry: false });
+  if (!st) return null;
+  const age = Date.now() - Number(st.mtimeMs);
+  const owner = lockOwner(lock);
+  const gone = owner && owner.host === os.hostname() ? !running(owner.pid) || age > LOCK_OWNED_MS : age > LOCK_STALE_MS;
+  return gone ? { token: owner?.token ?? null, ino: st.ino, mtimeNs: st.mtimeNs } : null;
+}
+
+/**
+ * Removes a lock left behind, under a lock of its own: two hooks that both found it gone could each
+ * remove it, and the second would remove the new lock the first had taken by then. A breaker
+ * removes it only while it is still the lock it found. Breaking takes a moment, so a breaker's lock
+ * this old was left by one killed while it broke.
+ */
+function breakLock(lock: string, found: FoundLock): void {
+  const breaker = `${lock}.break`;
+  let fd: number;
+  try {
+    fd = openSync(breaker, 'wx', 0o600);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+    const st = statSync(breaker, { throwIfNoEntry: false });
+    if (st && Date.now() - st.mtimeMs > LOCK_STALE_MS) rmSync(breaker, { force: true });
+    return;
+  }
+  try {
+    const st = statSync(lock, { bigint: true, throwIfNoEntry: false });
+    if (st && st.ino === found.ino && st.mtimeNs === found.mtimeNs && (lockOwner(lock)?.token ?? null) === found.token) rmSync(lock, { force: true });
+  } finally {
+    closeSync(fd);
+    rmSync(breaker, { force: true });
+  }
+}
 
 /**
  * Reads a session's record, changes it and writes it back as one step, under a lock. The hooks of
  * one session can run at once (Cursor doesn't wait for its start, and a /clear can overlap a stop),
  * and without it a hook writing the copy it read earlier would undo another's write. `change` gets
  * the record as it is now and returns it as it should be; returning it unchanged writes nothing.
+ * The lock names its owner, and is taken from it only once that process is gone.
  */
 export function updateSession(root: string, id: string, change: (now: Session | null) => Session | null): Session | null {
   const file = sessionFile(root, id);
   mkdirSync(path.dirname(file), { recursive: true });
   const lock = `${file}.lock`;
+  const token = randomBytes(8).toString('hex');
   const start = Date.now();
   let fd: number | undefined;
   while (fd === undefined) {
+    let made: number;
     try {
-      fd = openSync(lock, 'wx', 0o600);
+      made = openSync(lock, 'wx', 0o600);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-      const age = Date.now() - (statSync(lock, { throwIfNoEntry: false })?.mtimeMs ?? Date.now());
-      if (age > LOCK_STALE_MS) rmSync(lock, { force: true });
+      const found = leftBehind(lock);
+      if (found) breakLock(lock, found);
       else if (Date.now() - start > LOCK_WAIT_MS) throw new Error(`the record of session ${id} stayed locked for ${LOCK_WAIT_MS / 1000} s`);
       else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      continue;
     }
+    try {
+      writeSync(made, JSON.stringify({ pid: process.pid, host: os.hostname(), token }));
+    } catch (e) {
+      closeSync(made);
+      rmSync(lock, { force: true });
+      throw e;
+    }
+    fd = made;
   }
   try {
     const now = loadSession(root, id);
@@ -509,7 +609,8 @@ export function updateSession(root: string, id: string, change: (now: Session | 
     return next;
   } finally {
     closeSync(fd);
-    rmSync(lock, { force: true });
+    // This hook's own only: another that took over a lock it found left behind holds its own by now.
+    if (lockOwner(lock)?.token === token) rmSync(lock, { force: true });
   }
 }
 
@@ -539,9 +640,25 @@ export function recordSessionRoot(agent: string, id: string, hostDir: string, ro
 }
 
 /** The repository a session started in, and the real path it had then. */
+/** Null when there is no record; throws when there is one that can't be read, which isn't the same as none. */
 export function recordedSessionRoot(agent: string, id: string, hostDir: string): { root: string; real: string } | null {
-  const r = readJson<{ root?: unknown; real?: unknown } | null>(sessionRootFile(agent, id, hostDir), null);
-  return typeof r?.root === 'string' && r.root && typeof r.real === 'string' && r.real ? { root: r.root, real: r.real } : null;
+  const file = sessionRootFile(agent, id, hostDir);
+  let text: string;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw new Error(`can't read where this session started, in ${file}: ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}`);
+  }
+  const r = ((): { root?: unknown; real?: unknown } | null => {
+    try {
+      return JSON.parse(text) as { root?: unknown; real?: unknown } | null;
+    } catch {
+      return null;
+    }
+  })();
+  if (typeof r?.root === 'string' && r.root && typeof r.real === 'string' && r.real) return { root: r.root, real: r.real };
+  throw new Error(`the record of where this session started is damaged; remove ${file} to have the session checked in the repository it is in now`);
 }
 
 export function latestSession(root: string): Session | null {
@@ -628,8 +745,7 @@ export function acceptKey(e: AcceptedEntry): string {
  * of the change. Like the config, the shared file is never read from the change being checked,
  * so an agent cannot accept its own findings by editing it. Without readBase, only local ones.
  */
-export function loadAccepted(root: string, readBase?: (p: string) => string | null): AcceptedEntry[] {
-  const local = asEntries(readJson<unknown>(acceptedFile(root), []));
+export function loadAccepted(root: string, readBase?: (p: string) => string | null, local: AcceptedEntry[] = asEntries(readJson<unknown>(acceptedFile(root), []))): AcceptedEntry[] {
   const text = readBase?.(SHARED_ACCEPT_FILE) ?? null;
   let shared: AcceptedEntry[] = [];
   if (text !== null) {

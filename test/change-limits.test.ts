@@ -139,6 +139,8 @@ describe('the limits, counted for every line and byte a change holds', () => {
     const named = spawned.argv.filter((a) => a.includes('diff-tree') && a.includes('-p') && a.includes('--'));
     expect(named.length).toBeGreaterThanOrEqual(3);
     expect(Math.max(...named.map((a) => a.join(' ').length))).toBeLessThan(32_000);
+    // Each section taken from its batch: none diffed again on its own, as a mismatched one would be.
+    expect(named.length).toBeLessThan(10);
   });
 
   it('diffs by its blobs a file whose path is longer than a command line may name', () => {

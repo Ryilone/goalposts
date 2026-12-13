@@ -9,7 +9,7 @@ import { buildChangeSet } from '../src/changeset.js';
 import { splitPatch } from '../src/diff.js';
 import { runChecks } from '../src/engine.js';
 import { diffPatch, findGit, findProgram, git, gitPath, outsidePath, readBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, UntrustedRepoError } from '../src/git.js';
-import { canonicalPath, isWithin } from '../src/store.js';
+import { canonicalPath, isWithin, tempFolders } from '../src/store.js';
 import { resolveSelection } from '../src/selection.js';
 import { only, outsideTemp, PROJECT_IN_TEMP, repo, rules, tempDir, type Repo } from './helpers.js';
 
@@ -306,6 +306,15 @@ describe.skipIf(process.platform === 'win32' || PROJECT_IN_TEMP)('a bare program
     const home = outsideTemp();
     symlinkSync(path.join(temp, 'nothing'), path.join(home, 'broken'));
     expect(outsidePath(`${path.join(home, 'broken', 'bin')}:/usr/bin`, r.root, false)).toBe('/usr/bin');
+  });
+
+  it.skipIf(process.platform === 'win32' || PROJECT_IN_TEMP)('not in a temp folder the environment names before it is made', () => {
+    const r = repo({ 'a.ts': '1\n' });
+    const later = path.join(outsideTemp(), 'later', 'temp');
+    vi.stubEnv('TEMP', later);
+    onTestFinished(() => vi.unstubAllEnvs());
+    expect(tempFolders()).toContain(later);
+    expect(outsidePath(`${path.join(later, 'bin')}:/usr/bin`, r.root, false)).toBe('/usr/bin');
   });
 
   it('not in any temp folder, whichever one this process uses', () => {

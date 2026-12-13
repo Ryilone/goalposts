@@ -620,7 +620,8 @@ describe('a session stays with the repository it started in', () => {
     r.write({ 'a.test.ts': SKIPPED });
     writeFileSync(path.join(r.root, '.git', 'HEAD'), 'junk\n');
     const res = await callHook('claude-stop', JSON.stringify({ session_id: 'broken1', cwd: r.root }));
-    expect(JSON.parse(res.out).systemMessage).toMatch(/could not check this session.*can't read the repository/);
+    // Where it started is noted under the hook's folder, with no project folder set.
+    expect(JSON.parse(res.out).systemMessage).toMatch(/could not check this session \(the repository this session started in, /);
   });
 
   it('tells the user when the repository a session started in can no longer be read', async () => {
@@ -667,7 +668,8 @@ describe('Cursor workspaces with several repositories', () => {
       vi.stubEnv('CLAUDE_PROJECT_DIR', project);
       try {
         writeFileSync(path.join(sub, 'b.test.ts'), TEST);
-        const id = { session_id: `multi-${project ? 'set' : 'unset'}` };
+        // A session each: Cursor's conversation id names it, for its own hooks and these alike.
+        const id = { session_id: `multi-${project ? 'set' : 'unset'}`, conversation_id: `multi-${project ? 'set' : 'unset'}` };
         await asProject(sub, () => claude.sessionStart(input(roots, 'sessionStart', { source: 'startup', ...id })));
         writeFileSync(path.join(sub, 'b.test.ts'), SKIPPED);
         // Run in the inner project, the check is of the inner repository, not workspace_roots[0].

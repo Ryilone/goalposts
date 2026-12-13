@@ -30,28 +30,41 @@ interface HookInput {
  * the editor. The payload's cwd counts only when neither is a repository. Once a session's start is
  * recorded, under that folder, the repository it started in is the one (see sessionRoot).
  */
-function refFor(input: Partial<HookInput>, cursorHook: string, fresh = false): SessionRef | null {
+/**
+ * Who runs the hook, its folder and the session's id. Under Cursor, all as Cursor's own hooks take
+ * them (see cursor.ts), so the two keep one record and one note of where the session started.
+ */
+function identify(input: Partial<HookInput>): { cursor: boolean; agent: string; hostDir: string | undefined; id: string } {
   // Under Cursor, its workspace folder is picked as Cursor's own hooks pick it: the innermost one
   // the hook runs in, not simply the first, which with one repository open inside another is the outer one.
   // Cursor may set CLAUDE_PROJECT_DIR too, to a workspace folder that isn't this hook's, so its own
   // payload decides there.
-  const cursor = isCursorInput(input);
+  if (isCursorInput(input)) {
+    const hostDir = hostRoot(input);
+    return { cursor: true, agent: 'cursor', hostDir, id: input.conversation_id || input.session_id || anonymousId('cursor', hostDir) };
+  }
   const project = process.env.CLAUDE_PROJECT_DIR || undefined;
-  const hostDir = cursor ? hostRoot(input) : project;
-  // With no id, one per host: Cursor's own hooks and these, run by Cursor, keep one record.
-  const id = input.session_id || input.conversation_id || anonymousId(cursor ? 'cursor' : 'claude-code');
+  // Where the session started is noted under the project folder, or without one the folder the
+  // hook was given. A session with no id is told apart by the project folder only: the payload's
+  // folder follows the agent's cd.
+  return { cursor: false, agent: 'claude-code', hostDir: project ?? (input.cwd || undefined), id: input.session_id || input.conversation_id || anonymousId('claude-code', project) };
+}
+
+function refFor(input: Partial<HookInput>, cursorHook: string, fresh = false): SessionRef | null {
+  const { cursor, agent, hostDir, id } = identify(input);
+  const project = process.env.CLAUDE_PROJECT_DIR || undefined;
   // findRoot with nothing given looks in the hook's own folder, so only a folder that is set is passed.
   const find = () => (cursor ? rootFor(input) : (project ? findRoot(project) : null) ?? findRoot(input.cwd));
-  const root = sessionRoot('claude-code', id, hostDir, find, { fresh });
+  const root = sessionRoot(agent, id, hostDir, find, { fresh });
   if (!root) return null;
   if (cursor && hasCursorHook(root, cursorHook, id, hostDir)) return null;
-  return { root, id, agent: 'claude-code', hostDir };
+  return { root, id, agent, hostDir };
 }
 
 export async function sessionStart(raw: string): Promise<string> {
   const input = parseJson<HookInput>(raw);
   // Only a new session looks its repository up; /clear starts over in the one recorded.
-  const fresh = freshStart(input.session_id || input.conversation_id || anonymousId('claude-code'), input.source);
+  const fresh = freshStart(identify(input).id, input.source);
   const ref = refFor(input, 'cursor-session-start', fresh);
   if (!ref) return '';
   // Keep the original starting point when a session is resumed or compacted.

@@ -1,6 +1,6 @@
 import { GitError, headCommit, mergeBase, mergeBases, mergeOnto, mergeTree, resolveCommit, resolveTree, SESSION_SNAPSHOT, shortId, snapshotWorktree, stagedTree } from './git.js';
 import { buildChangeSet } from './changeset.js';
-import { pinLater } from './hooks/session.js';
+import { pinPolicy } from './hooks/session.js';
 import { latestSession, loadSession, type Session } from './store.js';
 import type { ChangeSet } from './types.js';
 
@@ -26,9 +26,10 @@ export function resolveSelection(root: string, sel: Selection): Resolved {
   if (sel.session) {
     const found = typeof sel.session === 'string' ? loadSession(root, sel.session) : latestSession(root);
     if (!found) throw new SelectionError(typeof sel.session === 'string' ? `no recorded session ${sel.session}` : 'no recorded agent session yet (install the agent hooks with `goalposts init --claude`, `--cursor` or `--codex`)');
-    // A record from before policy pins gets the last commit's rules now, kept for its hooks too,
-    // never those in the start's snapshot.
-    const session = found.policyTree ? found : pinLater({ root, id: found.id }, found);
+    // A record from before policy pins is checked with the last commit's rules, never those in the
+    // start's snapshot. Not kept: this run doesn't know the folder Cursor opened, whose hooks file
+    // the session's next hook pins with the rest (pinLater).
+    const session = found.policyTree ? found : { ...found, policyTree: pinPolicy(root, resolveTree(root, 'HEAD')) };
     const notes = found.policyTree ? [] : ['this session started under an older goalposts, which kept no copy of its rules, so they are read from the last commit. Rules committed during the session count.'];
     const head = snapshotWorktree(root, { ...SESSION_SNAPSHOT, baseline: session.baseTree });
     return {

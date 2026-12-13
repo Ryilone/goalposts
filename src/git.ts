@@ -60,10 +60,12 @@ function fullyQualified(dir: string, win: boolean): boolean {
 }
 
 function inRepository(bounds: string[], dir: string): boolean {
-  const real = leadsTo(dir);
+  const led = leadsTo(dir);
+  if (!led) return true;
   // As written first: folding can make a path of its own, as with fullwidth dots, which NFKC turns into `..`.
   const within = (b: string, d: string) => isWithin(b, d) || isWithin(foldCase(b), foldCase(d));
-  return bounds.some((b) => within(b, dir) || within(canonicalPath(b), real));
+  // Every folder and link on the way counts, not only the end: one the agent can replace changes where the path leads.
+  return bounds.some((b) => within(b, dir) || led.some((p) => within(canonicalPath(b), p)));
 }
 
 /**
@@ -236,32 +238,51 @@ export function outsidePath(searchPath: string, cwd: string, win: boolean): stri
 const outsidePaths = new Map<string, string>();
 
 /**
- * Where a path leads through the links on it now, though its end isn't there yet: a folder not made
- * yet, behind a link into a temp folder or a broken link to one, is in the temp folder. As realpath
- * up to the first part that isn't there, then as written.
+ * Every place a path goes through on its way, as the system resolves it now, ending where it leads:
+ * each folder and link by its real path, a `..` in a link's target taken from where the links before
+ * it led. A path whose end isn't there yet continues as written from the last part that is: a folder
+ * not made yet, behind a link into a temp folder or a broken link to one, is in the temp folder.
+ * Null where that can't be told: a `..` after a part that isn't there yet, which the system would
+ * take from whatever is made there later, too many links, or a part that can't be looked at.
  */
-function leadsTo(p: string): string {
+function leadsTo(p: string): string[] | null {
+  const real = (at: string, ...more: string[]) => {
+    const j = more.length ? path.join(canonicalPath(at), ...more) : canonicalPath(at);
+    return process.platform === 'win32' ? j.toLowerCase() : j;
+  };
+  // A backslash is a name's own character on POSIX, a separator on Windows.
+  const parts = (s: string) => s.split(process.platform === 'win32' ? /[\\/]/ : '/').filter(Boolean);
   const abs = path.resolve(p);
   let at = path.parse(abs).root;
-  let rest = abs.slice(at.length).split(path.sep).filter(Boolean);
+  let rest = parts(abs.slice(at.length));
+  const passed: string[] = [];
   for (let links = 0; rest.length; ) {
-    const next = path.join(at, rest[0]!);
+    const [part, ...more] = rest as [string, ...string[]];
+    rest = more;
+    if (part === '.') continue;
+    if (part === '..') {
+      at = path.dirname(at);
+      continue;
+    }
+    const next = path.join(at, part);
     let link: string | null;
     try {
       link = lstatSync(next).isSymbolicLink() ? readlinkSync(next) : null;
-    } catch {
-      return canonicalPath(path.join(at, ...rest));
+    } catch (e) {
+      if (!GONE.has((e as NodeJS.ErrnoException).code ?? '') || rest.includes('..')) return null;
+      return [...passed, real(at, part, ...rest)];
     }
-    if (link !== null && links++ < 40) {
-      const target = path.resolve(at, link);
-      at = path.parse(target).root;
-      rest = [...target.slice(at.length).split(path.sep).filter(Boolean), ...rest.slice(1)];
+    passed.push(real(at, part));
+    if (link === null) {
+      at = next;
       continue;
     }
-    at = next;
-    rest = rest.slice(1);
+    if (++links > 40) return null;
+    // From the top for a target that names it, else from the link's folder; its `..` taken one at a time.
+    if (path.isAbsolute(link)) at = path.parse(path.resolve(link)).root;
+    rest = [...parts(link.slice(path.parse(link).root.length)), ...rest];
   }
-  return canonicalPath(at);
+  return [...passed, real(at)];
 }
 
 /**
@@ -1080,6 +1101,37 @@ export function snapshotWorktree(root: string, opts: SnapshotOptions = {}): stri
 }
 
 /** Tree id of what is currently staged. */
+/**
+ * A tree without the files a sparse checkout keeps off the disk (skip-worktree in the repository's
+ * index, and not there): a session's snapshots leave those out, so a commit's tree standing in for
+ * a session's start (see startSession) has to leave them out too, or every one would read as deleted.
+ */
+export function withoutSparse(root: string, tree: string): string {
+  const s = shadowGit(root);
+  refreshShadow(root, s);
+  if (!s.sparseCheckout) return tree;
+  const tracked = listIndex(root, {});
+  if (!tracked) throw new GitError("can't read the repository's index");
+  const folders = new Map<string, 'dir' | 'link' | null>();
+  const gone = new Set(tracked.filter((e) => e.stage === '0' && e.tag.toUpperCase() === 'S' && !onDisk(root, e.path, folders)).map((e) => e.path));
+  if (!gone.size) return tree;
+  // ls-tree's lines are what --index-info reads, each path as its own bytes.
+  const kept = gitPaths(root, ['ls-tree', '-r', '-z', '--full-tree', tree], { store: storeFor(root, tree) })
+    .split('\0')
+    .filter((l) => l && !gone.has(l.slice(l.indexOf('\t') + 1)));
+  const index = path.join(s.dir, `sparse-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
+  try {
+    const at: GitOptions = { store: 'own', index };
+    if (kept.length) git(root, ['update-index', '-z', '--add', '--index-info'], { ...at, input: nulPaths(kept) });
+    const out = git(root, ['write-tree', '--missing-ok'], at).trim();
+    wroteObjects();
+    completeTrees.add(`${root}\0${out}`);
+    return out;
+  } finally {
+    rmSync(index, { force: true });
+  }
+}
+
 export function stagedTree(root: string): string {
   // As the bytes git listed, which are what --index-info reads: a name that isn't UTF-8, decoded
   // and written back, would be another name, and could become the same as one beside it.
