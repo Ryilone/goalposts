@@ -141,7 +141,7 @@ function reviewMap(r: Report, files: FileChange[]): string {
   const seenFile = new Set<string>();
   const items = ranked.map((h: HunkRisk, i) => {
     const file = byPath.get(h.file);
-    const fs = h.findings.map((d) => findingByDigest.get(d)).filter((x): x is Finding => Boolean(x));
+    const fs = (h.findings ?? h.findingIds).map((d) => findingByDigest.get(d)).filter((x): x is Finding => Boolean(x));
     const id = seenFile.has(h.file) ? '' : ` id="${anchor(h.file)}"`;
     seenFile.add(h.file);
     const top = fs.reduce<Severity | null>((acc, f) => (acc === 'error' || f.severity === 'error' ? 'error' : acc === 'warning' || f.severity === 'warning' ? 'warning' : 'info'), null);

@@ -116,8 +116,10 @@ export interface HunkRisk {
   oldStart: number;
   score: number;
   reasons: string[];
-  /** The digests of the findings in this hunk (a finding's id is the first 8 characters). */
-  findings: string[];
+  /** Short ids for readers of version 1 reports. Two findings can share an id. */
+  findingIds: string[];
+  /** Full digests in the same order. Reports from 0.2.0 and earlier have only the short ids. */
+  findings?: string[];
 }
 
 export interface Report {

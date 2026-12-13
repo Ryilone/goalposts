@@ -81,6 +81,7 @@ export function reviewMap(files: FileChange[], findings: Finding[], m: Matchers)
         oldStart: h?.oldStart ?? 0,
         score,
         reasons,
+        findingIds: hf.map((f) => f.id),
         findings: hf.map((f) => f.digest ?? f.id),
       });
     }
