@@ -10,7 +10,7 @@ import { runChecks } from '../src/engine.js';
 import { formatPretty } from '../src/output/text.js';
 import { formatSarif } from '../src/output/sarif.js';
 import { formatHtml } from '../src/output/html.js';
-import { objects, repo, tempDir } from './helpers.js';
+import { objects, repo } from './helpers.js';
 
 /** Every git command line run, to see what was read: spawnSync, passed straight through. */
 const spawned = vi.hoisted(() => ({ argv: [] as string[][] }));
@@ -132,31 +132,31 @@ describe('the limits, counted for every line and byte a change holds', () => {
   it('names paths in batches, each a command line any system allows', () => {
     const r = repo({ 'a.ts': 'a\n' });
     const { blob, tree } = objects(r.root);
-    // 400 text files whose paths come to 40,000 characters, and one whose name git can't give as it is.
-    const names = Array.from({ length: 400 }, (_, i) => `${String(i).padStart(4, '0')}-${'x'.repeat(55)}.txt`);
+    // These 400 paths fill several command lines. Pairing 20 old lines with 20 new ones gives
+    // each file a unique patch while keeping Git to 40 blob reads for them on Windows.
+    const labels = Array.from({ length: 20 }, (_, i) => String(i).padStart(2, '0'));
     const dir = 'd'.repeat(40);
-    const files = (text: string) => {
-      const scratch = tempDir();
-      const paths = names.map((n) => {
-        const at = path.join(scratch, n);
-        writeFileSync(at, `${text}${n}\n`);
-        return at;
-      });
-      // One process for every blob.
-      const ids = spawnSync('git', ['hash-object', '-w', '--stdin-paths'], { cwd: r.root, input: `${paths.join('\n')}\n`, encoding: 'utf8' }).stdout.trim().split('\n');
-      return tree([['040000', tree(names.map((n, i) => ['100644', ids[i]!, n])), dir], ['100644', blob(`${text}\n`), Buffer.from([0x78, 0xff, 0x2e, 0x74, 0x78, 0x74])]]);
+    const files = (side: 'a' | 'b') => {
+      const ids = new Map(labels.map((label) => [label, blob(`${side} ${label}\n`)]));
+      const entries = labels.flatMap((a) => labels.map((b): [string, string, string] =>
+        ['100644', ids.get(side === 'a' ? a : b)!, `${a}${b}-${'x'.repeat(55)}.txt`]));
+      // The extra name isn't UTF-8, so goalposts asks Git for the other paths by name.
+      return tree([['040000', tree(entries), dir], ['100644', blob(`${side}\n`), Buffer.from([0x78, 0xff, 0x2e, 0x74, 0x78, 0x74])]]);
     };
     spawned.argv.length = 0;
-    const cs = build(r.root, files('a '), files('b '));
+    const cs = build(r.root, files('a'), files('b'));
     expect(cs.files).toHaveLength(401);
-    // Each file has its own lines, not a neighbour's: a section matched to the wrong file would show another name.
-    for (const f of cs.files.filter((x) => x.path.startsWith(dir))) {
+    const batched = cs.files.filter((f) => f.path.startsWith(`${dir}/`));
+    expect(new Set(batched.map((f) => f.path)).size).toBe(400);
+    // The first two digits identify the deleted line and the next two identify the added line.
+    for (const f of batched) {
       const name = f.path.slice(dir.length + 1);
-      expect(f.hunks.flatMap((h) => h.lines.filter((l) => l.kind !== 'ctx').map((l) => `${l.kind} ${l.text}`))).toEqual([`del a ${name}`, `add b ${name}`]);
+      expect(f.hunks.flatMap((h) => h.lines.filter((l) => l.kind !== 'ctx').map((l) => `${l.kind} ${l.text}`))).toEqual([`del a ${name.slice(0, 2)}`, `add b ${name.slice(2, 4)}`]);
     }
     // In several named batches, none longer than a command line allows.
     const named = spawned.argv.filter((a) => a.includes('diff-tree') && a.includes('-p') && a.includes('--'));
     expect(named.length).toBeGreaterThanOrEqual(3);
+    expect(named.flatMap((a) => a.slice(a.indexOf('--') + 1)).sort()).toEqual(batched.map((f) => f.path).sort());
     expect(Math.max(...named.map((a) => a.join(' ').length))).toBeLessThan(32_000);
     // Each section taken from its batch: none diffed again on its own, as a mismatched one would be.
     expect(named.length).toBeLessThan(10);
