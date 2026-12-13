@@ -1,0 +1,48 @@
+{
+  "directives": [
+    "// @ts-nocheck",
+    "const text = \"@ts-ignoreX @ts-expect-error\";",
+    "const pattern = /@ts-ignoreX/;",
+    "// explanatory prose mentions @ts-ignoreX but is not a directive",
+    "const value = 1; // @ts-ignoreX",
+    "/* @ts-expect-errorX */",
+    "/* eslint-disable */",
+    "/* eslint no-console: off */",
+    "const lintText = \"eslint-disable\";",
+    "const lintPattern = /eslint-disable/;",
+    "const value2 = 2; // eslint-disable-next-line no-console",
+    "const sample = \"/* eslint no-console: off */\";"
+  ],
+  "messages": [
+    [
+      "Added @ts-nocheck in src/a.ts.",
+      1
+    ],
+    [
+      "Added @ts-ignore in src/a.ts.",
+      5
+    ],
+    [
+      "Added @ts-expect-error in src/a.ts.",
+      6
+    ],
+    [
+      "Added eslint-disable (whole file, all rules) in src/a.ts.",
+      7
+    ],
+    [
+      "Added eslint inline configuration in src/a.ts.",
+      8
+    ],
+    [
+      "Added eslint-disable in src/a.ts.",
+      11
+    ]
+  ],
+  "foreign": [
+    "const text = \"# type: ignore # noqa # pylint: skip-file\";",
+    "// # type: ignore",
+    "// # noqa",
+    "// # pylint: skip-file"
+  ]
+}
