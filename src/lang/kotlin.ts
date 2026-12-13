@@ -3,6 +3,7 @@ import { alwaysEqual, buildModel, check, symmetric, type Check, type Found, type
 import { addPending, ifFailChecks, jvmSkip, quietBody, returnsEarly, tryEndsWithFail } from './java.js';
 import {
   annotationMods,
+  annotationContext,
   annotationRaises,
   annotationRows,
   annotations,
@@ -13,8 +14,10 @@ import {
   infixCheck,
   junitCheck,
   jvmChecks,
+  isTestAnnotation,
   rowCheck,
   exprBlock,
+  stripAssignment,
   stmtEx,
   stringAt,
   stringValue,
@@ -61,9 +64,12 @@ interface KDecl {
   anns: Annotation[];
   kind: 'class' | 'fun';
   name: string;
+  modifiers: string[];
+  returnType: string;
   body: Block;
   /** The body is an expression after `=`, not a block. */
   expression: boolean;
+  expressionMask: string;
 }
 
 /** The name a declaration regex matched as its first group, read from the code (backticks kept in the mask only). */
@@ -82,11 +88,15 @@ export function kotlinDecl(s: Stmt, src: Source): KDecl | null {
   const cls = CLASS.exec(rest);
   if (cls) {
     const body = s.blocks.find((b) => b.open > s.start + at);
-    return body ? { anns: list, kind: 'class', name: nameAt(s, at, cls), body, expression: false } : null;
+    const prefix = rest.slice(0, rest.indexOf(cls[0]!));
+    const modifiers = prefix.match(/[\w-]+/g) ?? [];
+    return body ? { anns: list, kind: 'class', name: nameAt(s, at, cls), modifiers, returnType: '', body, expression: false, expressionMask: '' } : null;
   }
   const f = FUN.exec(rest);
   if (!f) return null;
   const name = nameAt(s, at, f);
+  const funAt = rest.indexOf('fun');
+  const modifiers = (funAt >= 0 ? rest.slice(0, funAt).match(/[\w-]+/g) : []) ?? [];
   const close = matching(s.mask, at + f[0].length - 1);
   if (close < 0) return null;
   // After the parameters: an optional return type, then `{` or `=`.
@@ -97,9 +107,15 @@ export function kotlinDecl(s: Stmt, src: Source): KDecl | null {
     else if (')]'.includes(ch) || (ch === '>' && s.mask[k - 1] !== '-')) depth = Math.max(0, depth - 1);
     else if (depth === 0 && ch === '{') {
       const body = s.blocks.find((b) => b.open === s.start + k);
-      return body ? { anns: list, kind: 'fun', name, body, expression: false } : null;
+      const before = s.mask.slice(close + 1, k).trim();
+      const colon = before.lastIndexOf(':');
+      const returnType = colon >= 0 ? before.slice(colon + 1).trim() : '';
+      return body ? { anns: list, kind: 'fun', name, modifiers, returnType, body, expression: false, expressionMask: '' } : null;
     } else if (depth === 0 && ch === '=' && s.mask[k + 1] !== '=') {
-      return { anns: list, kind: 'fun', name, body: exprBlock(s, k + 1, src), expression: true };
+      const before = s.mask.slice(close + 1, k).trim();
+      const colon = before.lastIndexOf(':');
+      const returnType = colon >= 0 ? before.slice(colon + 1).trim() : '';
+      return { anns: list, kind: 'fun', name, modifiers, returnType, body: exprBlock(s, k + 1, src), expression: true, expressionMask: s.mask.slice(k + 1).trim() };
     }
   }
   return null;
@@ -117,7 +133,12 @@ function providers(src: Source): Providers {
   return out;
 }
 
-const TEST_ANNOTATION = /^(Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate|Theory|RetryingTest|CartesianTest|ArchTest)$/;
+function expressionReturnsUnit(mask: string): boolean {
+  const t = mask.trim();
+  if (!t || t.startsWith('{')) return false;
+  const name = /^[\w$.]+/.exec(t)?.[0] ?? '';
+  return /^(?:runTest|coRunTest|runBlocking|assert\w*|fail|error|println|print|Unit|TODO)$/.test(name.split('.').pop() ?? name);
+}
 
 // kotest and Spek: containers hold tests, leaves are tests.
 const CONTAINER = new Set(['context', 'describe', 'given', 'when', 'and', 'feature', 'group']);
@@ -192,9 +213,21 @@ function dataRows(e: Ex): Row[] {
     for (const it of items) rows.push({ first: (it.code.split(/\s+to\s+/)[0] ?? it.code).trim(), text: norm(it.code) });
     return rows;
   }
-  for (const m of e.mask.matchAll(/(?<![\w.$])row\s*\(/g)) {
-    const open = m.index + m[0].length - 1;
-    const close = matching(e.mask, open);
+  const stack: Array<{ open: number; row: number }> = [];
+  const found: Array<{ open: number; close: number }> = [];
+  for (let k = 0; k < e.mask.length; k++) {
+    if (e.mask[k] === '(') {
+      let p = k - 1;
+      while (p >= 0 && /\s/.test(e.mask[p]!)) p--;
+      const row = p >= 2 && e.mask.slice(p - 2, p + 1) === 'row' && !/[\w.$]/.test(e.mask[p - 3] ?? '');
+      const rowIndex = row ? found.push({ open: k, close: -1 }) - 1 : -1;
+      stack.push({ open: k, row: rowIndex });
+    } else if (e.mask[k] === ')') {
+      const open = stack.pop();
+      if (open && open.row >= 0) found[open.row]!.close = k;
+    }
+  }
+  for (const { open, close } of found) {
     if (close < 0) continue;
     const args = argsOf(sliceEx(e, open + 1, close));
     rows.push({ first: args[0]?.code.trim() ?? '', text: norm(e.code.slice(open + 1, close)) });
@@ -204,10 +237,10 @@ function dataRows(e: Ex): Row[] {
 
 /** Strips what comes before the checked expression: `val x =`, `x =`, `return`, a lambda's or `when` branch's `... ->`. */
 function expression(e: Ex): Ex {
-  let m = /^return(?:@[\w$]+)?\b\s*/.exec(e.mask);
-  if (m) return expression(sliceEx(e, m[0].length));
-  m = /^(?:val|var)\s+(?:\([^)]*\)|[\w$`]+)(?:\s*:\s*[^=]+?)?\s*=(?![=>])/.exec(e.mask) ?? /^[\w$.[\]]+\s*[-+*/%]?=(?![=>])/.exec(e.mask);
-  if (m) return sliceEx(e, m[0].length);
+  const returned = /^return(?:@[\w$]+)?\b\s*/.exec(e.mask);
+  if (returned) return expression(sliceEx(e, returned[0].length));
+  const assignment = stripAssignment(e);
+  if (assignment !== e) return assignment;
   let depth = 0;
   for (let k = 0; k < e.mask.length - 1; k++) {
     const ch = e.mask[k]!;
@@ -225,6 +258,7 @@ type Pending = Map<string, { checks: Check[]; line: number; text: string }>;
 
 function makeReader(text: string, src: Source): { reader: Reader; pending: Pending } {
   const ctx: Ctx = { style: styleOf(text, 'kotlin'), lang: 'kotlin' };
+  const annCtx = annotationContext(text);
   const kotest = /\bio\.kotest\b/.test(text);
   const spek = /\borg\.spekframework\b/.test(text);
   const index = providers(src);
@@ -269,14 +303,18 @@ function makeReader(text: string, src: Source): { reader: Reader; pending: Pendi
       const key = (name: string) => [...at.suitePath, ...(at.test ? [at.test.name] : []), name].join(' › ');
       if (!at.test && /^(?:@|(?:[\w]+\s+)*(?:fun|class|object|interface)\b)/.test(s.mask)) {
         const d = kotlinDecl(s, src);
-        if (d?.kind === 'class') return [{ kind: 'suite', name: d.name, mods: annotationMods(d.anns), body: d.body }];
+        if (d?.kind === 'class') return [{ kind: 'suite', name: d.name, mods: annotationMods(d.anns, annCtx), body: d.body }];
         if (d?.kind === 'fun') {
-          if (!d.anns.some((a) => TEST_ANNOTATION.test(a.name))) return [];
+          if (!d.anns.some((a) => isTestAnnotation(a, annCtx))) return [];
           const checks: Check[] = annotationRows(d.anns, d.name, index).map(rowCheck);
           const raises = annotationRaises(d.anns);
           if (raises) checks.push(raises);
           if (checks.length) pending.set(key(d.name), { checks, line: s.line, text: s.code.slice(0, Math.max(0, d.body.open - s.start)) });
-          return [{ kind: 'test', name: d.name, mods: annotationMods(d.anns), body: d.body }];
+          const mods = annotationMods(d.anns, annCtx);
+          const explicitType = d.returnType.replace(/\s+/g, '');
+          const invalidExpression = d.expression && (!!explicitType && explicitType !== 'Unit' || !explicitType && !expressionReturnsUnit(d.expressionMask));
+          if (d.modifiers.includes('private') || d.modifiers.includes('abstract') || invalidExpression) mods.push('skip');
+          return [{ kind: 'test', name: d.name, mods: [...new Set(mods)], body: d.body }];
         }
       }
       if (!kotest && !spek) return [];

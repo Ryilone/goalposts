@@ -2,7 +2,9 @@ import { PHP_SYNTAX, phpCode } from '../lang/php.js';
 import { readSource } from '../lang/source.js';
 import type { FileChange } from '../types.js';
 import { checkScripts } from './config.js';
+import { parseXml as readXml } from './xml.js';
 import type { Shape } from './configShape.js';
+import { lineOf, lineStarts } from './configLines.js';
 import type { ConfigReader } from './langConfig.js';
 import { clip, nowLink, parseJsonText, renameViews, stripBom, unreadableDraft, type Draft, type RuleContext } from './types.js';
 
@@ -43,6 +45,8 @@ function kindOf(p: string): Kind | null {
 const SHADOWS: Record<string, string[]> = {
   'phpunit.xml': ['phpunit.xml.dist', 'phpunit.dist.xml'],
   'phpunit.xml.dist': ['phpunit.dist.xml'],
+  'phpstan.neon': ['phpstan.neon.dist', 'phpstan.dist.neon'],
+  'phpstan.neon.dist': ['phpstan.dist.neon'],
   'psalm.xml': ['psalm.xml.dist', 'psalm.dist.xml'],
   '.phpcs.xml': ['phpcs.xml', '.phpcs.xml.dist', 'phpcs.xml.dist'],
   'phpcs.xml': ['.phpcs.xml.dist', 'phpcs.xml.dist'],
@@ -50,12 +54,6 @@ const SHADOWS: Record<string, string[]> = {
 };
 // Looked up by names read from the code or config, so `constructor` or `__proto__` must not match.
 Object.setPrototypeOf(SHADOWS, null);
-
-function lineOf(text: string | null, needle: string): number {
-  if (!text || !needle) return 1;
-  const i = text.indexOf(needle);
-  return i < 0 ? 1 : text.slice(0, i).split('\n').length;
-}
 
 /** Items of `after` that `before` doesn't have, counting repeats. */
 function grew(before: string[], after: string[]): string[] {
@@ -71,6 +69,7 @@ function grew(before: string[], after: string[]): string[] {
 }
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const MAX_FINDINGS_PER_FILE = 256;
 
 // ------------------------------------------------------------------ a small XML reader
 
@@ -81,89 +80,15 @@ export interface XmlEl {
   text: string;
 }
 
-const decode = (s: string) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
-
-/** The root element, or null when the text isn't well-formed XML. Namespace prefixes are dropped from names. */
+/** Check full XML names first. PHP tools use the local element name, but a prefixed attribute
+ * such as x:value must stay distinct from the unqualified attribute the tool reads. */
 export function parseXml(text: string): XmlEl | null {
-  const doc: XmlEl = { name: '#document', attrs: {}, children: [], text: '' };
-  const stack = [doc];
-  const n = text.length;
-  let i = 0;
-  const local = (name: string) => name.replace(/^[\w.-]+:/, '');
-  while (i < n) {
-    const top = stack[stack.length - 1]!;
-    const lt = text.indexOf('<', i);
-    if (lt < 0) {
-      top.text += text.slice(i);
-      break;
-    }
-    top.text += decode(text.slice(i, lt));
-    if (text.startsWith('<!--', lt)) {
-      const e = text.indexOf('-->', lt + 4);
-      if (e < 0) return null;
-      i = e + 3;
-    } else if (text.startsWith('<![CDATA[', lt)) {
-      const e = text.indexOf(']]>', lt);
-      if (e < 0) return null;
-      top.text += text.slice(lt + 9, e);
-      i = e + 3;
-    } else if (text.startsWith('<?', lt)) {
-      const e = text.indexOf('?>', lt);
-      if (e < 0) return null;
-      i = e + 2;
-    } else if (text.startsWith('<!', lt)) {
-      // A doctype, with any internal subset in brackets.
-      let depth = 0;
-      let e = lt + 2;
-      for (; e < n; e++) {
-        if (text[e] === '[') depth++;
-        else if (text[e] === ']') depth--;
-        else if (text[e] === '>' && depth <= 0) break;
-      }
-      if (e >= n) return null;
-      i = e + 1;
-    } else if (text[lt + 1] === '/') {
-      const e = text.indexOf('>', lt);
-      if (e < 0) return null;
-      const name = local(text.slice(lt + 2, e).trim());
-      if (stack.length < 2 || top.name !== name) return null;
-      stack.pop();
-      i = e + 1;
-    } else {
-      const m = /^<([^\s/>]+)/.exec(text.slice(lt, lt + 200));
-      if (!m) return null;
-      const el: XmlEl = { name: local(m[1]!), attrs: {}, children: [], text: '' };
-      let j = lt + m[0].length;
-      let closed = false;
-      for (;;) {
-        while (j < n && /\s/.test(text[j]!)) j++;
-        if (j >= n) return null;
-        if (text[j] === '>') {
-          j++;
-          break;
-        }
-        if (text[j] === '/' && text[j + 1] === '>') {
-          j += 2;
-          closed = true;
-          break;
-        }
-        const a = /^([^\s=/>]+)\s*=\s*(["'])/.exec(text.slice(j, j + 300));
-        if (!a) return null;
-        const q = a[2]!;
-        const vs = j + a[0].length;
-        const ve = text.indexOf(q, vs);
-        if (ve < 0) return null;
-        el.attrs[local(a[1]!)] = decode(text.slice(vs, ve));
-        j = ve + 1;
-      }
-      top.children.push(el);
-      if (!closed) stack.push(el);
-      i = j;
-    }
-  }
-  if (stack.length !== 1) return null;
-  const roots = doc.children;
-  return roots.length === 1 ? roots[0]! : null;
+  const root = readXml(text, 64 * 1024);
+  if (!root) return null;
+  const local = (name: string) => name.slice(name.lastIndexOf(':') + 1);
+  root.name = local(root.name);
+  for (const node of all(root)) node.name = local(node.name);
+  return root;
 }
 
 const kids = (el: XmlEl | undefined, name: string) => (el ? el.children.filter((c) => c.name === name) : []);
@@ -277,13 +202,23 @@ const levelRank = (v: string | undefined): number | null => {
 };
 
 /** Includes that add rules, so dropping one turns those rules off. */
-const STRICT_INCLUDE = /strict-rules|deprecation-rules|bleedingEdge|phpstan-phpunit\/rules|rules\.neon/;
+const STRICT_INCLUDE = /(?:^|\/)(?:vendor\/phpstan\/phpstan-strict-rules\/rules\.neon|vendor\/phpstan\/phpstan-deprecation-rules\/rules\.neon|vendor\/phpstan\/phpstan-phpunit\/rules\.neon|vendor\/phpstan\/phpstan\/conf\/bleedingEdge\.neon)$/;
 const VENDORISH = /(^|\/)(vendor|node_modules|var\/cache|storage\/framework)(\/|$|\*)/;
+
+/** PHPCS's exclude-pattern accepts regular expressions, so only a plain vendor path is benign. */
+function vendorPath(value: string): boolean {
+  const p = value.trim().replace(/^\.\//, '');
+  if (!p.startsWith('vendor/')) return false;
+  if (p.includes('..') || p.includes('.*') || /[|[\]{}()^$+?\\]/.test(p)) return false;
+  return /^[A-Za-z0-9._/*-]+$/.test(p.slice('vendor/'.length));
+}
 
 function phpstanCompare(f: FileChange, b: NeonNode, a: NeonNode, out: Draft[]) {
   const rule = 'config/typecheck-loosened';
+  const starts = lineStarts(f.after);
+  const fileStart = out.length;
   const push = (message: string, needle: string, key: string, extra: Partial<Draft> = {}) =>
-    out.push({ rule, file: f.path, line: lineOf(f.after, needle), message, hint: 'Undo the change and fix the errors PHPStan reports.', key, ...extra });
+    out.length - fileStart >= MAX_FINDINGS_PER_FILE ? undefined : out.push({ rule, file: f.path, line: lineOf(f.after, needle, starts), message, hint: 'Undo the change and fix the errors PHPStan reports.', key, ...extra });
   const lb = levelRank(neonGet(b, 'parameters.level')?.value);
   const la = levelRank(neonGet(a, 'parameters.level')?.value);
   if (lb !== null && la !== null && la < lb) push(`Lowered the PHPStan level from ${neonGet(b, 'parameters.level')!.value} to ${neonGet(a, 'parameters.level')!.value} in ${f.path}.`, 'level', 'level', { evidence: { before: `level: ${neonGet(b, 'parameters.level')!.value}`, after: `level: ${neonGet(a, 'parameters.level')!.value}` } });
@@ -304,8 +239,14 @@ function phpstanCompare(f: FileChange, b: NeonNode, a: NeonNode, out: Draft[]) {
     const was = fb.get(k);
     if (v === 'false' && (was === 'true' || (k === 'treatPhpDocTypesAsCertain' && was !== 'false'))) push(`Turned off ${k} in ${f.path}.`, k, `flag:${k}`, { severity: 'warning', evidence: { before: `${k}: ${was ?? '(default)'}`, after: `${k}: false` } });
   }
-  const inc = grew(neonItems(child(a, 'includes')), neonItems(child(b, 'includes'))).filter((p) => STRICT_INCLUDE.test(p));
-  for (const p of inc) push(`Removed the PHPStan rule set "${p}" from ${f.path}.`, 'includes', `include:${p}`, { rule: 'config/lint-weakened', hint: 'Restore the include and fix what it reports.' });
+  const beforeIncludes = neonItems(child(b, 'includes'));
+  const afterIncludes = neonItems(child(a, 'includes'));
+  const removedIncludes = grew(afterIncludes, beforeIncludes).filter((p) => STRICT_INCLUDE.test(p));
+  for (const p of removedIncludes) push(`Removed the PHPStan rule set "${p}" from ${f.path}.`, 'includes', `include:${p}`, { rule: 'config/lint-weakened', hint: 'Restore the include and fix what it reports.' });
+  // A local or third-party include can carry ignoreErrors, excludePaths or disabled checks. It is
+  // not safe to assume that an include is harmless unless it is one of PHPStan's known rule sets.
+  const addedIncludes = grew(beforeIncludes, afterIncludes).filter((p) => !STRICT_INCLUDE.test(p));
+  for (const p of addedIncludes) push(`Added the PHPStan include "${p}" to ${f.path}; its settings are not visible to goalposts.`, 'includes', `include-added:${p}`, { rule: 'config/typecheck-loosened', severity: 'warning', hint: 'Keep the included config checked, or move its settings into this file.' });
 }
 
 /** How many errors a PHPStan baseline ignores. */
@@ -319,6 +260,71 @@ function baselineCount(path: string, text: string): number {
     const c = it.children.find((x) => x.key === 'count')?.value;
     return n + (c && /^\d+$/.test(c.trim()) ? Number(c) : 1);
   }, 0);
+}
+
+interface BaselineEntry {
+  key: string;
+  count: number;
+}
+
+interface BaselineShape {
+  total: number;
+  entries?: BaselineEntry[];
+  /** PHP baselines are executable PHP; their generated structure is intentionally opaque. */
+  opaque?: boolean;
+}
+
+function phpstanBaselineEntries(text: string): BaselineEntry[] {
+  const items = neonGet(parseNeon(text), 'parameters.ignoreErrors')?.children ?? [];
+  return items.map((item) => {
+    const fields = item.children.filter((x) => x.key !== null && x.key !== 'count').map((x) => `${x.key}=${x.value}`).sort().join('|');
+    const key = fields || neonText(item);
+    const countNode = item.children.find((x) => x.key === 'count');
+    const count = countNode && /^\d+$/.test(countNode.value.trim()) ? Number(countNode.value.trim()) : 1;
+    return { key, count: Number.isSafeInteger(count) && count > 0 ? count : 1 };
+  });
+}
+
+function psalmBaselineEntries(root: XmlEl): BaselineEntry[] {
+  const out: BaselineEntry[] = [];
+  for (const file of kids(root, 'file')) {
+    const path = file.attrs.src ?? '';
+    for (const issue of file.children) {
+      const codes = kids(issue, 'code').map((c) => c.attrs.name ?? txt(c)).sort();
+      const attributes = Object.entries(issue.attrs).filter(([k]) => k !== 'occurrences').sort(([x], [y]) => x.localeCompare(y)).map(([k, v]) => `${k}=${v}`).join('|');
+      const key = [path, issue.name, attributes, codes.join(',')].filter(Boolean).join('|');
+      const occurrences = Number(issue.attrs.occurrences ?? 0);
+      const count = Number.isSafeInteger(occurrences) && occurrences > 0 ? occurrences : Math.max(codes.length, 1);
+      out.push({ key, count });
+    }
+  }
+  return out;
+}
+
+function baselineShape(kind: Kind, path: string, text: string): BaselineShape | null {
+  if (kind === 'phpstan-baseline') {
+    if (/\.php$/.test(path)) return { total: baselineCount(path, text), opaque: true };
+    const entries = phpstanBaselineEntries(text);
+    return { total: entries.reduce((n, e) => n + e.count, 0), entries };
+  }
+  const root = parseXml(stripBom(text));
+  if (!root) return null;
+  const entries = psalmBaselineEntries(root);
+  return { total: entries.reduce((n, e) => n + e.count, 0), entries };
+}
+
+/** Number of newly suppressed occurrences, comparing message/path and issue content as well as count. */
+function newBaselineEntries(before: BaselineShape, after: BaselineShape): number {
+  if (!before.entries || !after.entries) return 0;
+  const old = new Map<string, number>();
+  for (const entry of before.entries) old.set(entry.key, (old.get(entry.key) ?? 0) + entry.count);
+  let added = 0;
+  for (const entry of after.entries) {
+    const available = old.get(entry.key) ?? 0;
+    if (entry.count > available) added += entry.count - available;
+    old.set(entry.key, Math.max(0, available - entry.count));
+  }
+  return added;
 }
 
 // ------------------------------------------------------------------ Psalm
@@ -348,8 +354,10 @@ const projectEntries = (root: XmlEl, under: 'projectFiles' | 'ignoreFiles') => {
 
 function psalmCompare(f: FileChange, b: XmlEl, a: XmlEl, out: Draft[]) {
   const rule = 'config/typecheck-loosened';
+  const starts = lineStarts(f.after);
+  const fileStart = out.length;
   const push = (message: string, needle: string, key: string, extra: Partial<Draft> = {}) =>
-    out.push({ rule, file: f.path, line: lineOf(f.after, needle), message, hint: 'Undo the change and fix the issues Psalm reports.', key, ...extra });
+    out.length - fileStart >= MAX_FINDINGS_PER_FILE ? undefined : out.push({ rule, file: f.path, line: lineOf(f.after, needle, starts), message, hint: 'Undo the change and fix the issues Psalm reports.', key, ...extra });
   const lb = Number(b.attrs.errorLevel ?? 2);
   const la = Number(a.attrs.errorLevel ?? 2);
   if (Number.isFinite(lb) && Number.isFinite(la) && la > lb) push(`Raised Psalm's errorLevel from ${lb} to ${la} in ${f.path}; higher levels report fewer issues.`, 'errorLevel', 'errorLevel', { evidence: { before: `errorLevel="${lb}"`, after: `errorLevel="${la}"` } });
@@ -383,7 +391,12 @@ function phpunitParts(root: XmlEl) {
   const suites = kids(kid(root, 'testsuites'), 'testsuite');
   // Some configs put a single <testsuite> straight under the root.
   suites.push(...kids(root, 'testsuite'));
-  const dirs = suites.flatMap((s) => s.children.filter((c) => c.name === 'directory' || c.name === 'file').map(txt));
+  const directory = (c: XmlEl) => {
+    const path = txt(c);
+    const options = [c.attrs.prefix ? `prefix=${c.attrs.prefix}` : '', c.attrs.suffix ? `suffix=${c.attrs.suffix}` : ''].filter(Boolean);
+    return options.length ? `${path} (${options.join(', ')})` : path;
+  };
+  const dirs = suites.flatMap((s) => s.children.filter((c) => c.name === 'directory' || c.name === 'file').map(directory));
   const excludes = suites.flatMap((s) => kids(s, 'exclude').map(txt));
   const groups = kid(root, 'groups');
   const coverage = [kid(root, 'source'), kid(root, 'coverage'), kid(kid(root, 'filter'), 'whitelist')].flatMap((el) => kids(el, 'exclude').flatMap((x) => x.children.map((c) => `${c.name}: ${c.attrs.suffix ? `*${c.attrs.suffix} in ` : ''}${txt(c)}`)));
@@ -393,13 +406,16 @@ function phpunitParts(root: XmlEl) {
     excludeGroups: kids(kid(groups, 'exclude'), 'group').map(txt),
     includeGroups: kids(kid(groups, 'include'), 'group').map(txt),
     coverage,
+    defaultTestSuite: root.attrs.defaultTestSuite,
   };
 }
 
 function phpunitCompare(f: FileChange, b: XmlEl, a: XmlEl, out: Draft[]) {
   const rule = 'config/test-config-weakened';
+  const starts = lineStarts(f.after);
+  const fileStart = out.length;
   const push = (message: string, needle: string, key: string, extra: Partial<Draft> = {}) =>
-    out.push({ rule, file: f.path, line: lineOf(f.after, needle), message, hint: 'Undo the change and make those tests pass.', key, ...extra });
+    out.length - fileStart >= MAX_FINDINGS_PER_FILE ? undefined : out.push({ rule, file: f.path, line: lineOf(f.after, needle, starts), message, hint: 'Undo the change and make those tests pass.', key, ...extra });
   const pb = phpunitParts(b);
   const pa = phpunitParts(a);
   for (const d of grew(pa.dirs, pb.dirs)) if (!pa.dirs.includes(d)) push(`Tests in "${d}" are no longer run (removed from the test suites in ${f.path}).`, 'testsuite', `dir:${d}`);
@@ -411,12 +427,17 @@ function phpunitCompare(f: FileChange, b: XmlEl, a: XmlEl, out: Draft[]) {
     if (!PHPUNIT_STRICT.test(k) || v !== 'true' || a.attrs[k] === 'true') continue;
     push(`Turned off ${k} in ${f.path}, so ${/^failOn/.test(k) ? `${k.slice(6).replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase()} results no longer fail the run` : 'PHPUnit is less strict about tests'}.`, k, `attr:${k}`, { severity: 'warning', evidence: { before: `${k}="true"`, after: `${k}="${a.attrs[k] ?? '(unset)'}"` } });
   }
+  if (pa.defaultTestSuite !== undefined && pa.defaultTestSuite !== pb.defaultTestSuite) {
+    push(`${f.path} now selects the "${pa.defaultTestSuite}" PHPUnit test suite by default, which can leave other suites unrun.`, 'defaultTestSuite', 'attr:defaultTestSuite', { severity: 'warning' });
+  }
 }
 
 // ------------------------------------------------------------------ PHP_CodeSniffer
 
 function phpcsParts(root: XmlEl) {
   const rules = kids(root, 'rule');
+  const config = new Map(kids(root, 'config').map((x) => [x.attrs.name ?? '', x.attrs.value ?? txt(x)] as const).filter(([name]) => !!name));
+  const argsByName = new Map(kids(root, 'arg').map((x) => [x.attrs.name ?? '', x.attrs.value ?? txt(x)] as const).filter(([name]) => !!name));
   return {
     refs: rules.map((r) => r.attrs.ref ?? '').filter(Boolean),
     excludes: rules.flatMap((r) => kids(r, 'exclude').map((e) => `${e.attrs.name ?? ''}`)).filter(Boolean),
@@ -424,22 +445,45 @@ function phpcsParts(root: XmlEl) {
     off: rules.filter((r) => kids(r, 'severity').some((s) => txt(s) === '0')).map((r) => r.attrs.ref ?? ''),
     files: kids(root, 'file').map(txt),
     args: kids(root, 'arg').map((x) => `${x.attrs.name ?? ''}=${x.attrs.value ?? ''}`),
+    config,
+    argsByName,
   };
 }
 
 function phpcsCompare(f: FileChange, b: XmlEl, a: XmlEl, out: Draft[]) {
   const rule = 'config/lint-weakened';
+  const starts = lineStarts(f.after);
+  const fileStart = out.length;
   const push = (message: string, needle: string, key: string, extra: Partial<Draft> = {}) =>
-    out.push({ rule, file: f.path, line: lineOf(f.after, needle), message, hint: 'Undo the change and fix what PHP_CodeSniffer reports.', key, ...extra });
+    out.length - fileStart >= MAX_FINDINGS_PER_FILE ? undefined : out.push({ rule, file: f.path, line: lineOf(f.after, needle, starts), message, hint: 'Undo the change and fix what PHP_CodeSniffer reports.', key, ...extra });
   const pb = phpcsParts(b);
   const pa = phpcsParts(a);
   for (const r of grew(pa.refs, pb.refs)) if (!pa.refs.includes(r)) push(`Removed the coding standard rule "${r}" from ${f.path}.`, 'rule', `ref:${r}`);
   for (const x of grew(pb.excludes, pa.excludes)) push(`Excluded the sniff "${x}" in ${f.path}.`, x, `exclude:${x}`);
   for (const r of grew(pb.off, pa.off)) push(`Turned off "${r}" (severity 0) in ${f.path}.`, r, `off:${r}`);
-  for (const p of grew(pb.patterns, pa.patterns).filter((x) => !VENDORISH.test(x))) push(`PHP_CodeSniffer now skips files matching "${p}".`, p, `pattern:${p}`, { severity: 'warning' });
+  for (const p of grew(pb.patterns, pa.patterns).filter((x) => !vendorPath(x))) push(`PHP_CodeSniffer now skips files matching "${p}".`, p, `pattern:${p}`, { severity: 'warning' });
   for (const p of grew(pa.files, pb.files)) if (!pa.files.includes(p)) push(`PHP_CodeSniffer no longer checks "${p}" (removed from ${f.path}).`, 'file', `file:${p}`, { severity: 'warning' });
-  const quiet = (args: string[]) => args.some((x) => x === 'warning-severity=0' || /^=[a-z]*n[a-z]*$/.test(x));
+  const quiet = (args: string[]) => args.some((x) => x === 'warning-severity=0' || (x.startsWith('=') && /^[a-z]*$/.test(x.slice(1)) && x.includes('n')));
   if (!quiet(pb.args) && quiet(pa.args)) push(`${f.path} now hides warnings from PHP_CodeSniffer.`, 'arg', 'warnings', { severity: 'warning' });
+
+  const enabled = (v: string | undefined) => v !== undefined && /^(?:1|true|yes|on)$/i.test(v.trim());
+  if (!enabled(pb.config.get('ignore_errors_on_exit')) && enabled(pa.config.get('ignore_errors_on_exit'))) {
+    push(`${f.path} now ignores PHP_CodeSniffer errors when deciding whether the command fails.`, 'ignore_errors_on_exit', 'config:ignore-errors-on-exit', { severity: 'warning' });
+  }
+  const numeric = (v: string | undefined) => (v !== undefined && /^\d+$/.test(v.trim()) ? Number(v.trim()) : undefined);
+  for (const name of ['error-severity', 'severity']) {
+    const before = numeric(pb.argsByName.get(name));
+    const after = numeric(pa.argsByName.get(name));
+    if (after === undefined || (before !== undefined && after <= before && after !== 0)) continue;
+    if (after === 0 || (before !== undefined && after > before)) {
+      push(`${f.path} now hides PHP_CodeSniffer ${name === 'severity' ? 'messages' : 'errors'} below severity ${after}.`, name, `arg:${name}`, { severity: 'warning' });
+    }
+  }
+  const extensions = (v: string | undefined) => (v ?? '').split(/[\s,]+/).map((x) => x.trim().replace(/^\./, '').toLowerCase()).filter(Boolean);
+  const beforeExt = extensions(pb.argsByName.get('extensions'));
+  const afterExt = extensions(pa.argsByName.get('extensions'));
+  const removedExt = beforeExt.length ? beforeExt.filter((x) => !afterExt.includes(x)) : afterExt.length ? ['(default extensions)'] : [];
+  if (removedExt.length) push(`${f.path} now checks fewer file extensions (${removedExt.join(', ')} were removed).`, 'extensions', 'arg:extensions', { severity: 'warning' });
 }
 
 // ------------------------------------------------------------------ composer.json
@@ -509,23 +553,35 @@ function compare(kind: Kind, f: FileChange, b: Parsed, a: Parsed, out: Draft[]) 
 
 /** Baselines: the count of ignored errors grew. A new baseline is a warning. */
 function checkBaseline(kind: Kind, f: FileChange, out: Draft[]) {
-  const count = (text: string | null): number | null => {
-    if (text === null) return null;
-    if (kind === 'phpstan-baseline') return baselineCount(f.path, text);
-    const x = parseXml(stripBom(text));
-    return x ? psalmBaselineCount(x) : null;
-  };
   const tool = kind === 'phpstan-baseline' ? 'PHPStan' : 'Psalm';
-  const before = f.status === 'added' ? 0 : count(f.before);
-  const after = count(f.after);
-  if (before === null || after === null || after <= before) return;
+  if (f.after === null) return;
+  const after = baselineShape(kind, f.path, f.after);
+  const before = f.status === 'added' ? { total: 0, entries: [] } : f.before === null ? null : baselineShape(kind, f.path, f.before);
+  if (!after || !before) return;
+  if (after.opaque || before.opaque) {
+    if (f.status !== 'added' && f.before === f.after) return;
+    out.push({
+      rule: 'config/typecheck-loosened',
+      severity: f.status === 'added' ? 'warning' : undefined,
+      file: f.path,
+      line: 1,
+      message: f.status === 'added' ? `Added an opaque ${tool} baseline that goalposts cannot compare safely.` : `Changed the opaque ${tool} baseline ${f.path}; goalposts cannot compare its suppressed errors safely.`,
+      evidence: { before: f.status === 'added' ? '(none)' : 'opaque baseline', after: 'opaque baseline changed' },
+      hint: `Fix the new ${tool} errors instead of changing the baseline.`,
+      key: 'baseline:opaque',
+    });
+    return;
+  }
+  const added = newBaselineEntries(before, after);
+  if (added <= 0) return;
+  const delta = after.total - before.total;
   out.push({
     rule: 'config/typecheck-loosened',
     severity: f.status === 'added' ? 'warning' : undefined,
     file: f.path,
     line: 1,
-    message: f.status === 'added' ? `Added a ${tool} baseline that ignores ${plural(after, 'error')}.` : `The ${tool} baseline ${f.path} now ignores ${after - before} more ${after - before === 1 ? 'error' : 'errors'} (${before} → ${after}).`,
-    evidence: { before: `${before}`, after: `${after}` },
+    message: f.status === 'added' ? `Added a ${tool} baseline that ignores ${plural(after.total, 'error')}.` : delta > 0 ? `The ${tool} baseline ${f.path} now ignores ${delta} more ${delta === 1 ? 'error' : 'errors'} (${before.total} → ${after.total}).` : `The ${tool} baseline ${f.path} now ignores additional errors in ${plural(added, 'baseline entry')}.`,
+    evidence: { before: `${before.total}`, after: `${after.total}` },
     hint: `Fix the new errors instead of adding them to the baseline.`,
     key: 'baseline',
   });

@@ -436,7 +436,7 @@ export async function checkEdit(ref: SessionRef, filePath: string, cwd?: string)
   if (lefthookRank(foldsCase(root))(rel) >= 0) cs.lefthookNow = lefthookOnDisk(root);
   const { config } = loadConfig(readPolicy, () => null);
   const m = new Matchers(config);
-  if (m.isIgnored(rel)) return null;
+  if (m.isIgnored(rel) && !m.isProtected(rel)) return null;
   const { report } = await runChecks(cs, { config, groups: [testRules, configRules, ciRules, guardRules, suppressRules], accepted: loadAccepted(root, readPolicy) });
   const live = report.findings.filter((f) => !f.accepted && f.severity !== 'info');
   if (!live.length) return null;

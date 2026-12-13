@@ -121,7 +121,25 @@ function normalize(source: string): { src: string; gitLine: number[] } {
   return { src: text.includes('\r') ? text.replace(/\r\n?/g, '\n') : text, gitLine };
 }
 
+/**
+ * PEP 263 applies a coding cookie on one of the first two physical lines. Git gives the reader a
+ * JavaScript string rather than the original bytes, so the encodings that are equivalent to the
+ * string representation need no conversion. An unsupported cookie is unreadable: guessing here
+ * could turn bytes in a comment into executable Python and hide a test or a skip.
+ */
+function supportedCodingCookie(source: string): boolean {
+  const firstTwo = source.split(/\r\n?|\n/, 3).slice(0, 2).join('\n');
+  const cookie = /(?:^|\n)[ \t]*#.*?coding[=:][ \t]*([-\w.]+)/i.exec(firstTwo)?.[1];
+  if (!cookie) return true;
+  const codec = cookie.toLowerCase().replace(/[_]/g, '-');
+  return new Set(['utf-8', 'utf8', 'ascii', 'latin-1', 'latin1', 'iso-8859-1', 'iso8859-1']).has(codec);
+}
+
 export function parsePython(source: string): PyModule {
+  if (!supportedCodingCookie(source)) {
+    const empty = (off: number) => 1;
+    return { ok: false, body: [], code: '', mask: '', lineAt: empty };
+  }
   const { src, gitLine } = normalize(source);
   const n = src.length;
   const code = src.split('');
@@ -169,25 +187,86 @@ export function parsePython(source: string): PyModule {
     return j;
   };
 
-  /** Scans the expression inside an f-string's braces, from just after `{`. Returns the index past `}`. */
+  /**
+   * Scans the expression inside an f-string's braces, from just after `{`. A format specification
+   * is literal text, except for nested replacement fields. In particular, a quote in
+   * `f'{value:"quoted"}'` cannot start a source string that runs past the end of the f-string.
+   */
   const scanFExpr = (i: number): number => {
     let depth = 1;
+    let mode: 'expression' | 'conversion' | 'format' = 'expression';
+    let lambda = false;
     let j = i;
     while (j < n) {
       const ch = src[j]!;
+      if (mode === 'format') {
+        if (ch === '{') {
+          if (src[j + 1] === '{') {
+            j += 2;
+            continue;
+          }
+          j = scanFExpr(j + 1);
+          continue;
+        }
+        if (ch === '}' && src[j + 1] === '}') {
+          j += 2;
+          continue;
+        }
+        if (ch === '}') return j + 1;
+        j++;
+        continue;
+      }
+      if (ch === '#') {
+        // Python 3.12 permits comments in replacement fields. A closing brace in one is text.
+        const end = src.indexOf('\n', j);
+        j = end < 0 ? n : end;
+        continue;
+      }
       if (ch === '"' || ch === "'") {
         j = scanString(j);
         continue;
       }
-      if (OPEN.includes(ch)) depth++;
-      else if (CLOSE.includes(ch)) {
+      if (ch === '\\') {
+        j += Math.min(2, n - j);
+        continue;
+      }
+      if (OPEN.includes(ch)) {
+        depth++;
+        j++;
+        continue;
+      }
+      if (CLOSE.includes(ch)) {
         depth--;
         if (depth === 0) return j + 1;
+        j++;
+        continue;
+      }
+      if (depth === 1 && (mode === 'expression' || mode === 'conversion')) {
+        if (keywordBoundaryAt(src, j, 'lambda')) {
+          lambda = true;
+          j += 6;
+          continue;
+        }
+        if (mode === 'expression' && ch === '!' && src[j + 1] !== '=') {
+          mode = 'conversion';
+          j++;
+          continue;
+        }
+        if (ch === ':') {
+          if (mode === 'conversion') mode = 'format';
+          else if (lambda) lambda = false;
+          else mode = 'format';
+          j++;
+          continue;
+        }
       }
       j++;
     }
     return j;
   };
+
+  const keywordBoundaryAt = (text: string, at: number, word: string): boolean =>
+    text.startsWith(word, at) && !isWord(text[at - 1]) && !isWord(text[at + word.length]);
 
   const logical: Array<[number, number]> = [];
   let depth = 0;
@@ -275,7 +354,11 @@ export function parsePython(source: string): PyModule {
     if (first >= e) continue;
     const physStart = src.lastIndexOf('\n', first - 1) + 1;
     let indent = 0;
-    for (let k = physStart; k < first; k++) indent = src[k] === '\t' ? (Math.floor(indent / 8) + 1) * 8 : indent + 1;
+    for (let k = physStart; k < first; k++) {
+      // CPython treats a form feed in leading whitespace as a reset, not as one column.
+      if (src[k] === '\f') indent = 0;
+      else indent = src[k] === '\t' ? (Math.floor(indent / 8) + 1) * 8 : indent + 1;
+    }
     while (stack.length > 1 && indent <= stack[stack.length - 1]!.indent) stack.pop();
     const parent = stack[stack.length - 1]!.body;
     const m = maskText.slice(first, e);

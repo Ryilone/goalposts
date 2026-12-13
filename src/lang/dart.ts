@@ -2,7 +2,7 @@ import path from 'node:path';
 import type { Assertion, Strength, TestFileModel } from '../testModel.js';
 import { alwaysEqual, buildModel, check, conditionChecks, FILE_SUITE, isLiteral, symmetric, type Check, type Found, type Reader } from './build.js';
 import { anyIn, argsKeepingGenerics, argSpans, blockCondition, blockIn, emptyBlock, exprBlock, idle, ifParts, markFlow, own, type Span } from './closures.js';
-import { afterWord, chain, lastName, matching, norm, raw, readSource, sliceEx, trimEx, type Block, type Ex, type Link, type Lit, type Source, type Stmt, type Syntax } from './source.js';
+import { afterWord, chain, lastName, matching, norm, raw, readSource, sliceEx, splitTop, trimEx, type Block, type Ex, type Link, type Lit, type Source, type Stmt, type Syntax } from './source.js';
 
 /** A call's arguments; `testBloc<A, B>(...)` stays one argument. */
 const argsOf = (l: Link): Ex[] => argsKeepingGenerics(l.argText);
@@ -29,6 +29,21 @@ function skipBraces(src: string, open: number): number {
     } else if (c === '/' && src[j + 1] === '/') {
       const nl = src.indexOf('\n', j);
       j = nl < 0 ? src.length : nl;
+      continue;
+    } else if (c === '/' && src[j + 1] === '*') {
+      // Interpolations can contain comments, including nested block comments. A quote or
+      // brace in one must not terminate the interpolation or hide its real closing brace.
+      let comments = 1;
+      j += 2;
+      while (j < src.length && comments > 0) {
+        if (src.startsWith('/*', j)) {
+          comments++;
+          j += 2;
+        } else if (src.startsWith('*/', j)) {
+          comments--;
+          j += 2;
+        } else j++;
+      }
       continue;
     } else {
       const lit = dartLiteral(src, j);
@@ -133,6 +148,72 @@ function splitSpans(args: Span[]): { pos: Span[]; named: Map<string, Span> } {
     else pos.push(a);
   }
   return { pos, named };
+}
+
+/** Whether a literal `testOn` selector can run on the default VM. */
+function selectorAllowsVm(text: string): boolean {
+  const literal = dartString(text);
+  if (literal === null) return /\bvm\b/.test(norm(text)) && !/!\s*vm\b/.test(norm(text));
+  const selector = literal.trim();
+  if (!selector) return false;
+  // Platform selectors are boolean expressions. Evaluate their value for the VM; an unknown
+  // positive atom does not name the VM, while its negation does allow the VM.
+  const atom = (raw: string): boolean => {
+    let term = raw.trim();
+    let negated = false;
+    while (term.startsWith('!')) {
+      negated = !negated;
+      term = term.slice(1).trim();
+    }
+    const value = term.toLowerCase() === 'vm';
+    return negated ? !value : value;
+  };
+  return selector.split(/\|\|/).some((orTerm) => orTerm.split(/&&/).every(atom));
+}
+
+/** The value for one key in a literal `onPlatform` map, or null for an unresolved expression. */
+function platformMapValue(value: Ex | Span, key: string): string | null {
+  const mask = value.mask.trim();
+  const lead = value.mask.length - value.mask.trimStart().length;
+  const code = value.code.slice(lead, lead + mask.length);
+  const open = mask.indexOf('{');
+  if (open < 0) return null;
+  const close = matching(mask, open);
+  if (close < 0 || mask.slice(close + 1).trim()) return null;
+  const inner = mask.slice(open + 1, close);
+  for (const [from, to] of splitTop(inner)) {
+    const entry = code.slice(open + 1 + from, open + 1 + to).trim();
+    const m = /^(?:['"])?([A-Za-z_]\w*)(?:['"])?\s*:\s*/.exec(entry);
+    if (!m || m[1] !== key) continue;
+    const prefix = inner.slice(0, from).length + (inner.slice(from, to).length - entry.length) + m[0].length;
+    return code.slice(open + 1 + prefix, open + 1 + prefix + entry.length - m[0].length).trim();
+  }
+  return null;
+}
+
+/** Whether a VM `onPlatform` entry removes the test, ignoring timeout-only entries. */
+function platformValueSkips(value: string): boolean {
+  const text = norm(value);
+  if (/\bSkip\s*(?:<[^>]*>\s*)?\(/.test(text)) return true;
+  // package:test's Timeout and Timeout.factor options alter duration only; they do not remove a
+  // test from the VM run. Keep these literal options safe even when other platforms are skipped.
+  if (/(?:^|const)Timeout(?:\.[A-Za-z_]\w*)?\s*\(/.test(text)) return false;
+  if (/^(?:null|false|\{\})$/.test(text)) return false;
+  return true;
+}
+
+function platformSkip(name: string, value: Ex | Span): boolean {
+  const text = value.code;
+  if (name === 'testOn') return !selectorAllowsVm(text);
+  const vmValue = platformMapValue(value, 'vm');
+  if (vmValue !== null) return platformValueSkips(vmValue);
+  // An unresolved expression is treated conservatively. A literal map for another platform is
+  // harmless for the default VM invocation.
+  if (/['"]?vm['"]?\s*:/.test(text)) {
+    const vm = /['"]?vm['"]?\s*:\s*([\s\S]*)/.exec(text)?.[1] ?? '';
+    return platformValueSkips(vm);
+  }
+  return /\bSkip\s*\(/.test(text) && !/['"]?(?:windows|macos|linux|chrome|firefox|safari)['"]?\s*:/.test(text);
 }
 
 // ------------------------------------------------------------------ matchers
@@ -346,21 +427,34 @@ function testDecl(s: Stmt, st: State, key: (name: string) => string): Found[] {
   const { pos, named } = splitSpans(spans);
   const nameSpan = pos[0];
   if (!nameSpan) return [];
+  const mods: string[] = [];
+  const val = (k: string) => (named.has(k) ? norm(named.get(k)!.code) : null);
+  const readSkip = () => {
+    const skip = val('skip');
+    if (skip !== null && skip !== 'false' && skip !== 'null') mods.push(skip === 'true' || dartString(named.get('skip')!.code) !== null ? 'skip' : 'skipIf');
+    if (val('solo') === 'true') mods.push('only');
+    // Platform maps and testOn are runner-level conditions even when their values are constants:
+    // they can remove the test from the default VM invocation.
+    if (named.has('onPlatform') && platformSkip('onPlatform', named.get('onPlatform')!)) mods.push('skipIf');
+    if (named.has('testOn') && platformSkip('testOn', named.get('testOn')!)) mods.push('skipIf');
+  };
   if (wrapper) {
     const name = dartName(nameSpan.code);
     const body = pos.slice(1).map((p) => closureBody(st.src, s, p)).find((b) => b);
-    return name !== null && body ? [{ kind: 'test', name, mods: [], body }] : [];
+    readSkip();
+    return name !== null && body ? [{ kind: 'test', name, mods: [...new Set(mods)], body }] : [];
   }
   const name = dartName(nameSpan.code) ?? norm(nameSpan.code);
   const kind = head.name === 'group' ? 'suite' : 'test';
-  const mods: string[] = [];
-  const val = (k: string) => (named.has(k) ? norm(named.get(k)!.code) : null);
   if (head.name !== 'blocTest') {
     // bloc_test's `skip:` counts states to skip, not a test skip.
-    const skip = val('skip');
-    if (skip !== null && skip !== 'false' && skip !== 'null') mods.push(skip === 'true' || dartString(named.get('skip')!.code) !== null ? 'skip' : 'skipIf');
+    readSkip();
   }
-  if (val('solo') === 'true') mods.push('only');
+  else {
+    if (val('solo') === 'true') mods.push('only');
+    if (named.has('onPlatform') && platformSkip('onPlatform', named.get('onPlatform')!)) mods.push('skipIf');
+    if (named.has('testOn') && platformSkip('testOn', named.get('testOn')!)) mods.push('skipIf');
+  }
 
   let body: Block | null = null;
   if (head.name === 'blocTest') {
@@ -450,11 +544,12 @@ function makeReader(st: State): Reader {
     },
 
     fileMods(src) {
-      // A library-level `@Skip('reason')` on the first directive. `@TestOn` is left alone: it is
-      // common and permanent, and a mark on every test would stop their checks from being compared.
+      // Library-level platform annotations are runner conditions just like per-test `testOn:`.
       const m = src.body[0]?.mask ?? '';
+      const code = src.body[0]?.code ?? '';
       let k = 0;
       const names: string[] = [];
+      let testOnAllowsVm = false;
       for (;;) {
         while (k < m.length && /\s/.test(m[k]!)) k++;
         const a = /^@([\w.]+)/.exec(m.slice(k, k + 200));
@@ -466,11 +561,15 @@ function makeReader(st: State): Reader {
         if (m[j] === '(') {
           const close = matching(m, j);
           if (close < 0) break;
+          if (lastName(a[1]!) === 'TestOn') testOnAllowsVm = selectorAllowsVm(code.slice(j + 1, close));
           k = close + 1;
         }
       }
-      if (!names.includes('Skip') || !/^\s*(library|import|export|part)\b/.test(m.slice(k))) return [];
-      return ['skip'];
+      if (!/^\s*(library|import|export|part)\b/.test(m.slice(k))) return [];
+      if (names.includes('Skip')) return ['skip'];
+      if (names.includes('TestOn') && !testOnAllowsVm) return ['skipIf'];
+      if (names.includes('OnPlatform') && platformSkip('onPlatform', { code: code.slice(0, k), mask: m.slice(0, k) })) return ['skipIf'];
+      return [];
     },
   };
 }

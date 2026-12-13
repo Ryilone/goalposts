@@ -9,7 +9,7 @@ import { scopeRules } from './rules/scope.js';
 import { suppressRules } from './rules/suppress.js';
 import { testRules } from './rules/tests.js';
 import { integrityRules } from './rules/integrity.js';
-import { GitError, UntrustedRepoError } from './git.js';
+import { filesIn, GitError, UntrustedRepoError } from './git.js';
 import { clip, type Draft, type RuleContext, type RuleGroup } from './rules/types.js';
 import type { AcceptedEntry, Task } from './store.js';
 import { SEVERITY_RANK, type ChangeSet, type FileChange, type Finding, type Report, type RuleMeta, type Severity } from './types.js';
@@ -133,7 +133,13 @@ export async function runChecks(cs: ChangeSet, opts: CheckOptions = {}): Promise
   const checked = (p: string) => !m.isIgnored(p) || m.isProtected(p);
   const files = cs.files.filter((f) => checked(f.path) || (f.oldPath !== undefined && checked(f.oldPath)));
   const ruleDefaults = new Map(ALL_RULES.map((r) => [r.id, r.severity]));
-  const ctx: RuleContext = { cs, cfg, m, files, online: opts.online ?? cfg.online, ruleDefaults };
+  const ctx: RuleContext = {
+    cs, cfg, m, files, online: opts.online ?? cfg.online, ruleDefaults,
+    filesIn(dir) {
+      const trees = new Set([cs.baseTree, cs.headTree]);
+      return [...trees].filter(Boolean).flatMap((tree) => filesIn(cs.root, tree, dir));
+    },
+  };
 
   const drafts: Draft[] = [];
   for (const [index, group] of (opts.groups ?? RULE_GROUPS).entries()) {

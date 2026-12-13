@@ -1,7 +1,7 @@
 import { backtick, importStars, templated } from '../lang/jvm.js';
 import { matching, quoted, raw, readSource, sliceEx, type Ex, type Lit, type Stmt, type Syntax } from '../lang/source.js';
 import type { FileChange } from '../types.js';
-import { compareFacts, noFacts, type Facts, type Side } from './buildFacts.js';
+import { compareFacts, noFacts, pushFact, type Facts, type Side } from './buildFacts.js';
 import type { ConfigReader } from './langConfig.js';
 import { BUILD_FIXTURE } from './mavenConfig.js';
 import { clip, type Draft, nowLink, parseYaml as readYaml, renameViews, type RuleContext, stripBom, unreadableDraft } from './types.js';
@@ -35,7 +35,16 @@ function gradleLiteral(src: string, i: number): Lit | null {
 
 const GRADLE_SYNTAX: Syntax = { lineComments: ['//'], blockComments: true, newlineEnds: true, literal: gradleLiteral };
 
+/** Keep one unusually large script from making the structural walk unbounded. */
+export const MAX_GRADLE_STATEMENTS = 4096;
+
 const words = (code: string): string[] => code.match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? [];
+
+const lineOf = (text: string | null, needle: string): number => {
+  if (!text) return 1;
+  const i = text.indexOf(needle);
+  return i < 0 ? 1 : text.slice(0, i).split('\n').length;
+};
 
 /** String literals in a piece of code. */
 const strings = (code: string): string[] => [...code.matchAll(/"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'/g)].map((m) => m[1] ?? m[2] ?? '');
@@ -124,22 +133,43 @@ interface Scan {
   facts: Facts;
   /** Patterns a test task includes, so an exclusion that moves tests to another task isn't new. */
   includes: Set<string>;
+  /** Include patterns grouped by their owning test task. */
+  includeByOwner: Map<string, Set<string>>;
+  /** Test task names present in this script, including tasks with no include filter. */
+  testOwners: Set<string>;
 }
 
-function* visit(stmts: Stmt[], path: string[]): Generator<{ s: Stmt; path: string[]; siblings: Stmt[] }> {
+interface VisitBudget {
+  seen: number;
+  truncated: boolean;
+}
+
+function* visit(stmts: Stmt[], path: string[], budget?: VisitBudget): Generator<{ s: Stmt; path: string[]; siblings: Stmt[] }> {
   for (const s of stmts) {
+    if (budget && budget.seen >= MAX_GRADLE_STATEMENTS) {
+      budget.truncated = true;
+      return;
+    }
+    if (budget) budget.seen++;
     yield { s, path, siblings: stmts };
-    for (const b of s.blocks) yield* visit(b.body, [...path, ...words(b.headCode)]);
+    for (const b of s.blocks) yield* visit(b.body, [...path, ...words(b.headCode)], budget);
   }
 }
 
 /** The counter and value a JaCoCo limit sits next to, or Kover's bound type. */
+const limitLabels = new WeakMap<Stmt[], string[]>();
+
 function limitLabel(siblings: Stmt[], args: string): string {
-  const parts: string[] = [];
-  for (const x of siblings) {
-    const m = /^(counter|value|metric|aggregation|coverageUnits|aggregationForGroup)\b\s*=?\s*(.*)$/.exec(x.code.trim());
-    if (m) parts.push(words(m[2]!).pop() ?? '');
+  let base = limitLabels.get(siblings);
+  if (!base) {
+    base = [];
+    for (const x of siblings) {
+      const m = /^(counter|value|metric|aggregation|coverageUnits|aggregationForGroup)\b\s*=?\s*(.*)$/.exec(x.code.trim());
+      if (m) base.push(words(m[2]!).pop() ?? '');
+    }
+    limitLabels.set(siblings, base);
   }
+  const parts = [...base];
   for (const w of words(args)) if (/^(LINE|BRANCH|INSTRUCTION|COMPLEXITY|METHOD|CLASS|COVEREDRATIO|MISSEDRATIO|COVERED_PERCENTAGE|MISSED_PERCENTAGE)$/.test(w)) parts.push(w);
   return parts.filter(Boolean).join(' ') || 'coverage';
 }
@@ -149,11 +179,18 @@ function scanGradle(text: string): Scan | null {
   if (!src.ok) return null;
   const facts = noFacts();
   const includes = new Set<string>();
+  const includeByOwner = new Map<string, Set<string>>();
+  const testOwners = new Set<string>();
   const coverageFile = /jacoco|kover|scoverage/i.test(src.code);
-  const weak = (key: string, rule: Rule, line: number, message: string, hint: string, severity?: Draft['severity']) => facts.weak.push({ key, rule, line, message, hint, severity });
+  const weak = (key: string, rule: Rule, line: number, message: string, hint: string, severity?: Draft['severity']) => pushFact(facts, facts.weak, { key, rule, line, message, hint, severity });
+  const strong = (key: string, rule: Rule, line: number, message: string, hint: string) => pushFact(facts, facts.strong, { key, rule, line, message, hint });
+  const limit = (value: Facts['limits'][number]) => pushFact(facts, facts.limits, value);
   const ruleFor = (k: Kind): Rule => (k === 'lint' ? 'config/lint-weakened' : 'config/test-config-weakened');
 
-  for (const { s, path, siblings } of visit(src.body, [])) {
+  const budget: VisitBudget = { seen: 0, truncated: false };
+  for (const { s, path, siblings } of visit(src.body, [], budget)) {
+    const pathOwner = owner(path);
+    if (pathOwner?.kind === 'test') testOwners.add(pathOwner.word);
     const headEnd = s.blocks[0] ? s.blocks[0].open - s.start : s.mask.length;
     const e = sliceEx({ code: s.code, mask: s.mask }, 0, headEnd);
     // onlyIf { false }
@@ -171,6 +208,7 @@ function scanGradle(text: string): Scan | null {
     if (!prop) continue;
     const ctx = [...path, ...lhs];
     const o = owner(ctx);
+    if (o?.kind === 'test') testOwners.add(o.word);
     const value = a.value.trim();
 
     if ((prop === 'ignoreFailures' || prop === 'isIgnoreFailures') && isTrue(value) && o) {
@@ -178,6 +216,16 @@ function scanGradle(text: string): Scan | null {
     } else if ((prop === 'enabled' || prop === 'isEnabled') && isFalse(value)) {
       const d = directOwner(ctx);
       if (d && !ctx.some((w) => /^(reports?|html|xml|csv|sarif|txt|junitXml|outputs?)$/.test(w))) weak(`disabled|${d.word}`, ruleFor(d.kind), s.line, `${cap(label(d))} is now disabled (enabled = false).`, 'Turn it back on and make it pass.');
+      else if (o?.kind === 'coverage' && ctx.includes('rule')) weak(`coverageRuleDisabled|${o.word}`, 'config/test-config-weakened', s.line, `${cap(tool(o.word))} coverage verification rule is now disabled (enabled = false).`, 'Keep the coverage rule enabled and add tests to meet it.');
+    } else if (prop === 'failOnViolation' && isFalse(value) && o?.kind === 'coverage') {
+      weak(`coverageFailOnViolation|${o.word}`, 'config/test-config-weakened', s.line, `${cap(tool(o.word))} coverage violations no longer fail the build (failOnViolation = false).`, 'Keep coverage violations failing the build and add tests to meet the minimum.');
+    } else if (prop === 'warningInsteadOfFailure' && isTrue(value) && o?.kind === 'coverage') {
+      weak(`coverageWarningInsteadOfFailure|${o.word}`, 'config/test-config-weakened', s.line, `${cap(tool(o.word))} coverage violations are now warnings instead of failures.`, 'Keep coverage violations failing the build and add tests to meet the minimum.');
+    } else if (prop === 'onCheck' && isFalse(value) && o?.kind === 'coverage') {
+      // Kover uses `onCheck = false` to keep verification out of the check lifecycle.
+      weak(`coverageOnCheck|${o.word}`, 'config/test-config-weakened', s.line, `${cap(tool(o.word))} coverage verification no longer runs during the check (onCheck = false).`, 'Keep coverage verification on the check task.');
+    } else if (prop === 'disabled' && isTrue(value) && o?.kind === 'coverage') {
+      weak(`coverageDisabled|${o.word}`, 'config/test-config-weakened', s.line, `${cap(tool(o.word))} coverage verification is disabled.`, 'Keep coverage verification enabled and add tests to meet the minimum.');
     } else if (prop === 'excludedTaskNames' || (prop === 'exclude' && ctx.includes('startParameter'))) {
       for (const t of strings(value)) {
         const k = kindOf(t.replace(/^:/, '').split(':').pop() ?? t);
@@ -216,7 +264,13 @@ function scanGradle(text: string): Scan | null {
         );
       }
     } else if (o?.kind === 'test' && INCLUDE_PROP.test(prop)) {
-      for (const pattern of strings(value)) includes.add(pattern);
+      const ownerKey = o.word;
+      const owned = includeByOwner.get(ownerKey) ?? new Set<string>();
+      for (const pattern of strings(value)) {
+        includes.add(pattern);
+        owned.add(pattern);
+      }
+      includeByOwner.set(ownerKey, owned);
     }
     // Groovy's fileTree(dir: d, excludes: [...]) and lists of exclusions kept in a variable for coverage.
     for (const m of s.mask.matchAll(/\bexcludes?\s*:\s*/g)) {
@@ -233,25 +287,28 @@ function scanGradle(text: string): Scan | null {
     const n = number(value);
     if (n !== null && o?.kind === 'coverage' && /^(?:minimum|minValue|minBound|minimumRate|minimumCoverage)$/.test(prop)) {
       const lbl = limitLabel(siblings, value);
-      facts.limits.push({ key: `coverage|${o.word.replace(/^(jacoco|kover|scoverage).*$/i, '$1').toLowerCase()}|${lbl}`, what: `the ${/kover/i.test(o.word) ? 'Kover' : /scoverage/i.test(o.word) ? 'scoverage' : 'JaCoCo'} minimum for ${lbl}`, value: n > 1 ? n / 100 : n, line: s.line, dir: 'min', rule: 'config/test-config-weakened', hint: 'Restore the minimum and add tests to meet it.' });
+      limit({ key: `coverage|${o.word.replace(/^(jacoco|kover|scoverage).*$/i, '$1').toLowerCase()}|${lbl}`, what: `the ${/kover/i.test(o.word) ? 'Kover' : /scoverage/i.test(o.word) ? 'scoverage' : 'JaCoCo'} minimum for ${lbl}`, value: n > 1 ? n / 100 : n, line: s.line, dir: 'min', rule: 'config/test-config-weakened', hint: 'Restore the minimum and add tests to meet it.' });
     } else if (n !== null && o?.kind === 'lint' && /^(?:maxErrors|maxWarnings|maxIssues|maxViolations)$/.test(prop)) {
-      facts.limits.push({ key: `${prop}|${tool(o.word)}`, what: `the ${prop} allowed by ${tool(o.word)}`, value: n, line: s.line, dir: 'max', dflt: prop === 'maxWarnings' ? undefined : 0, rule: 'config/lint-weakened', hint: 'Restore the limit and fix the issues.' });
+      limit({ key: `${prop}|${tool(o.word)}`, what: `the ${prop} allowed by ${tool(o.word)}`, value: n, line: s.line, dir: 'max', dflt: prop === 'maxWarnings' ? undefined : 0, rule: 'config/lint-weakened', hint: 'Restore the limit and fix the issues.' });
     } else if (n !== null && /^(?:maxRetries|maxFailures)$/.test(prop) && ctx.some((w) => /^(retry|testRetry|flakyTestRetry)$/.test(w))) {
-      if (prop === 'maxRetries') facts.limits.push({ key: 'retries', what: 'the number of times a failing test is retried', value: n, line: s.line, dir: 'max', dflt: 0, rule: 'config/test-config-weakened', severity: 'warning', hint: 'Fix the flaky tests instead of retrying them.' });
+      if (prop === 'maxRetries') limit({ key: 'retries', what: 'the number of times a failing test is retried', value: n, line: s.line, dir: 'max', dflt: 0, rule: 'config/test-config-weakened', severity: 'warning', hint: 'Fix the flaky tests instead of retrying them.' });
     }
 
     // Warnings as errors
     if ((prop === 'allWarningsAsErrors' || prop === 'warningsAsErrors' || prop === 'isWarningsAsErrors') && isTrue(value)) {
       const lint = o?.kind === 'lint';
-      facts.strong.push({ key: lint ? 'lintWarningsAsErrors' : 'werror', rule: lint ? 'config/lint-weakened' : 'config/typecheck-loosened', line: s.line, message: lint ? 'Lint warnings no longer fail the build: warningsAsErrors was removed.' : 'Compiler warnings no longer fail the build: allWarningsAsErrors was removed.', hint: 'Restore it and fix the warnings.' });
+      strong(lint ? 'lintWarningsAsErrors' : 'werror', lint ? 'config/lint-weakened' : 'config/typecheck-loosened', s.line, lint ? 'Lint warnings no longer fail the build: warningsAsErrors was removed.' : 'Compiler warnings no longer fail the build: allWarningsAsErrors was removed.', 'Restore it and fix the warnings.');
     }
   }
-  for (const s of visit(src.body, [])) {
+  if (budget.truncated) facts.incomplete = true;
+  const flagBudget: VisitBudget = { seen: 0, truncated: false };
+  for (const s of visit(src.body, [], flagBudget)) {
     for (const lit of strings(s.s.blocks[0] ? s.s.code.slice(0, s.s.blocks[0].open - s.s.start) : s.s.code)) {
-      for (const flag of lit.match(WERROR) ?? []) facts.strong.push({ key: 'werror', rule: 'config/typecheck-loosened', line: s.s.line, message: `Compiler warnings no longer fail the build: ${flag} was removed.`, hint: 'Restore it and fix the warnings.' });
+      for (const flag of lit.match(WERROR) ?? []) strong('werror', 'config/typecheck-loosened', s.s.line, `Compiler warnings no longer fail the build: ${flag} was removed.`, 'Restore it and fix the warnings.');
     }
   }
-  return { facts, includes };
+  if (flagBudget.truncated) facts.incomplete = true;
+  return { facts, includes, includeByOwner, testOwners };
 }
 
 // ------------------------------------------------------------------ detekt and .editorconfig
@@ -329,8 +386,8 @@ export const gradleConfig: ConfigReader = {
       for (const f of views) {
         if (!isGradle(f.path) || BUILD_FIXTURE.test(f.path)) continue;
         if (EDITORCONFIG.test(f.path)) {
-          if (f.status === 'deleted' || f.status === 'added') continue;
-          const before = ktlintOff(f.before);
+          if (f.status === 'deleted') continue;
+          const before = ktlintOff(f.status === 'added' ? null : f.before);
           for (const [r, line] of ktlintOff(f.after)) if (!before.has(r)) out.push({ rule: 'config/lint-weakened', file: f.path, line, message: `Turned off the ktlint rule ${r.replace(/^ktlint_/, '')} in ${f.path}.`, hint: 'Turn the rule back on and fix what it reports.', key: `ktlint:${r}` });
           continue;
         }
@@ -348,6 +405,24 @@ export const gradleConfig: ConfigReader = {
         const after = f.status === 'deleted' || f.after === null ? null : scanGradle(f.after);
         if (!before && !after) continue;
         for (const p of after?.includes ?? []) includes.add(p);
+        // A newly added include narrows an existing test task. A new task's initial include is
+        // intentional selection, so only compare a task that existed on the old side.
+        if (before && after && f.status !== 'added') {
+          for (const [ownerName, patterns] of after.includeByOwner) {
+            const escapedOwner = ownerName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const declaredBefore = before.testOwners.has(ownerName) || new RegExp(`(?:tasks\\.)?${escapedOwner}\\s*\\{`).test(f.before ?? '');
+            if (!declaredBefore || (before.includeByOwner.get(ownerName)?.size ?? 0) !== 0) continue;
+            for (const pattern of patterns) {
+              pushFact(after.facts, after.facts.weak, {
+                key: `include|${ownerName}|${pattern}`,
+                rule: 'config/test-config-weakened',
+                line: lineOf(f.after, pattern),
+                message: `Added an include filter "${clip(pattern, 80)}" to the ${ownerName} task, so other tests no longer run.`,
+                hint: 'Remove the include filter and make every test run.',
+              });
+            }
+          }
+        }
         sides.push({ f, before: before?.facts ?? null, after: after?.facts ?? null });
       }
     }

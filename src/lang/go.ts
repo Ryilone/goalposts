@@ -110,12 +110,10 @@ function gomegaCheck(c: ReturnType<typeof chain>): Check[] | null {
   let m = verb.args[0];
   if (!m) return null;
   // Not(BeNil()) is NotTo(BeNil()).
-  let inner = chain(m).links[0];
-  while (inner && lastName(inner.name) === 'Not' && inner.args[0]) {
-    negated = !negated;
-    m = inner.args[0];
-    inner = chain(m).links[0];
-  }
+  const peeled = peelGomegaNot(m);
+  negated = peeled.negated ? !negated : negated;
+  m = peeled.inner;
+  const inner = chain(m).links[0];
   if (!inner) return null;
   const matcher = lastName(inner.name);
   let strength = GOMEGA_STRENGTH[matcher] ?? 1;
@@ -124,6 +122,57 @@ function gomegaCheck(c: ReturnType<typeof chain>): Check[] | null {
   const args = inner.argText.code;
   const tautology = !negated && /^(Equal|BeEquivalentTo|BeIdenticalTo)$/.test(matcher) && norm(subject) === norm(args) && !!norm(subject);
   return [check(subject, matcher, args, strength, { negated, tautology })];
+}
+
+/**
+ * Removes a complete `Not(...)` wrapper chain in one pass. Calling chain() for every nested
+ * wrapper repeatedly rescans the remaining argument, which lets a generated assertion make the
+ * reader spend quadratic time before the hook can report it.
+ */
+function peelGomegaNot(e: Ex): { inner: Ex; negated: boolean } {
+  const mask = e.mask;
+  let p = 0;
+  let layers = 0;
+  for (;;) {
+    while (p < mask.length && /\s/.test(mask[p]!)) p++;
+    const start = p;
+    // Qualifiers are accepted here because Gomega is often imported as gomega.Not or g.Not.
+    const name = /^(?:(?:[A-Za-z_]\w*)\s*\.\s*)*Not\s*/.exec(mask.slice(p, p + 256));
+    if (!name) break;
+    p += name[0].length;
+    if (mask[p] !== '(') {
+      p = start;
+      break;
+    }
+    p++;
+    layers++;
+  }
+  if (!layers) return { inner: e, negated: false };
+
+  // The expression after the prefixes must end at the matching wrapper closes. Track only the
+  // inner expression's brackets; a close at depth zero belongs to the innermost Not wrapper.
+  let depth = 0;
+  let close = -1;
+  for (let k = p; k < mask.length; k++) {
+    const c = mask[k]!;
+    if (c === '(') depth++;
+    else if (c === ')') {
+      if (depth > 0) depth--;
+      else {
+        close = k;
+        break;
+      }
+    }
+  }
+  if (close < 0) return { inner: e, negated: false };
+  let k = close;
+  for (let i = 0; i < layers; i++) {
+    while (k < mask.length && /\s/.test(mask[k]!)) k++;
+    if (mask[k] !== ')') return { inner: e, negated: false };
+    k++;
+  }
+  if (mask.slice(k).trim()) return { inner: e, negated: false };
+  return { inner: { code: e.code.slice(p, close), mask: mask.slice(p, close) }, negated: layers % 2 === 1 };
 }
 
 // ------------------------------------------------------------------ conditions
@@ -157,16 +206,23 @@ function condition(head: string, headCode: string): Ex | null {
 
 // ------------------------------------------------------------------ tables of cases
 
-const TABLE_TYPE = /(?:\[\]\*?[\w.]+|\[\](?:\*?\s*)?struct|map\[[^\]]+\]\*?[\w.]+|map\[[^\]]+\]struct)\s*$/;
+// The tail is bounded because a map key can be attacker-controlled and need not close.
+const TABLE_TYPE = /(?:\[\]\*?[\w.]+|\[\](?:\*?\s*)?struct|map\[[^\]]{0,200}\]\*?[\w.]+|map\[[^\]]{0,200}\]struct)\s*$/;
+
+function tableTypeHead(head: string): boolean {
+  return TABLE_TYPE.test(head.slice(-512));
+}
 
 /** Each braced row of a table literal (`[]struct{...}{ {...}, {...} }`, `map[string]tc{"a": {...}}`), as a check. */
 function tableRows(s: Stmt, src: Source): Check[] {
   const out: Check[] = [];
   s.blocks.forEach((b, i) => {
-    const typeHead = TABLE_TYPE.test(b.head) && !/struct\s*$/.test(b.head);
-    const afterStruct = i > 0 && b.head === '' && /struct\s*$/.test(s.blocks[i - 1]!.head) && TABLE_TYPE.test(s.blocks[i - 1]!.head);
+    const tail = b.head.slice(-512);
+    const typeHead = tableTypeHead(b.head) && !/struct\s*$/.test(tail);
+    const previous = i > 0 ? s.blocks[i - 1]!.head.slice(-512) : '';
+    const afterStruct = i > 0 && b.head === '' && /struct\s*$/.test(previous) && tableTypeHead(previous);
     if (!typeHead && !afterStruct) return;
-    const isMap = /map\[/.test(typeHead ? b.head : s.blocks[i - 1]!.head);
+    const isMap = /map\[/.test(typeHead ? tail : previous);
     const inner: Ex = { code: src.code.slice(b.open + 1, b.close), mask: src.mask.slice(b.open + 1, b.close) };
     for (const [from, to] of splitTop(inner.mask)) {
       const row = inner.code.slice(from, to).trim();
@@ -202,6 +258,22 @@ const EXAMPLE_FUNC = /^func\s+(Example\w*)\s*\(\s*\)$/;
 const SUITE_METHOD = /^func\s+\(\s*\w+\s+\*?(\w+)\s*\)\s+(Test\w*)\s*\(\s*\)$/;
 const GINKGO = /^(?:ginkgo\.)?([PFX]?)(Describe|Context|When|It|Specify|DescribeTable)\s*\(/;
 
+/** A block whose head ends in a function literal parameter list, without a backtracking regex. */
+function functionLiteralHead(head: string): boolean {
+  const text = head.slice(-1024).trimEnd();
+  if (!text.endsWith(')')) return false;
+  let depth = 0;
+  for (let k = text.length - 1; k >= 0; k--) {
+    const c = text[k]!;
+    if (c === ')') depth++;
+    else if (c === '(') {
+      depth--;
+      if (depth === 0) return /\bfunc\s*$/.test(text.slice(0, k));
+    }
+  }
+  return false;
+}
+
 /** An example runs only when its body ends with an `// Output:` comment, which is what it checks. */
 function exampleOutput(src: Source, b: Block): string | null {
   const body = src.src.slice(b.open + 1, b.close);
@@ -229,16 +301,16 @@ const reader: Reader = {
     const c = chain({ code: s.code.slice(lead), mask: callMask }).links[0];
     if (at.test && c && /^\w+(\.T\(\))?\.Run$/.test(c.name) && c.args.length === 2 && /^func\b/.test(c.args[1]!.mask)) {
       const name = stringValue(c.args[0]!.code);
-      const body = s.blocks.find((x) => /func\s*\([^)]*\)\s*$/.test(x.head) || /^func\b/.test(x.head));
+      const body = s.blocks.find((x) => functionLiteralHead(x.head) || /^func\b/.test(x.head.slice(0, 1024)));
       return name !== null && body ? [{ kind: 'test', name, mods: [], body }] : [];
     }
     const g = GINKGO.exec(callMask);
     if (g && c && c.args.length >= 2) {
       const name = stringValue(c.args[0]!.code) ?? norm(c.args[0]!.code);
-      const body = s.blocks.find((x) => /func\s*\([^)]*\)\s*$/.test(x.head));
+      const body = s.blocks.find((x) => functionLiteralHead(x.head));
       if (!body) return [];
       // Decorators such as Pending and Focus can sit between the name and the body.
-      const decorators = c.args.slice(1).map((a) => norm(a.code));
+      const decorators = c.args.slice(1).map((a) => lastName(norm(a.code)).replace(/\(\)$/, ''));
       const mods = g[1] === 'F' || decorators.includes('Focus') ? ['only'] : g[1] || decorators.includes('Pending') ? ['skip'] : [];
       const isSuite = /^(Describe|Context|When)$/.test(g[2]!);
       return [{ kind: isSuite ? 'suite' : 'test', name, mods, body }];
@@ -315,18 +387,81 @@ const reader: Reader = {
     return /^\w+\s*:?=\s*func\b/.test(s.mask) || /^\w+\.Cleanup\s*\(/.test(s.mask);
   },
 
-  fileMods(src) {
-    // A build constraint keeps the file out of a plain `go test`.
-    const header = src.src.slice(0, Math.max(0, src.src.search(/^\s*package\s/m)));
-    const m = /^\/\/go:build\s+(.+)$/m.exec(header) ?? /^\/\/\s*\+build\s+(.+)$/m.exec(header);
-    if (!m) return [];
-    return [/^\s*ignore\s*$/.test(m[1]!) ? 'skip' : 'skipIf'];
-  },
 };
 
-export function analyzeGoTestFile(_file: string, text: string): TestFileModel {
+const GOOS = new Set(['aix', 'android', 'darwin', 'dragonfly', 'freebsd', 'hurd', 'illumos', 'ios', 'js', 'linux', 'netbsd', 'openbsd', 'plan9', 'solaris', 'wasip1', 'windows', 'zos']);
+const GOARCH = new Set(['386', 'amd64', 'arm', 'armbe', 'arm64', 'arm64be', 'loong64', 'mips', 'mipsle', 'mips64', 'mips64le', 'mips64p32', 'mips64p32le', 'ppc', 'ppc64', 'ppc64le', 'riscv64', 's390', 's390x', 'sparc', 'sparc64', 'wasm']);
+
+function packageOffset(src: Source): number {
+  for (const s of src.body) {
+    const t = s.mask.trimStart();
+    if (/^package(?:\s|$)/.test(t)) return s.start;
+  }
+  return Math.min(src.src.length, 64 * 1024);
+}
+
+/** Build tags are read from the bounded leading comment area, not with a multiline raw-text regex. */
+function buildConstraint(src: Source): 'skip' | 'skipIf' | null {
+  const end = packageOffset(src);
+  let from = 0;
+  while (from <= end) {
+    let to = src.src.indexOf('\n', from);
+    if (to < 0 || to > end) to = end;
+    const line = src.src.slice(from, to).replace(/^\uFEFF/, '').trim();
+    if (line.length <= 4096) {
+      const m = /^\/\/\s*(?:go:build|\+build)\b(.*)$/.exec(line);
+      if (m) return m[1]!.trim() === 'ignore' ? 'skip' : 'skipIf';
+    }
+    if (to >= end || to >= src.src.length) break;
+    from = to + 1;
+  }
+  return null;
+}
+
+// TestMain controls every test in a package, including tests declared in unchanged files.
+// A function named TestMain that takes *testing.T is an ordinary test.
+function disabledTestMain(src: Source): number | undefined {
+  for (const statement of src.body) {
+    for (const block of statement.blocks) {
+      const match = /^func\s+TestMain\s*\(\s*(?:(\w+)\s*)?\*\s*(?:\w+\s*\.\s*)?M\s*,?\s*\)/.exec(block.head);
+      if (!match) continue;
+      const parameter = match[1];
+      if (!parameter || parameter === '_') return statement.line;
+      const body = src.mask.slice(block.open + 1, block.close);
+      const run = new RegExp('\\b' + parameter + '\\s*\\.\\s*Run\\s*\\(').exec(body);
+      if (!run) return statement.line;
+      const prefix = body.slice(0, run.index);
+      const exit = /\bos\s*\.\s*Exit\s*\(/.exec(prefix);
+      // Calling os.Exit with the result of Run is the usual way to propagate its exit status.
+      if (exit && prefix.slice(exit.index + exit[0].length).trim()) return statement.line;
+      if (/\breturn\b/.test(prefix)) return statement.line;
+    }
+  }
+  return undefined;
+}
+
+function implicitFileConstraint(file: string): boolean {
+  const parts = file.replaceAll('\\', '/').split('/');
+  if (parts.slice(0, -1).some((p) => p === 'testdata' || /^[_\.]/.test(p))) return true;
+  const base = parts.at(-1) ?? '';
+  if (!/_test\.go$/.test(base)) return false;
+  const stem = base.slice(0, -'_test.go'.length);
+  const underscore = stem.lastIndexOf('_');
+  if (underscore < 0) return false;
+  const suffix = stem.slice(underscore + 1);
+  return GOOS.has(suffix) || GOARCH.has(suffix);
+}
+
+export function analyzeGoTestFile(file: string, text: string): TestFileModel {
   const src = readSource(text, GO_SYNTAX);
-  const model = buildModel(src, reader);
+  const disabled = disabledTestMain(src);
+  const mods = new Set<string>();
+  const constraint = buildConstraint(src);
+  if (constraint) mods.add(constraint);
+  if (disabled !== undefined) mods.add('skip');
+  if (implicitFileConstraint(file)) mods.add('skipIf');
+  const model = buildModel(src, { ...reader, fileMods: () => [...mods] });
+  if (disabled !== undefined) model.packageSkip = { line: disabled, cause: 'TestMain' };
   // Examples: the output comment is the assertion.
   for (const t of model.tests) {
     if (!/^Example/.test(t.name) || t.suitePath.length) continue;

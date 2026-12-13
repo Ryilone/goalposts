@@ -26,6 +26,16 @@ function skipBraces(src: string, open: number): number {
     else if (c === '}') {
       depth--;
       if (depth === 0) return j + 1;
+    } else if ((c === '/' && src[j + 1] === '/') || (c === '#' && src[j + 1] !== '[')) {
+      // Interpolated expressions use PHP's scripting lexer too. A quote or brace in a comment
+      // must not change the interpolation depth (and #[...] is an attribute, not a comment).
+      const e = src.indexOf('\n', j + 2);
+      j = e < 0 ? src.length : e;
+      continue;
+    } else if (c === '/' && src[j + 1] === '*') {
+      const e = src.indexOf('*/', j + 2);
+      j = e < 0 ? src.length : e + 2;
+      continue;
     } else if (c === "'" || c === '"' || c === '`') {
       const lit = phpLiteral(src, j);
       if (lit) {
@@ -102,25 +112,39 @@ export const PHP_SYNTAX: Syntax = {
  * around the code can't break the reading. A closing `?>` ends a statement, so it becomes `;`.
  * A `//` or `#` comment ends at `?>` as well as at the end of the line.
  */
-export function phpCode(text: string): string {
+interface PhpCodeResult {
+  code: string;
+  ambiguousOpenTag: boolean;
+}
+
+function readPhpCode(text: string): PhpCodeResult {
   const n = text.length;
   const out = text.split('');
   const blank = (a: number, b: number) => {
     for (let k = a; k < b && k < n; k++) if (out[k] !== '\n') out[k] = ' ';
   };
-  const OPEN = /<\?(?:php(?=\s|$)|=)/gi;
+  // PHP's full open tag is lowercase `<?php` followed by ASCII space, tab, CR, LF or EOF.
+  // Short `<?` tags depend on configuration, so they are ambiguous and make the file unreadable.
+  const OPEN = /<\?(?:php(?=[ \t\r\n]|$)|=)/g;
+  let ambiguousOpenTag = false;
   let i = 0;
   let php = false;
   while (i < n) {
     if (!php) {
-      OPEN.lastIndex = i;
-      const m = OPEN.exec(text);
-      if (!m) {
+      const tag = text.indexOf('<?', i);
+      if (tag < 0) {
         blank(i, n);
         break;
       }
-      blank(i, m.index + m[0].length);
-      i = m.index + m[0].length;
+      OPEN.lastIndex = tag;
+      const m = OPEN.exec(text);
+      if (!m || m.index !== tag) {
+        ambiguousOpenTag = true;
+        blank(tag, n);
+        break;
+      }
+      blank(i, tag + m[0].length);
+      i = tag + m[0].length;
       php = true;
       continue;
     }
@@ -158,7 +182,11 @@ export function phpCode(text: string): string {
     }
     i++;
   }
-  return out.join('');
+  return { code: out.join(''), ambiguousOpenTag };
+}
+
+export function phpCode(text: string): string {
+  return readPhpCode(text).code;
 }
 
 // ------------------------------------------------------------------ small readers
@@ -236,6 +264,8 @@ const requires = (doc: string, attrs: Attr[]) => /@requires\s/.test(doc) || attr
 const SELF = /^(?:\$this|self|static|parent|Assert|TestCase)$/;
 const MARK_SKIP = /^(?:\$this\s*->\s*|(?:self|static|parent|\w+)\s*::\s*)?markTest(?:Skipped|Incomplete)\s*\(/;
 const MARK_INCOMPLETE = /^(?:\$this\s*->\s*|(?:self|static|parent|\w+)\s*::\s*)?markTestIncomplete\s*\(/;
+/** PHPUnit's skip/incomplete exceptions, including namespaced and imported forms. */
+const SKIP_THROW = /^\s*throw\s+new\s+\\?(?:[\w]+\\)*(?:SkippedWithMessageException|SkippedTestError|IncompleteTestError)\b/;
 /** Statements that fail the test. A block holding one turns its `if` condition into a check. */
 const FAILS = /^(?:(?:\$this\s*->\s*|(?:self|static|parent|Assert|PHPUnit\\Framework\\Assert)\s*::\s*)fail\s*\(|throw\b)/;
 
@@ -610,13 +640,21 @@ function classDecl(s: Stmt, st: State): Found[] {
   const name = cls[1]!;
   const parent = cls[2]?.split('\\').pop() ?? '';
   if (!/Tests?$|TestCase$/.test(name) && !/(?:TestCase|Test)$/.test(parent)) return [];
+  // A name ending in Test is not enough for PHPUnit discovery. Keep such a class in the model but
+  // mark it skipped when its runner base was removed or replaced, so the before/after comparison
+  // reports the lost discovery instead of silently matching its methods.
+  const hasTestParent = /(?:TestCase|Test)$/.test(parent);
+  const abstract = /^abstract\s+class\b/.test(rest.mask);
   const methods = new Map<string, Stmt>();
   for (const m of b.body) {
     st.memberOf.set(m, methods);
     const mm = methodOf(m);
     if (mm) methods.set(mm.name, m);
   }
-  return [{ kind: 'suite', name, mods: requires(docOf(s.lead), attrs) ? ['skipIf'] : [], body: b }];
+  const mods: string[] = [];
+  if (requires(docOf(s.lead), attrs)) mods.push('skipIf');
+  if (abstract || (!hasTestParent && /Tests?$/.test(name))) mods.push('skip');
+  return [{ kind: 'suite', name, mods, body: b }];
 }
 
 function methodDecl(s: Stmt, st: State, key: (name: string) => string): Found[] {
@@ -774,7 +812,7 @@ function makeReader(st: State): Reader {
     },
 
     skip(s) {
-      return MARK_SKIP.test(s.mask) ? 'skip' : null;
+      return MARK_SKIP.test(s.mask) || SKIP_THROW.test(s.mask) ? 'skip' : null;
     },
 
     swallows(s, b, i) {
@@ -794,6 +832,9 @@ function makeReader(st: State): Reader {
 
     returns(s) {
       if (/^return\b/.test(s.mask)) return !s.blocks.length && !/=>/.test(s.mask);
+      // A direct throw ends the test before later statements. Skip exceptions are classified above,
+      // not as early returns, because they intentionally terminate a test as skipped.
+      if (/^\s*throw\b/.test(s.mask) && !SKIP_THROW.test(s.mask)) return true;
       const bare = ifParts(trimEx(own(s)));
       if (bare && /^return\b/.test(bare.rest.mask)) return true;
       const b = s.blocks[0];
@@ -838,7 +879,9 @@ function mergeExceptions(t: TestCase) {
 const toAssertion = (r: Row): Assertion => ({ line: r.line, subject: r.check.subject, matcher: r.check.matcher, negated: r.check.negated, args: r.check.args, strength: r.check.strength, tautology: r.check.tautology, text: r.text });
 
 export function analyzePhpTestFile(_file: string, text: string): TestFileModel {
-  const src = readSource(phpCode(text), PHP_SYNTAX);
+  const php = readPhpCode(text);
+  const src = readSource(php.code, PHP_SYNTAX);
+  if (php.ambiguousOpenTag) src.ok = false;
   const st: State = { src, extras: new Map(), datasets: new Map(), memberOf: new Map(), flow: new WeakSet() };
   st.datasets = readDatasets(src);
   const model = buildModel(src, makeReader(st));

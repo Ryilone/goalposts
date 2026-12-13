@@ -92,6 +92,8 @@ It has no dependencies and works offline. It follows your system's light or dark
 
 The hooks use `CLAUDE_PROJECT_DIR` to keep checking the repository where you started Claude Code, even if the agent changes directories. If your hook runner omits that variable, goalposts uses the working directory in each hook's input. A different directory can then select a different repository.
 
+In Claude Code, Cursor and Codex, goalposts gives an edit check 20 seconds and a stop check 100 seconds. If a check runs out of time, goalposts stops its worker and reports that the check is incomplete. Run `goalposts check` from the terminal to review the change.
+
 A hook that fails for any reason prints to stderr and lets the agent continue, so a bug in goalposts can't trap a session. If the Stop hook fails, it also tells you the session wasn't checked. That includes a change too large to check, more than 128 MiB of text or a million changed lines, which goalposts refuses before reading it rather than run out of memory, since a hook killed that way can't tell you anything.
 
 ## In Cursor
@@ -119,6 +121,8 @@ The Grok Build terminal UI reads `.cursor/hooks.json` too, but it ignores the ou
 ## In a pull request
 
 `goalposts init --github-action` writes `.github/workflows/goalposts.yml`. Its goalposts job fails while a check is weakened, until a person with write access approves the pull request at its current commit and re-runs the job. Bots and the pull request's author don't count, a new push needs a new approval, so does moving the pull request to another base branch (an approval given before the move was of a different comparison), and a re-run for a pull request that has since moved on fails. Make the job a required check in branch protection, and turn on "Require approval of the most recent reviewable push" so that whoever pushed a commit can't also be the one who approves it.
+
+The generated workflow gives the goalposts job five minutes, including setup. If the job times out, review the run log and rerun the check before merging.
 
 On a repository with a single maintainer, nobody can approve your own pull requests, so the job stays red whenever one weakens a check, even on purpose. That is by design: an agent working under your GitHub account can do anything your token can, so nothing from your own account can clear it. Leave the job out of required checks, read the findings in the pull request, and merge yourself when the change is intended.
 
@@ -171,9 +175,15 @@ EOF
 | `scope/protected-file` | warning | CI, hooks, agent settings, `.gitattributes` or `.env` files changed, or moved off the protected list |
 | `deps/new-dependency` | info | A package added, or an existing one that now installs something else. With `--online`, a name missing from npm is an error, and a package published in the last 30 days is a warning. So is any spec that isn't a version, a range or a dist-tag, such as git, GitHub, a URL, a tarball or a local path, since it installs from outside the registry. An `npm:` alias is looked up by the package it installs |
 
+With `--online`, a check looks up at most 32 distinct npm packages, four at a time, with five seconds for all lookups combined. It compares up to 512 changed dependencies per manifest even when offline. If either limit or the deadline leaves packages unchecked, goalposts reports an error on each affected manifest.
+
 Every language is read by goalposts itself, so none of their toolchains need to be installed. Files under `fixtures/`, `__mocks__/` and, for JVM sources, `src/*/resources/` are treated as test inputs, not tests.
 
-Tools find their tests, config, workflows and hooks by path, so a renamed file is judged by its old path too: moving `vitest.config.ts`, a workflow, a hook file or a test file somewhere its tool doesn't look (including an ignored folder such as `dist/`) counts as removing it. A config is compared as the same file only when it stays in its folder under another name the same tool finds on its own, such as `eslint.config.js` to `eslint.config.mjs` or `jest.config.js` to `jest.config.json`; any other rename, `vitest.config.ts` to `vitest.config.json` included, counts as removing the old one and adding a new one.
+Goalposts follows local TypeScript base configs, relative runner imports, Jest presets and config paths in test scripts. It reads literal settings from both versions of the repository. It cannot resolve every runtime expression or installed package, so review warnings about settings it could not compare.
+
+Tools find their tests, config, workflows and hooks by path. Moving one somewhere its tool doesn't look counts as removing it. Both paths of a move must be in the declared task scope. A config is compared as the same file only when it stays in its folder under another name the same tool finds on its own, such as `eslint.config.js` to `eslint.config.mjs` or `jest.config.js` to `jest.config.json`. Other renames, including `vitest.config.ts` to `vitest.config.json`, count as removing the old file and adding a new one.
+
+By default, goalposts treats `build/`, `dist/` and `coverage/` as output folders for JavaScript and TypeScript. It still checks tests in other languages there, including Go packages, JVM test sources and Rust modules with inline tests. An explicit `ignore` glob can exclude those tests. Protected files still count in ignored folders.
 
 ## Languages
 
