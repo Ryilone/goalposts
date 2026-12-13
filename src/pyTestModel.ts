@@ -59,13 +59,30 @@ function splitKeyword(e: Ex, word: string): Ex[] {
 
 /** Removes brackets around the whole expression. Returns `tuple` when they hold a tuple. */
 function stripParens(e: Ex): { e: Ex; tuple: boolean } {
-  let cur = e;
-  while (cur.mask.startsWith('(') && matching(cur.mask, 0) === cur.mask.length - 1) {
-    const inner = slice(cur, 1, cur.mask.length - 1);
-    if (topLevel(inner.mask, (i) => (inner.mask[i] === ',' ? 1 : 0)).length) return { e: inner, tuple: inner.mask.length > 0 };
-    cur = inner;
+  // Build the pair index once. Calling matching() for every layer rescans the whole expression and
+  // made a deeply parenthesised assert quadratic in the amount of source.
+  const pairs = new Map<number, number>();
+  const opens: number[] = [];
+  for (let i = 0; i < e.mask.length; i++) {
+    const c = e.mask[i]!;
+    if (c === '(' || c === '[' || c === '{') opens.push(i);
+    else if (c === ')' || c === ']' || c === '}') {
+      const open = opens.pop();
+      if (open !== undefined) pairs.set(open, i);
+    }
   }
-  return { e: cur, tuple: false };
+  let from = 0;
+  let to = e.mask.length;
+  while (true) {
+    while (from < to && /\s/.test(e.mask[from]!)) from++;
+    while (to > from && /\s/.test(e.mask[to - 1]!)) to--;
+    if (e.mask[from] !== '(' || pairs.get(from) !== to - 1) break;
+    from++;
+    to--;
+  }
+  const inner = slice(e, from, to);
+  const tuple = inner.mask.length > 0 && topLevel(inner.mask, (i) => (inner.mask[i] === ',' ? 1 : 0)).length > 0;
+  return { e: inner, tuple };
 }
 
 interface Call {
@@ -118,7 +135,8 @@ function isStringRun(mask: string): boolean {
 const LITERAL = /^(?:True|False|None|-?\d[\d_]*(?:\.\d*)?(?:[eE][+-]?\d+)?j?|-?\.\d+|0[xXoObB][\da-fA-F_]+|\(\s*\)|\[\s*\]|\{\s*\}|\.\.\.)$/;
 
 function isLiteral(e: Ex): boolean {
-  return LITERAL.test(e.mask) || isStringRun(e.mask);
+  const { e: inner, tuple } = stripParens(e);
+  return LITERAL.test(e.mask) || isStringRun(e.mask) || tuple || LITERAL.test(inner.mask) || isStringRun(inner.mask);
 }
 
 /** Literals that are always true: `True`, `1`, `"text"`, a non-empty tuple. */
@@ -389,15 +407,101 @@ function pytestmarkMods(stmts: PyStmt[]): string[] {
  * pytest collects `Test*` classes; unittest collects TestCase subclasses, which may inherit their
  * test methods from a mixin or base class (`class LexerTests(LexerTestMixin, SimpleTestCase)`).
  */
-function isTestClass(name: string, bases: string[], known: Set<string>, hasTests: boolean): boolean {
-  if (/^Test/.test(name) || /(Test|Tests|TestCase)$/.test(name)) return true;
-  const lasts = bases.map((b) => b.split('.').pop() ?? '');
-  if (lasts.some((last) => known.has(last) || /(TestCase|TestBase|Tests?|TestMixin)$/.test(last) || /^Test/.test(last))) return true;
-  return hasTests && (/Test|Mixin$|Base$/.test(name) || lasts.some((last) => /Test|Mixin$|Base$|Case$/.test(last)));
+function isTestClass(name: string, bases: string[], hasTests: boolean, body: PyStmt[]): boolean {
+  const unittestClass = bases.some((b) => /(?:^|\.)(?:TestCase|IsolatedAsyncioTestCase)$/.test(b.split('.').pop() ?? ''));
+  if (unittestClass) return true;
+  // pytest's plain-class collector requires the Test prefix and rejects constructors and an
+  // explicit __test__ = False. Suffixes such as `LexerTests` are not collected unless they inherit
+  // unittest.TestCase (the old broad heuristic silently counted dead classes).
+  const plain = /^Test/.test(name);
+  const legacy = /(?:Mixin|Base)$/.test(name) || bases.some((b) => /(?:Test|Mixin|Base|Case)$/.test(b.split('.').pop() ?? ''));
+  if (!plain && !unittestClass && !legacy) return false;
+  if (body.some((s) => s.keyword === 'def' && /^(?:async\s+)?def\s+(?:__init__|__new__)\b/.test(s.mask))) return false;
+  if (body.some((s) => /^__test__\s*=\s*False\b/.test(s.mask))) return false;
+  if (plain && hasTests) return true;
+  if (unittestClass) return true;
+  // Keep the reader's established support for unittest mixins and bases, which pytest may collect
+  // through a later TestCase subclass even though the mixin itself has no Test prefix.
+  return legacy && hasTests;
 }
 
-const SKIP_CALL = /^(?:await\s+)?(?:pytest\.skip|self\.skipTest|cls\.skipTest)\s*\(|^raise\s+(?:unittest\.)?(?:case\.)?SkipTest\b/;
+function staticCondition(s: PyStmt): 'false' | 'true' | 'unknown' {
+  let tail = '';
+  if (s.keyword === 'if' || s.keyword === 'elif' || s.keyword === 'while') tail = s.mask.replace(/^(?:async\s+)?(?:if|elif|while)\s+/, '').replace(/:\s*$/, '').trim();
+  else if (s.keyword === 'for') {
+    const at = topLevel(s.mask, (i) => (keywordAt(s.mask, i, 'in') ? 2 : 0))[0]?.[0];
+    if (at === undefined) return 'unknown';
+    tail = s.mask.slice(at + 2).replace(/:\s*$/, '').trim();
+  } else return 'unknown';
+  const value = ex(tail, tail);
+  if (!isLiteral(value)) return 'unknown';
+  return isTruthyLiteral(value) ? 'true' : 'false';
+}
+
+const SKIP_CALL = /^(?:await\s+)?(?:pytest\.(?:skip|importorskip)|(?:self|cls)\.skipTest|skip|importorskip)\s*\(|^raise\s+(?:unittest\.)?(?:case\.)?SkipTest\b/;
 const XFAIL_CALL = /^(?:await\s+)?pytest\.xfail\s*\(/;
+
+/** Assigning the result of importorskip/skip still executes the call while importing/setup. */
+function callStatement(mask: string): string {
+  return mask.replace(/^(?:[A-Za-z_]\w*(?:\s*:\s*[^=]+)?\s*=\s*)+/, '');
+}
+
+type PythonAssertion = Assertion & { conditional?: boolean; unreachable?: boolean };
+type PythonTestCase = TestCase & { conditional?: boolean; unreachable?: boolean };
+
+/** A direct call or SkipTest raise that executes while importing a module or setting up a class. */
+function skipMods(stmts: PyStmt[], nested = false): string[] {
+  const mods: string[] = [];
+  for (const s of stmts) {
+    if (s.keyword === 'def' || s.keyword === 'class') continue;
+    const statement = callStatement(s.mask);
+    if (SKIP_CALL.test(statement)) mods.push(nested ? 'skipIf' : 'skip');
+    if (XFAIL_CALL.test(statement)) mods.push('fails');
+    // A setup callback may put the call behind an ordinary block. It is then conditional rather
+    // than a file-wide unconditional skip.
+    if (s.compound && staticCondition(s) !== 'false') mods.push(...skipMods(s.body, true));
+  }
+  return mods;
+}
+
+function isAutouseFixture(decorators: PyStmt[]): boolean {
+  return decorators.some((d) => /^@\s*(?:pytest\.)?fixture\s*(?:\([^)]*\bautouse\s*=\s*True\b[^)]*\))?/i.test(d.mask) && /\bautouse\s*=\s*True\b/i.test(d.mask));
+}
+
+function setupMods(stmts: PyStmt[]): string[] {
+  const mods: string[] = [];
+  let decorators: PyStmt[] = [];
+  for (const s of stmts) {
+    if (s.keyword === '@') {
+      decorators.push(s);
+      continue;
+    }
+    const decs = decorators;
+    decorators = [];
+    if (s.keyword !== 'def') continue;
+    const name = /^(?:async\s+)?def\s+([A-Za-z_]\w*)/.exec(s.mask)?.[1] ?? '';
+    if (/^setUp(?:Class|Module)?$/.test(name) || isAutouseFixture(decs)) mods.push(...skipMods(s.body));
+  }
+  return mods;
+}
+
+function moduleSetupMods(stmts: PyStmt[]): string[] {
+  const mods = [...skipMods(stmts)];
+  let decorators: PyStmt[] = [];
+  for (const s of stmts) {
+    if (s.keyword === '@') {
+      decorators.push(s);
+      continue;
+    }
+    const decs = decorators;
+    decorators = [];
+    if (s.keyword === 'def') {
+      const name = /^(?:async\s+)?def\s+([A-Za-z_]\w*)/.exec(s.mask)?.[1] ?? '';
+      if (name === 'setUpModule' || isAutouseFixture(decs)) mods.push(...skipMods(s.body));
+    }
+  }
+  return [...new Set(mods)];
+}
 
 /** In-body `pytest.skip()` / `self.skipTest()` / `pytest.xfail()`. Directly in the body they always run; anywhere deeper they depend on a condition. */
 function inBodySkips(body: PyStmt[]): string[] {
@@ -405,9 +509,10 @@ function inBodySkips(body: PyStmt[]): string[] {
   const visit = (stmts: PyStmt[], top: boolean) => {
     for (const s of stmts) {
       if (s.keyword === 'def' || s.keyword === 'class') continue;
-      if (SKIP_CALL.test(s.mask)) mods.push(top ? 'skip' : 'skipIf');
-      if (XFAIL_CALL.test(s.mask)) mods.push('fails');
-      visit(s.body, false);
+      const statement = callStatement(s.mask);
+      if (SKIP_CALL.test(statement)) mods.push(top ? 'skip' : 'skipIf');
+      if (XFAIL_CALL.test(statement)) mods.push('fails');
+      if (!s.compound || staticCondition(s) !== 'false') visit(s.body, false);
     }
   };
   visit(body, true);
@@ -428,9 +533,9 @@ function collectBody(body: PyStmt[]): Collected {
   const assertions: Assertion[] = [];
   const swallowingTry: number[] = [];
   const earlyReturns: number[] = [];
-  const push = (s: PyStmt, checks: Check[], text = s.code) => {
+  const push = (s: PyStmt, checks: Check[], text = s.code, conditional = false, unreachable = false) => {
     for (const c of checks) {
-      assertions.push({
+      const a: PythonAssertion = {
         line: s.line,
         subject: c.subject,
         matcher: c.matcher,
@@ -439,16 +544,36 @@ function collectBody(body: PyStmt[]): Collected {
         strength: checkStrength(c),
         tautology: c.tautology,
         text: text.replace(/\s+/g, ' ').slice(0, 200),
-      });
+      };
+      if (conditional) a.conditional = true;
+      if (unreachable) a.unreachable = true;
+      assertions.push(a);
     }
   };
 
-  /** `nested` is set inside a function or class defined in the test: a helper's own try/except is not the test swallowing its failures. */
-  const visitBlock = (stmts: PyStmt[], nested = false) => {
+  const conditionState = (s: PyStmt): 'false' | 'true' | 'unknown' => {
+    let tail = '';
+    if (s.keyword === 'if' || s.keyword === 'elif' || s.keyword === 'while') tail = s.mask.replace(/^(?:async\s+)?(?:if|elif|while)\s+/, '').replace(/:\s*$/, '').trim();
+    else if (s.keyword === 'for') {
+      const at = topLevel(s.mask, (i) => (keywordAt(s.mask, i, 'in') ? 2 : 0))[0]?.[0];
+      if (at === undefined) return 'unknown';
+      tail = s.mask.slice(at + 2).replace(/:\s*$/, '').trim();
+    } else return 'unknown';
+    const value = ex(tail, tail);
+    if (!isLiteral(value)) return 'unknown';
+    return isTruthyLiteral(value) ? 'true' : 'false';
+  };
+
+  const visitBlock = (stmts: PyStmt[], conditional = false, nested = false) => {
+    // `nested` is deliberately not propagated into a function or class: those declarations do not
+    // execute while the test body runs, and their assertions belong to a different callable.
+    let unreachable = false;
     stmts.forEach((s, i) => {
+      if (unreachable) return;
+      if (s.keyword === 'def' || s.keyword === 'class') return;
       if (s.keyword === 'assert') {
         const cond = splitCommas(slice({ code: s.code, mask: s.mask }, 6))[0];
-        if (cond) push(s, conditionChecks(cond));
+        if (cond) push(s, conditionChecks(cond), s.code, conditional);
       } else if (s.keyword === 'with') {
         const head = ex(s.code, s.mask);
         const items = slice(head, /^(?:async\s+)?with/.exec(head.mask)![0].length, head.mask.length - 1);
@@ -459,7 +584,7 @@ function collectBody(body: PyStmt[]): Collected {
           if (!call) continue;
           if (/(^|\.)suppress$/.test(call.callee) && !nested) swallowingTry.push(s.line);
           const checks = callChecks(call);
-          if (checks) push(s, checks);
+          if (checks) push(s, checks, s.code, conditional);
         }
       } else if (s.keyword === 'try' && !nested && !s.body.every((c) => c.keyword === 'raise')) {
         // A try that only raises is there to capture an exception, not to hide a failure.
@@ -478,9 +603,16 @@ function collectBody(body: PyStmt[]): Collected {
         if (assign) e = slice(e, assign[0] + 1);
         const call = readCall(e);
         const checks = call ? callChecks(call) : null;
-        if (checks) push(s, checks);
+        if (checks) push(s, checks, s.code, conditional);
       }
-      visitBlock(s.body, nested || s.keyword === 'def' || s.keyword === 'class');
+      if (s.compound) {
+        const state = conditionState(s);
+        if (state !== 'false') {
+          const childConditional = conditional || state === 'unknown' || ['while', 'for', 'except', 'except*', 'case', 'match'].includes(s.keyword);
+          visitBlock(s.body, childConditional, nested);
+        }
+      }
+      if (!s.compound && ['return', 'raise', 'break', 'continue'].includes(s.keyword)) unreachable = true;
     });
   };
   visitBlock(body);
@@ -515,8 +647,9 @@ function readTests(mod: PyModule, text: string): TestFileModel {
     return hashText(span ? mod.code.slice(span[0], span[1]) : '');
   };
 
-  const fileMods = pytestmarkMods(mod.body);
-  suites.push({ key: FILE_SUITE, name: FILE_SUITE, suitePath: [], kind: 'suite', line: 1, endLine: mod.lineAt(text.length), modifiers: fileMods, assertions: [], bodyHash: '', swallowingTry: [], earlyReturns: [] });
+  const fileMods = [...new Set([...pytestmarkMods(mod.body), ...moduleSetupMods(mod.body)])];
+  const fileSuite: PythonTestCase = { key: FILE_SUITE, name: FILE_SUITE, suitePath: [], kind: 'suite', line: 1, endLine: mod.lineAt(text.length), modifiers: fileMods, assertions: [], bodyHash: '', swallowingTry: [], earlyReturns: [] };
+  suites.push(fileSuite);
 
   /** Python keeps the last definition of a name, so an earlier one with the same key never runs. */
   const add = (tc: TestCase) => {
@@ -527,8 +660,68 @@ function readTests(mod: PyModule, text: string): TestFileModel {
     list.push(tc);
   };
 
+  const removeBinding = (suitePath: string[], name: string) => {
+    const key = [...suitePath, name].join(' › ');
+    const prev = byKey.get(key);
+    if (!prev) return;
+    const list = prev.kind === 'suite' ? suites : tests;
+    const at = list.indexOf(prev);
+    if (at >= 0) list.splice(at, 1);
+    byKey.delete(key);
+  };
+
+  const removeSuite = (name: string) => {
+    const suite = byKey.get(name);
+    if (!suite || suite.kind !== 'suite') return;
+    const prefix = `${name} › `;
+    for (const test of [...tests]) if (test.key.startsWith(prefix)) {
+      tests.splice(tests.indexOf(test), 1);
+      byKey.delete(test.key);
+    }
+    for (const child of [...suites]) if (child.key === name || child.key.startsWith(prefix)) {
+      const at = suites.indexOf(child);
+      if (at >= 0) suites.splice(at, 1);
+      byKey.delete(child.key);
+    }
+  };
+
+  const reboundNames = (s: PyStmt): string[] => {
+    const out: string[] = [];
+    const deleted = /^del\s+(.+)$/.exec(s.mask)?.[1];
+    if (deleted) for (const name of deleted.split(',').map((x) => x.trim())) if (/^[A-Za-z_]\w*$/.test(name)) out.push(name);
+    const direct = /^([A-Za-z_]\w*)\s*(?::[^=]+)?\s*=/.exec(s.mask)?.[1];
+    if (direct) out.push(direct);
+    for (const m of s.mask.matchAll(/\b(?:del\s+)?([A-Za-z_]\w*)(?=\s*(?:\.|=|,|$))/g)) {
+      const name = m[1]!;
+      const before = s.mask.slice(0, m.index ?? 0);
+      if (/\bdel\s*$/.test(before) || direct === name || new RegExp(`^${name}\\s*\\.\\s*__test__\\s*=\\s*False\\b`).test(s.mask)) out.push(name);
+    }
+    return [...new Set(out)];
+  };
+
+  const conditionState = (s: PyStmt): 'false' | 'true' | 'unknown' => {
+    let tail = '';
+    if (s.keyword === 'if' || s.keyword === 'elif' || s.keyword === 'while') tail = s.mask.replace(/^(?:async\s+)?(?:if|elif|while)\s+/, '').replace(/:\s*$/, '').trim();
+    else if (s.keyword === 'for') {
+      const at = topLevel(s.mask, (i) => (keywordAt(s.mask, i, 'in') ? 2 : 0))[0]?.[0];
+      if (at === undefined) return 'unknown';
+      tail = s.mask.slice(at + 2).replace(/:\s*$/, '').trim();
+    } else return 'unknown';
+    const value = ex(tail, tail);
+    if (!isLiteral(value)) return 'unknown';
+    return isTruthyLiteral(value) ? 'true' : 'false';
+  };
+
+  const hasTestDef = (stmts: PyStmt[]): boolean => {
+    for (const s of stmts) {
+      if (s.keyword === 'def' && /^(?:async\s+)?def\s+test/.test(s.mask)) return true;
+      if (s.compound && !['def', 'class'].includes(s.keyword) && hasTestDef(s.body)) return true;
+    }
+    return false;
+  };
+
   const testClasses = new Set<string>();
-  const walk = (stmts: PyStmt[], suitePath: string[], inherited: string[], inClass: boolean) => {
+  const walk = (stmts: PyStmt[], suitePath: string[], inherited: string[], inClass: boolean, conditional = false) => {
     let decorators: PyStmt[] = [];
     for (const s of stmts) {
       if (s.keyword === '@') {
@@ -537,11 +730,22 @@ function readTests(mod: PyModule, text: string): TestFileModel {
       }
       const decs = decorators;
       decorators = [];
+      for (const name of reboundNames(s)) {
+        const key = [...suitePath, name].join(' › ');
+        const existing = byKey.get(key);
+        if (existing?.kind === 'suite') removeSuite(key);
+        else removeBinding(suitePath, name);
+      }
+      const qualified = /^(?:del\s+)?([A-Za-z_]\w*)\s*\.\s*(test[A-Za-z_]\w*|__test__)\s*(?:=\s*(.*))?$/.exec(s.mask);
+      if (qualified) {
+        if (qualified[2] === '__test__' && qualified[3]?.trim() === 'False') removeSuite(qualified[1]!);
+        else removeBinding([qualified[1]!], qualified[2]!);
+      }
       if (s.keyword === 'def') {
         const name = /^(?:async\s+)?def\s+([A-Za-z_]\w*)/.exec(s.mask)?.[1];
         if (!name || !/^test/.test(name)) continue;
         const mods = [...new Set([...inherited, ...decoratorMods(decs), ...inBodySkips(s.body)])];
-        const tc: TestCase = {
+        const tc: PythonTestCase = {
           key: [...suitePath, name].join(' › '),
           name,
           suitePath,
@@ -554,7 +758,9 @@ function readTests(mod: PyModule, text: string): TestFileModel {
           swallowingTry: [],
           earlyReturns: [],
         };
+        if (conditional) tc.conditional = true;
         Object.assign(tc, collectBody(s.body));
+        if (conditional) for (const assertion of tc.assertions as PythonAssertion[]) assertion.conditional = true;
         add(tc);
       } else if (s.keyword === 'class') {
         const m = /^class\s+([A-Za-z_]\w*)\s*(\()?/.exec(s.mask);
@@ -566,16 +772,28 @@ function readTests(mod: PyModule, text: string): TestFileModel {
           const close = matching(s.mask, open);
           if (close > open) bases = splitCommas(slice(ex(s.code, s.mask), open + 1, close)).filter((b) => !/^\w+\s*=/.test(b.mask)).map((b) => b.mask.replace(/\s+/g, ''));
         }
-        const hasTests = s.body.some((c) => c.keyword === 'def' && /^(?:async\s+)?def\s+test/.test(c.mask));
-        if (!isTestClass(name, bases, testClasses, hasTests)) continue;
+        const hasTests = hasTestDef(s.body) || bases.some((base) => testClasses.has(base.split('.').pop() ?? ''));
+        if (!isTestClass(name, bases, hasTests, s.body)) continue;
         testClasses.add(name);
-        const mods = [...new Set([...inherited, ...decoratorMods(decs), ...pytestmarkMods(s.body)])];
+        const mods = [...new Set([...inherited, ...decoratorMods(decs), ...pytestmarkMods(s.body), ...setupMods(s.body)])];
         const path = [...suitePath, name];
-        add({ key: path.join(' › '), name, suitePath, kind: 'suite', line: s.line, endLine: s.endLine, modifiers: mods, assertions: [], bodyHash: bodyHash(s.body), swallowingTry: [], earlyReturns: [] });
-        walk(s.body, path, mods, true);
+        const suite: PythonTestCase = { key: path.join(' › '), name, suitePath, kind: 'suite', line: s.line, endLine: s.endLine, modifiers: mods, assertions: [], bodyHash: bodyHash(s.body), swallowingTry: [], earlyReturns: [] };
+        if (conditional) suite.conditional = true;
+        add(suite);
+        walk(s.body, path, mods, true, conditional);
       } else if (s.compound && !inClass && ['if', 'elif', 'else', 'try', 'except', 'finally', 'with', 'for', 'while'].includes(s.keyword)) {
-        // Tests defined under `if sys.version_info >= ...:` and the like are still collected.
-        walk(s.body, suitePath, inherited, inClass);
+        const state = conditionState(s);
+        if (state === 'false') continue;
+        // Tests under an unknown module-level condition are collected but retain execution context
+        // so the comparison can flag a newly conditional definition. Constant-false blocks are
+        // never collected by pytest.
+        const childConditional = conditional || state === 'unknown' || ['try', 'except', 'finally', 'for', 'while'].includes(s.keyword);
+        const condition = ['if', 'elif', 'else', 'for', 'while'].includes(s.keyword) && state === 'unknown';
+        // Version guards are an established reader convention: retain their conditional field for
+        // comparison, while keeping the legacy modifier output stable for supported-version code.
+        const versionGuard = /\bsys\s*\.\s*version_info\b/.test(s.mask);
+        const childInherited = condition && !versionGuard && !inherited.includes('skipIf') ? [...inherited, 'skipIf'] : inherited;
+        walk(s.body, suitePath, childInherited, inClass, childConditional);
       }
     }
   };
