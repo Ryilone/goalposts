@@ -95,7 +95,9 @@ const OP_SYMBOL = /^(?:\[\]=?|\*\*|[+-]@|<=>|===?|=~|!=|!~|<<|>>|<=|>=|[+\-*/%<>
 const DEF_NAME = /^(?:(?:self|[A-Z]\w*|[a-z_]\w*)\.)?(?:[A-Za-z_]\w*[?!=]?|\[\]=?|<=>|===?|=~|!=|!~|<<|>>|<=|>=|\*\*|[+-]@|[+\-*/%<>!~^&|`])/;
 
 export function readEndSource(text: string, lang: EndLang): EndSource {
-  const src = text.charCodeAt(0) === 0xfeff ? ` ${text.slice(1)}` : text;
+  // A BOM is an encoding marker, not source text. Keeping it as a space means the first real
+  // character is no longer at the beginning of a line, so `=begin` and `__END__` would be missed.
+  const src = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
   const n = src.length;
   const code = src.split('');
   const mask = src.split('');
@@ -126,16 +128,16 @@ export function readEndSource(text: string, lang: EndLang): EndSource {
   // ---------------------------------------------------------------- pass 1: comments and literals
 
   /** Scans a literal's contents from `j`; returns the offset of its closing delimiter, or n. */
-  const body = (j: number, open: string, close: string, interp: boolean, nests = open !== close): number => {
+  const body = (j: number, open: string, close: string, interp: boolean, nests = open !== close, limit = n): number => {
     let depth = 0;
-    while (j < n) {
+    while (j < limit) {
       const ch = src[j]!;
       if (ch === '\\') {
         j += 2;
         continue;
       }
       if (interp && ch === '#' && src[j + 1] === '{') {
-        j = interpolation(j + 2);
+        j = interpolation(j + 2, limit);
         continue;
       }
       if (nests && ch === open) depth++;
@@ -145,15 +147,15 @@ export function readEndSource(text: string, lang: EndLang): EndSource {
       }
       j++;
     }
-    return n;
+    return limit;
   };
   /** Ruby heredocs opened on the current line, whose bodies start after it. */
   const rubyHeredocs: Array<{ id: string; squiggly: boolean; at: number }> = [];
   /** Code inside `#{...}`, from just after `{`; returns the offset just past the closing `}`. */
-  const interpolation = (j: number): number => {
+  const interpolation = (j: number, limit = n): number => {
     let depth = 1;
     let prev = '{';
-    while (j < n) {
+    while (j < limit) {
       const ch = src[j]!;
       // Outside a string, a backslash only escapes inside a regex or a char literal: `/\"/`, `?\"`.
       if (ch === '\\' || (lang === 'ruby' && ch === '$' && /[^\w\s]/.test(src[j + 1] ?? ' '))) {
@@ -162,21 +164,22 @@ export function readEndSource(text: string, lang: EndLang): EndSource {
         continue;
       }
       if (ch === '"' || ch === "'" || (ch === '`' && lang === 'ruby')) {
-        j = body(j + 1, ch, ch, ch !== "'") + 1;
+        j = body(j + 1, ch, ch, ch !== "'", false, limit) + 1;
         prev = ch;
         continue;
       }
       // A regex or a percent literal where a value starts: `#{s.gsub(/"/, '')}`, `#{s.split(%r{[/>]})}`.
       const valueStarts = '(,~!{['.includes(prev);
       if (lang === 'ruby' && ch === '/' && valueStarts) {
-        j = body(j + 1, '/', '/', true) + 1;
+        j = body(j + 1, '/', '/', true, false, limit) + 1;
         prev = '"';
         continue;
       }
       const percent = lang === 'ruby' && ch === '%' && (valueStarts || prev === '=') ? /^%([qQwWiIrsx]?)([^\w\s=])/.exec(src.slice(j, j + 3)) : null;
       if (percent) {
         const open = percent[2]!;
-        j = body(j + percent[0].length, open, PAIRS[open] ?? open, percent[1] === '' || /[QWIrx]/.test(percent[1]!)) + 1;
+        const close = PAIRS[open] ?? open;
+        j = body(j + percent[0].length, open, close, percent[1] === '' || /[QWIrx]/.test(percent[1]!), open !== close, limit) + 1;
         prev = '"';
         continue;
       }
@@ -192,7 +195,7 @@ export function readEndSource(text: string, lang: EndLang): EndSource {
       const sigil = lang === 'elixir' && ch === '~' ? /^~[a-zA-Z]\w*([/|"'([{<])/.exec(src.slice(j, j + 12)) : null;
       if (sigil) {
         const open = sigil[1]!;
-        j = body(j + sigil[0].length, open, PAIRS[open] ?? open, true, false) + 1;
+        j = body(j + sigil[0].length, open, PAIRS[open] ?? open, true, false, limit) + 1;
         prev = '"';
         continue;
       }
@@ -204,7 +207,7 @@ export function readEndSource(text: string, lang: EndLang): EndSource {
       }
       j++;
     }
-    return n;
+    return limit;
   };
 
   /**
@@ -257,6 +260,23 @@ export function readEndSource(text: string, lang: EndLang): EndSource {
   /** Offsets of the `)` that closes each def's parameter list. */
   const defParams = new Set<number>();
 
+  // A `?` character literal only needs to know whether this line contains a spaced ternary colon.
+  // The suffix flag is computed once, so many `?` characters on one line stay linear.
+  const spacedColonFrom = new Uint8Array(n + 1);
+  let spacedColon = 0;
+  for (let k = n - 1; k >= 0; k--) {
+    if (src[k] === '\n') spacedColon = 0;
+    else if (isBlank(src[k]) && src[k + 1] === ':' && isBlank(src[k + 2])) spacedColon = 1;
+    spacedColonFrom[k] = spacedColon;
+  }
+  const nextNewline = new Int32Array(n + 1);
+  let lineEnd = n;
+  for (let k = n - 1; k >= 0; k--) {
+    if (src[k] === '\n') lineEnd = k;
+    nextNewline[k] = lineEnd;
+  }
+  nextNewline[n] = n;
+
   /** Bodies of the heredocs opened on the line that ends at `nl`; returns the offset of the newline after the last one. */
   const heredocBodies = (nl: number, list: Array<{ id: string; squiggly: boolean; at: number }>): number => {
     let pos = nl + 1;
@@ -268,7 +288,10 @@ export function readEndSource(text: string, lang: EndLang): EndSource {
         let e = src.indexOf('\n', p);
         if (e < 0) e = n;
         const line = src.slice(p, e).replace(/\r$/, '');
-        if ((h.squiggly ? line.trim() : line.trimEnd()) === h.id) {
+        // Ruby strips the CR and, for <<- / <<~, permits indentation before the label. It does
+        // not trim trailing spaces: those make the line ordinary heredoc text.
+        const candidate = h.squiggly ? line.replace(/^[ \t]*/, '') : line;
+        if (candidate === h.id) {
           found = e;
           termStart = p;
           break;
@@ -307,7 +330,7 @@ export function readEndSource(text: string, lang: EndLang): EndSource {
       }
       const bol = i === 0 || src[i - 1] === '\n';
       if (bol && c === '=' && src.startsWith('=begin', i) && !isWord(src[i + 6])) {
-        const m = /^=end(?!\w).*$/m.exec(src.slice(i + 6));
+        const m = /^=end(?:[ \t\r].*)?$/m.exec(src.slice(i + 6));
         const end = m ? i + 6 + m.index + m[0].length : n;
         if (!m) ok = false;
         comment(i, end);
@@ -377,7 +400,7 @@ export function readEndSource(text: string, lang: EndLang): EndSource {
         // Right after a word, `?` ends a method name (`def if?(x)`), even after a keyword.
         const state = nx !== undefined && !/\s/.test(nx) && !isWord(src[i - 1]) ? stateAt(i, BEG_WORDS) : 'end';
         // After a method name and a space, `on ?{ do` passes a char; `cond ?(a) : b` is still a ternary.
-        const argChar = state === 'arg' && !isWord(nx) && !/\s:\s/.test(src.slice(i + 2, src.indexOf('\n', i) < 0 ? n : src.indexOf('\n', i)));
+        const argChar = state === 'arg' && !isWord(nx) && !spacedColonFrom[Math.min(n, i + 2)];
         if (state === 'beg' || argChar) {
           const esc = nx === '\\';
           if (esc || !(isWord(nx) && isWord(src[i + 2]))) {
@@ -409,8 +432,15 @@ export function readEndSource(text: string, lang: EndLang): EndSource {
         const state = stateAt(i, BEG_WORDS);
         let isRegex = state === 'beg';
         if (state === 'arg' && !/[\s=]/.test(src[i + 1] ?? ' ')) {
-          const e = body(i + 1, '/', '/', true);
-          isRegex = e < n && !src.slice(i, e).includes('\n');
+          const limit = nextNewline[i] ?? n;
+          const e = body(i + 1, '/', '/', true, false, limit);
+          if (e >= limit) {
+            // This throwaway lookahead found no closing delimiter on the line. Nothing later on
+            // that line can turn this same slash into a regex, so consume the rest once.
+            i = limit;
+            continue;
+          }
+          isRegex = true;
         }
         if (isRegex) {
           const e = body(i + 1, '/', '/', true);
@@ -529,6 +559,34 @@ export function readEndSource(text: string, lang: EndLang): EndSource {
   const C = code.join('');
   const M = mask.join('');
 
+  // Position indexes used by the lexer and statement splitter. They turn navigation over a long
+  // whitespace run or a long line into one lookup instead of restarting a scan at each newline or
+  // character literal.
+  const prevNonSpace = new Int32Array(n + 1);
+  prevNonSpace.fill(-1);
+  let previous = -1;
+  for (let k = 0; k < n; k++) {
+    prevNonSpace[k] = previous;
+    if (!/\s/.test(M[k]!)) previous = k;
+  }
+  prevNonSpace[n] = previous;
+  const nextNonSpace = new Int32Array(n + 1);
+  nextNonSpace.fill(n);
+  let next = n;
+  for (let k = n - 1; k >= 0; k--) {
+    if (!/\s/.test(M[k]!)) next = k;
+    nextNonSpace[k] = next;
+  }
+  nextNonSpace[n] = n;
+  const wordStartAt = new Int32Array(n + 1);
+  wordStartAt.fill(-1);
+  let wordStart = -1;
+  for (let k = 0; k < n; k++) {
+    if (isWord(M[k])) {
+      if (k === 0 || !isWord(M[k - 1])) wordStart = k;
+      wordStartAt[k] = wordStart;
+    } else wordStart = -1;
+  }
   const lineStarts = [0];
   for (let k = 0; k < n; k++) if (src[k] === '\n') lineStarts.push(k + 1);
   const lineAt = (off: number): number => {
@@ -547,16 +605,15 @@ export function readEndSource(text: string, lang: EndLang): EndSource {
   const CONT = lang === 'ruby' ? RUBY_CONT : ELIXIR_CONT;
   /** A line that ends at `nl` leaves its expression unfinished. */
   const continues = (nl: number): boolean => {
-    let p = nl - 1;
-    while (p >= 0 && /\s/.test(M[p]!)) p--;
+    const p = prevNonSpace[Math.min(n, Math.max(0, nl))] ?? -1;
     if (p < 0) return false;
     const c = M[p]!;
     if (lit[p] || c === '"' || c === "'") return false;
     if ((c === '?' || c === '!') && isWord(M[p - 1])) return false;
     if (CONT.has(c)) return true;
     if (isWord(c)) {
-      let s = p;
-      while (s > 0 && isWord(M[s - 1])) s--;
+      const s = wordStartAt[p] ?? -1;
+      if (s < 0) return false;
       const w = M.slice(s, p + 1);
       if (M[s - 1] === '.' || M[s - 1] === ':') return false;
       return w === 'and' || w === 'or' || w === 'not' || (lang === 'elixir' && (w === 'when' || w === 'in'));
@@ -565,8 +622,7 @@ export function readEndSource(text: string, lang: EndLang): EndSource {
   };
   /** The next line starts by continuing the expression (`.method`, `|> f()`, `&& x`). */
   const joinsNext = (nl: number, to: number): boolean => {
-    let k = nl;
-    while (k < to && /\s/.test(M[k]!)) k++;
+    const k = nextNonSpace[Math.min(n, Math.max(0, nl))] ?? n;
     if (k >= to) return false;
     const rest = M.slice(k, k + 6);
     return lang === 'ruby' ? /^(?:\.(?!\.)|&\.|&&|\|\||[)\]}])/.test(rest) : /^(?:\|>|\.(?!\.)|[)\]}]|\+\+|<>|&&|\|\||(?:and|or|when)\b)/.test(rest);
@@ -663,27 +719,31 @@ export function readEndSource(text: string, lang: EndLang): EndSource {
     return { headerEnd: parens ? p : scanHeader(p, NO_STOPS, false).end, nameEnd: j + name.length };
   };
 
+  // `braceIsCall` is consulted while pass 2 is pairing blocks. Build the parenthesis pairs before
+  // that pass so it never walks back through a long expression for every `{`.
+  const parenMatch = new Int32Array(n + 1);
+  parenMatch.fill(-1);
+  const parenStack: number[] = [];
+  for (let p = 0; p < n; p++) {
+    if (M[p] === '(') parenStack.push(p);
+    else if (M[p] === ')' && parenStack.length) {
+      const open = parenStack.pop()!;
+      parenMatch[open] = p;
+      parenMatch[p] = open;
+    }
+  }
+
   /** A `{` opens a block given to a call (`expect {`), a lambda's body (`-> {`) or a hash. */
   const braceIsCall = (k: number): boolean => {
-    let j = k - 1;
-    while (j >= 0 && isBlank(M[j])) j--;
+    const j = prevNonSpace[Math.min(n, Math.max(0, k))] ?? -1;
     if (j < 0) return false;
     const ch = M[j]!;
     if (ch === '>' && M[j - 1] === '-') return false;
     if (ch === ')') {
-      let depth = 0;
-      for (let p = j; p >= 0; p--) {
-        if (M[p] === ')') depth++;
-        else if (M[p] === '(') {
-          depth--;
-          if (depth === 0) {
-            let q = p - 1;
-            while (q >= 0 && isBlank(M[q])) q--;
-            return !(M[q] === '>' && M[q - 1] === '-');
-          }
-        }
-      }
-      return true;
+      const p = parenMatch[j] ?? -1;
+      if (p < 0) return true;
+      const q = prevNonSpace[p] ?? -1;
+      return !(M[q] === '>' && M[q - 1] === '-');
     }
     if (ch === ']') return true;
     if (!isWord(ch) && !((ch === '?' || ch === '!') && isWord(M[j - 1]))) return false;

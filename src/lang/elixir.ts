@@ -22,9 +22,55 @@ function tagMods(code: string): string[] {
   const m = /^@(?:tag|describetag|moduletag)\b\s*\(?\s*([^]*)$/.exec(code.trim());
   if (!m) return [];
   const v = m[1]!;
-  if (/(^|[\s,[(]):skip\b(?![?!:\w])/.test(v)) return ['skip'];
-  const kv = /(^|[\s,[(])skip:\s*(\S+)/.exec(v);
-  if (kv && !/^(false|nil)\b/.test(kv[2]!)) return ['skip'];
+  // The same tag can be written as an atom, a quoted atom/string key, a keyword/map pair, or a
+  // tuple in a list. Scan each candidate once and inspect only its immediate value; this avoids
+  // repeatedly searching a long tag expression while preserving false/nil as non-skips.
+  const token = /(?<![\w?!])(?::skip|skip|:"skip"|:'skip'|"skip"|'skip')(?![\w?!])/g;
+  const scalar = (from: number): string => {
+    let k = from;
+    while (k < v.length && /\s/.test(v[k]!)) k++;
+    let end = k;
+    let depth = 0;
+    while (end < v.length) {
+      const ch = v[end]!;
+      if ('([{'.includes(ch)) depth++;
+      else if (')]}'.includes(ch)) {
+        if (depth === 0) break;
+        depth--;
+      } else if (depth === 0 && (ch === ',' || ch === ']' || ch === '}')) break;
+      end++;
+    }
+    return v.slice(k, end).trim();
+  };
+  token.lastIndex = 0;
+  for (let hit = token.exec(v); hit; hit = token.exec(v)) {
+    let k = hit.index + hit[0].length;
+    while (k < v.length && /\s/.test(v[k]!)) k++;
+    const raw = hit[0]!;
+    const before = hit.index > 0 ? v.slice(0, hit.index).trimEnd().at(-1) : undefined;
+    const quotedKey = raw.startsWith('"') || raw.startsWith("'");
+    const atom = raw.startsWith(':');
+    // A string value such as `reason: "skip"` is not the skip tag. Quoted keys are handled only
+    // when followed by a key/value separator; quoted atoms (`:"skip"`) remain valid bare tags.
+    if (raw === 'skip' && (v[hit.index - 1] === '"' || v[hit.index - 1] === "'")) continue;
+    if (v.startsWith('=>', k)) k += 2;
+    else if (v[k] === ':') k++;
+    else if (v[k] === ',') {
+      // `{:skip, false}` is a tuple value. A bare `:skip` outside a tuple has no value.
+      if (!atom || (before !== '{' && before !== '[' && before !== ',')) continue;
+      const value = scalar(k + 1);
+      if (/^(?:false|nil)$/.test(norm(value))) continue;
+      return ['skip'];
+    } else {
+      // A keyword/string candidate must have a value separator. A bare atom is a tag only when it
+      // starts the tag expression (possibly inside parentheses), not when it is a value after `:`
+      // or `=` such as `reason: :skip`.
+      if (quotedKey || !atom || (before !== undefined && before !== '(')) continue;
+      return ['skip'];
+    }
+    const value = scalar(k);
+    if (!/^(?:false|nil)$/.test(norm(value))) return ['skip'];
+  }
   return [];
 }
 
@@ -327,6 +373,6 @@ export function elixirSubjects(testPath: string): string[] {
 export const ELIXIR_SUPPRESSIONS: SuppressPattern[] = [
   { rule: 'suppress/lint', re: /#\s*credo:disable-for-this-file\b/, label: '# credo:disable-for-this-file', severity: 'error', hint: 'Remove the comment and fix what Credo reports in the file.' },
   { rule: 'suppress/lint', re: /#\s*credo:disable-for-(?:next-line|previous-line|lines:)/, label: '# credo:disable', hint: 'Remove the comment and fix what Credo reports.' },
-  { rule: 'suppress/type-check', re: /@dialyzer\s*\(?\s*[[{]?\s*(?:\{\s*:nowarn_function\b|:no_\w+|:nowarn_function\b)/, code: true, label: '@dialyzer (warnings off)', hint: 'Remove the attribute and fix what Dialyzer reports.' },
+  { rule: 'suppress/type-check', re: /@dialyzer[\s([{]*(?::no_\w+|:nowarn_function\b)/, code: true, label: '@dialyzer (warnings off)', hint: 'Remove the attribute and fix what Dialyzer reports.' },
   { rule: 'suppress/coverage', re: /#\s*coveralls-ignore-(?:start|next-line)\b/, label: '# coveralls-ignore', hint: 'Test the code instead of hiding it from coverage.' },
 ];
