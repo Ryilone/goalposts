@@ -13,7 +13,7 @@ import { resolveSelection } from '../src/selection.js';
 import { runChecks } from '../src/engine.js';
 import { addAccepted, appendHistory, isReadOnlyError, isWithin, loadAccepted, loadLastReport, privateStateHome, readHistory, saveLastReport, stateHome, trustedDir, UnsafePathError, writeInside, writeUserFile } from '../src/store.js';
 import { relativeToRoot } from '../src/hooks/session.js';
-import { fakeInstall, link, repo, rules, tempDir } from './helpers.js';
+import { fakeInstall, link, repo, rules, tempDir, type Repo } from './helpers.js';
 
 const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
 const SKIPPED = TEST.replace("it('works'", "it.skip('works'");
@@ -180,6 +180,30 @@ describe('agent hooks run a pinned copy of goalposts', () => {
 
   it("doesn't take a file named like Husky's hooks folder for the folder", () => {
     const r = repo({ '.husky/.keep': '', '.husky/_': 'not a folder\n' });
+    git(r.root, ['config', 'core.hooksPath', '.husky/_']);
+    const step = runInit(r.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) }).find((s) => s.what === 'pre-commit hook');
+    expect(step?.path).not.toBe('.husky/pre-commit');
+    expect(existsSync(path.join(r.root, '.husky', 'pre-commit'))).toBe(false);
+  });
+
+  it("compares Husky's hooks folder by name when it isn't there yet: in another letter case only, and never a look-alike", () => {
+    const pre = (r: Repo) => runInit(r.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) }).find((s) => s.what === 'pre-commit hook');
+    // Neither .husky/_ nor the folder git is set to is there.
+    const cased = repo({ '.husky/.keep': '' });
+    git(cased.root, ['config', 'core.hooksPath', '.HUSKY/_']);
+    const step = pre(cased);
+    if (foldsCase(cased.root)) expect(readFileSync(path.join(cased.root, '.husky', 'pre-commit'), 'utf8')).toMatch(/check --staged/);
+    else expect(step).toMatchObject({ status: 'skipped', path: '.HUSKY/_' });
+    // A fullwidth low line: another folder on every file system.
+    const alike = repo({ '.husky/.keep': '' });
+    git(alike.root, ['config', 'core.hooksPath', '.husky/\uff3f']);
+    expect(pre(alike)).toMatchObject({ status: 'skipped', path: '.husky/\uff3f' });
+    expect(existsSync(path.join(alike.root, '.husky', 'pre-commit'))).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')("doesn't take a link to nothing for Husky's hooks folder", () => {
+    const r = repo({ '.husky/.keep': '' });
+    symlinkSync('nowhere', path.join(r.root, '.husky', '_'));
     git(r.root, ['config', 'core.hooksPath', '.husky/_']);
     const step = runInit(r.root, { gitHook: true, packageRoot: fakeInstall(uniqueVersion()) }).find((s) => s.what === 'pre-commit hook');
     expect(step?.path).not.toBe('.husky/pre-commit');

@@ -1,14 +1,15 @@
-import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { buildChangeSet, singleFileChange } from '../changeset.js';
-import { CONFIG_FILE, foldCase, loadConfig, Matchers, SHARED_ACCEPT_FILE } from '../config.js';
+import { CONFIG_FILE, foldAscii, loadConfig, Matchers, SHARED_ACCEPT_FILE } from '../config.js';
+import type { SnapshotOptions } from '../git.js';
 import { blocking, runChecks } from '../engine.js';
-import { blobId, entryMode, hashBytes, headState, pinPaths, readBlob, readPolicyBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, spellingIn, UntrustedRepoError, withoutSparse, worktreeMode } from '../git.js';
+import { blobId, entryMode, foldsCase, hashBytes, headState, isLossy, pinPaths, readBlob, readPolicyBlob, repoRoot, resolveTree, SESSION_SNAPSHOT, snapshotWorktree, spellingIn, UntrustedRepoError, withoutSparse, worktreeMode } from '../git.js';
 import { formatForAgent } from '../output/text.js';
 import { configRules } from '../rules/config.js';
 import { ciRules } from '../rules/ci.js';
-import { guardRules, LEFTHOOK_MAIN } from '../rules/guard.js';
+import { guardRules, lefthookRank } from '../rules/guard.js';
 import { suppressRules } from '../rules/suppress.js';
 import { testRules } from '../rules/tests.js';
 import { clip } from '../rules/types.js';
@@ -159,6 +160,21 @@ export function pinPolicy(root: string, tree: string, hostDir?: string): string 
 }
 
 /**
+ * How a session's working tree is taken, at its start and every check after: with the ignored files
+ * its own rules protect (extraProtected), read from the rules pinned at its start, so both ends take
+ * the same files.
+ */
+export function sessionSnapshot(root: string, policyTree: string | undefined, baseline?: string): string {
+  const opts: SnapshotOptions = { ...SESSION_SNAPSHOT, ...(baseline ? { baseline } : {}) };
+  if (policyTree) {
+    const { config } = loadConfig((p) => readPolicyBlob(root, policyTree, p), () => null);
+    const m = new Matchers(config);
+    opts.alsoRead = (p) => m.isProtected(p);
+  }
+  return snapshotWorktree(root, opts);
+}
+
+/**
  * Records where a session starts, unless it already has a record: a resumed or compacted session
  * keeps its original starting point. With restart, the starting point is taken again.
  */
@@ -192,7 +208,7 @@ export function startSession(ref: SessionRef, opts: { restart?: boolean; fresh?:
     return now.startedAt > startedAt ? now : record;
   });
   if (made?.starting !== token) return SESSION_NOTE;
-  const snapshot = snapshotWorktree(ref.root, SESSION_SNAPSHOT);
+  const snapshot = sessionSnapshot(ref.root, record.policyTree);
   // A commit or checkout while the snapshot was taken may be in it: the session then starts at the
   // commit it started on, and files already changed then show as its changes, which is said.
   // A HEAD that can't be read now has moved too.
@@ -350,7 +366,7 @@ export async function checkStop(ref: SessionRef, mode: string): Promise<StopResu
   };
 
   // Taken like the start of the session, so ignored configs and sparse entries count alike at both ends.
-  const head = snapshotWorktree(root, { ...SESSION_SNAPSHOT, baseline: session.baseTree });
+  const head = sessionSnapshot(root, session.policyTree, session.baseTree);
   if (head === session.baseTree) return done();
   const cs = buildChangeSet({ root, baseTree: session.baseTree, headTree: head, policyTree: session.policyTree, baseLabel: `session start (${session.startedAt.slice(0, 16).replace('T', ' ')})`, headLabel: 'working tree' });
   if (!cs.files.length) return done();
@@ -395,6 +411,9 @@ export async function checkEdit(ref: SessionRef, filePath: string, cwd?: string)
   const abs = path.resolve(cwd || root, filePath);
   const rel = relativeToRoot(root, abs);
   if (rel === null) return null;
+  // A name the host gave as text that may stand for bytes that aren't UTF-8 can't be found for sure,
+  // here or in git: the stop check, which lists files by their bytes, takes it.
+  if (rel.includes('\uFFFD') || isLossy(rel)) return null;
   const session = sessionFor(ref);
   const baseTree = session.baseTree;
   const edited = readRepoFile(root, abs);
@@ -413,7 +432,7 @@ export async function checkEdit(ref: SessionRef, filePath: string, cwd?: string)
   const readPolicy = (p: string) => readPolicyBlob(root, session.policyTree ?? baseTree, p);
   const cs: ChangeSet = { root, baseLabel: 'session start', headLabel: 'working tree', baseTree, headTree: '', files: [change], readBase, readHead: (p) => (p === rel ? change.after : null), readPolicy };
   // A lefthook config: whether there are two now depends on the others as they are on disk.
-  if (LEFTHOOK_MAIN.includes(foldCase(rel))) cs.lefthookNow = lefthookOnDisk(root);
+  if (lefthookRank(foldsCase(root))(rel) >= 0) cs.lefthookNow = lefthookOnDisk(root);
   const { config } = loadConfig(readPolicy, () => null);
   const m = new Matchers(config);
   if (m.isIgnored(rel)) return null;
@@ -428,11 +447,26 @@ export async function checkEdit(ref: SessionRef, filePath: string, cwd?: string)
  * can't be read (a link, a FIFO, too large) is there all the same, with no blob.
  */
 function lefthookOnDisk(root: string): [string, string][] {
-  return LEFTHOOK_MAIN.flatMap((name): [string, string][] => {
-    const file = readRepoFile(root, path.join(root, ...name.split('/')));
-    if (file === null) return [];
-    return [[name, file ? hashBytes(root, name, file.bytes) : '']];
-  });
+  // By the names on disk, as a tree lists them: on macOS Lefthook.yml is the config, and is named so.
+  const folds = foldsCase(root);
+  const rank = lefthookRank(folds);
+  const list = (dir: string) => {
+    try {
+      return readdirSync(path.join(root, dir)).map((n) => (dir ? `${dir}/${n}` : n));
+    } catch {
+      return [];
+    }
+  };
+  const top = list('');
+  const all = [...top, ...top.filter((p) => (folds ? foldAscii(p) : p) === '.config').flatMap((d) => list(d))];
+  return all
+    .filter((p) => rank(p) >= 0)
+    .sort((a, b) => rank(a) - rank(b))
+    .flatMap((name): [string, string][] => {
+      const file = readRepoFile(root, path.join(root, ...name.split('/')));
+      if (file === null) return [];
+      return [[name, file ? hashBytes(root, name, file.bytes) : '']];
+    });
 }
 
 /** For the user when a stop check crashed: the agent was let go, so the session is unchecked. */
@@ -500,14 +534,16 @@ export function readRepoFile(root: string, abs: string): { bytes: Buffer; execut
     if (!opened.isFile() || opened.size > MAX_EDITED_BYTES) return undefined;
     const now = statSync(real, { bigint: true });
     if (realpathSync.native(abs) !== real || now.dev !== opened.dev || now.ino !== opened.ino) return undefined;
-    // No more than the limit, though the file grows after its size above was taken.
+    // No more than the limit, though the file grows after its size above was taken. Into one buffer,
+    // keeping a copy of only what each read gave: a file cut short and then grown a little at a time
+    // would otherwise hold a buffer of its first size for every read.
     const chunks: Buffer[] = [];
     let total = 0;
+    const scratch = Buffer.alloc(Math.min(Math.max(Number(opened.size) + 1, 64 * 1024), MAX_EDITED_BYTES + 1));
     for (;;) {
-      const chunk = Buffer.alloc(Math.min(Math.max(Number(opened.size) + 1, 64 * 1024), MAX_EDITED_BYTES + 1 - total));
-      const got = readSync(fd, chunk, 0, chunk.length, null);
+      const got = readSync(fd, scratch, 0, Math.min(scratch.length, MAX_EDITED_BYTES + 1 - total), null);
       if (got === 0) break;
-      chunks.push(chunk.subarray(0, got));
+      chunks.push(Buffer.from(scratch.subarray(0, got)));
       total += got;
       if (total > MAX_EDITED_BYTES) return undefined;
     }

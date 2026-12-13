@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs';
+import { rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { Session } from '../src/store.js';
@@ -220,6 +220,26 @@ describe('a session start in a sparse checkout that has to fall back to the last
     expect(parsed.decision).toBeUndefined();
     expect(parsed.systemMessage).toContain('while this session was starting');
     expect(parsed.systemMessage ?? '').not.toContain('away/');
+  });
+});
+
+describe('a session start in a sparse checkout, when the agent hides a file it deleted', () => {
+  it('still counts it as deleted, from what the last snapshot saw on disk', async () => {
+    const r = repo({ 'keep/a.ts': '1\n', 'keep/c.test.ts': TEST, 'away/b.test.ts': TEST });
+    git(r.root, ['sparse-checkout', 'set', 'keep']);
+    const input = (id: string, extra: object = {}) => JSON.stringify({ session_id: id, cwd: r.root, ...extra });
+    // An earlier session: goalposts' own index sees keep/c.test.ts on disk.
+    await claude.sessionStart(input('sh0', { source: 'startup' }));
+    // The test deleted and marked as kept away by the sparse checkout, in the repository's index.
+    git(r.root, ['update-index', '--skip-worktree', 'keep/c.test.ts']);
+    rmSync(path.join(r.root, 'keep', 'c.test.ts'));
+    race.during = () => r.write({ 'keep/a.ts': '2\n' }).commit('during');
+    await claude.sessionStart(input('sh1', { source: 'startup' }));
+    const out = await claude.stop(input('sh1'));
+    const parsed = out ? (JSON.parse(out) as { decision?: string; reason?: string }) : {};
+    expect(parsed.decision).toBe('block');
+    expect(parsed.reason).toContain('keep/c.test.ts');
+    expect(parsed.reason).not.toContain('away/');
   });
 });
 

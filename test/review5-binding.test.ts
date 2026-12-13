@@ -1,8 +1,11 @@
-import { chmodSync } from 'node:fs';
+import { chmodSync, rmSync, symlinkSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { postEdit, sessionStart } from '../src/hooks/claude.js';
+import { runChecks } from '../src/engine.js';
+import { foldsCase } from '../src/git.js';
 import { formatHtml } from '../src/output/html.js';
+import { resolveSelection } from '../src/selection.js';
 import { addAccepted } from '../src/store.js';
 import { only, repo, type Repo } from './helpers.js';
 
@@ -164,6 +167,16 @@ describe('the check after each edit', () => {
     expect(await wrote('.lefthook.toml')).not.toContain('lefthook configs now');
   });
 
+  it('takes the lefthook configs on disk by their own names, as a tree lists them', async () => {
+    const r = repo({ 'Lefthook.yml': 'pre-commit:\n  commands: {}\n', 'lefthook.toml': '[pre-commit.commands.test]\nrun = "npm test"\n' });
+    if (!foldsCase(r.root)) return;
+    const input = (extra: object = {}) => JSON.stringify({ session_id: 'e5', cwd: r.root, ...extra });
+    await sessionStart(input({ source: 'startup' }));
+    // Two side by side from the start: an edit to one adds none.
+    r.write({ 'lefthook.toml': '[pre-commit.commands.test]\nrun = "npm test -- --coverage"\n' });
+    expect(await postEdit(input({ tool_name: 'Write', tool_input: { file_path: path.join(r.root, 'lefthook.toml') } }))).not.toContain('lefthook configs now');
+  });
+
   it('gives a finding the digest a full check gives it, modes and all', async () => {
     const r = repo({ 'goalposts.config.json': '{ "blockOn": "error" }\n' });
     const input = (extra: object = {}) => JSON.stringify({ session_id: 'e2', cwd: r.root, ...extra });
@@ -205,6 +218,37 @@ describe('agent files in a folder inside the repository', () => {
     expect(only(await r.check(), 'scope/protected-file').map((f) => f.file)).toEqual(['build/.codex/rules/default.rules']);
   });
 
+  it.skipIf(process.platform === 'win32')("check Codex's rules in a folder goalposts otherwise ignores for links too, and list them in the report", async () => {
+    const r = repo({ 'build/.codex/rules/default.rules': 'prefix_rule(pattern=["git", "status"], decision="allow")\n', 'build/allow.rules': 'prefix_rule(pattern=["rm"], decision="allow")\n' });
+    const rules = path.join(r.root, 'build/.codex/rules/default.rules');
+    rmSync(rules);
+    symlinkSync('../../allow.rules', rules);
+    const report = await r.check();
+    expect(only(report, 'integrity/replaced-by-link').map((f) => [f.file, f.severity])).toEqual([['build/.codex/rules/default.rules', 'error']]);
+    expect(report.files.map((f) => f.path)).toEqual(['build/.codex/rules/default.rules']);
+    expect(report.reviewMap.map((h) => h.file)).toContain('build/.codex/rules/default.rules');
+  });
+
+  it('record in a session the ignored files its own rules protect', async () => {
+    const r = repo({ 'goalposts.config.json': '{ "extraProtected": ["build/private/**"] }\n', '.gitignore': 'build/\n', 'a.ts': 'x\n' });
+    r.write({ 'build/private/policy.txt': 'strict\n' });
+    await sessionStart(JSON.stringify({ session_id: 'xp1', cwd: r.root, source: 'startup' }));
+    r.write({ 'build/private/policy.txt': 'lax\n' });
+    const { report } = await runChecks(resolveSelection(r.root, { session: 'xp1' }).cs, {});
+    expect(only(report, 'scope/protected-file').map((f) => f.file)).toEqual(['build/private/policy.txt']);
+  });
+
+  it('give two files whose names clean up the same, and whose short hashes match, their own anchors', async () => {
+    const TEST = "import { it, expect } from 'vitest';\nit('works', () => { expect(1 + 1).toBe(2); });\n";
+    const names = ['a--_-.____._..test.ts', 'a-_-_-_--__.-.test.ts'];
+    const r = repo(Object.fromEntries(names.map((n) => [n, TEST])));
+    r.write(Object.fromEntries(names.map((n) => [n, TEST.replace("it('works'", "it.skip('works'")])));
+    const html = formatHtml(await r.check());
+    const links = [...html.matchAll(/class="loc" href="#(f-[^"]+)"/g)].map((m) => m[1]);
+    expect(links).toHaveLength(2);
+    expect(new Set(links).size).toBe(2);
+  });
+
   it("protect Codex's rules, at the root and in a folder inside", async () => {
     const r = repo({ '.codex/rules/default.rules': 'prefix_rule(pattern = ["rm"], decision = "forbidden")\n', 'packages/app/.codex/rules/default.rules': 'prefix_rule(pattern = ["git", "push"], decision = "prompt")\n' });
     r.write({ '.codex/rules/default.rules': null, 'packages/app/.codex/rules/default.rules': null });
@@ -230,7 +274,7 @@ describe('the review map', () => {
     expect(f.file).toBe('.github/workflows/ci.yml');
     expect(report.reviewMap.find((h) => h.file === 'ci-old.yml')?.findings).toContain(f.digest);
     const html = formatHtml(report);
-    const target = /id="(f-ci-old-yml-[0-9a-f]{8})"/.exec(html)?.[1];
+    const target = /id="(f-ci-old-yml-[0-9a-f]{40})"/.exec(html)?.[1];
     expect(html).toContain(`href="#${target}">.github/workflows/ci.yml`);
   });
 });

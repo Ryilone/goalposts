@@ -343,29 +343,37 @@ export function git(cwd: string, args: string[], opts: GitOptions = {}): string 
  */
 export function decodeLossless(buf: Buffer): string {
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+    // A byte order mark at the start is the first character of a name, not a mark to drop.
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buf);
   } catch {
-    // Some byte isn't UTF-8: decoded one sequence at a time below.
+    // Some byte isn't UTF-8: the runs that are decoded whole, each other byte as its surrogate.
   }
-  let out = '';
+  const parts: string[] = [];
+  let run = 0;
   let i = 0;
   while (i < buf.length) {
     const b = buf[i]!;
-    const n = b < 0x80 ? 1 : b >= 0xc2 && b <= 0xdf ? 2 : b >= 0xe0 && b <= 0xef ? 3 : b >= 0xf0 && b <= 0xf4 ? 4 : 0;
+    if (b < 0x80) {
+      i++;
+      continue;
+    }
+    const n = b >= 0xc2 && b <= 0xdf ? 2 : b >= 0xe0 && b <= 0xef ? 3 : b >= 0xf0 && b <= 0xf4 ? 4 : 0;
     let ok = n > 0 && i + n <= buf.length;
     for (let k = 1; ok && k < n; k++) ok = (buf[i + k]! & 0xc0) === 0x80;
     // Overlong forms, UTF-16 surrogates and code points past U+10FFFF aren't UTF-8 either.
     if (ok && n === 3) ok = !(b === 0xe0 && buf[i + 1]! < 0xa0) && !(b === 0xed && buf[i + 1]! >= 0xa0);
     if (ok && n === 4) ok = !(b === 0xf0 && buf[i + 1]! < 0x90) && !(b === 0xf4 && buf[i + 1]! >= 0x90);
     if (ok) {
-      out += buf.toString('utf8', i, i + n);
       i += n;
-    } else {
-      out += String.fromCharCode(0xdc00 + b);
-      i++;
+      continue;
     }
+    if (run < i) parts.push(buf.toString('utf8', run, i));
+    parts.push(String.fromCharCode(0xdc00 + b));
+    i++;
+    run = i;
   }
-  return out;
+  if (run < buf.length) parts.push(buf.toString('utf8', run, buf.length));
+  return parts.join('');
 }
 
 /** Lone surrogates from decodeLossless, back to the bytes they stand for: a path as git and the file system know it. */
@@ -903,6 +911,8 @@ export interface SnapshotOptions {
    * yet) is an error, not a deletion, even when an earlier snapshot in between didn't have it.
    */
   baseline?: string;
+  /** Ignored files to record as well, as the default protected ones are: those the session's own rules protect. */
+  alsoRead?: (p: string) => boolean;
 }
 
 /** What the agent hooks pass for the session start and Stop snapshots. */
@@ -1077,7 +1087,7 @@ export function snapshotWorktree(root: string, opts: SnapshotOptions = {}): stri
     if (opts.session) {
       // Every ignored file, not ignored folders as one entry: .claude/ may be ignored as a whole.
       const ignored = gitPaths(root, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--', '.', ...NOT_SEARCHED], { ...at, env: { GIT_LITERAL_PATHSPECS: '0' } }).split('\0');
-      const read = ignored.filter((p) => p && readEvenIfIgnored(p));
+      const read = ignored.filter((p) => p && (readEvenIfIgnored(p) || opts.alsoRead?.(p)));
       if (read.length) git(root, ['add', '--force', '--ignore-errors', '--pathspec-from-file=-', '--pathspec-file-nul'], { ...at, input: nulPaths(read, false), allowFail: true });
     }
     if (opts.baseline) {
@@ -1112,8 +1122,14 @@ export function withoutSparse(root: string, tree: string): string {
   if (!s.sparseCheckout) return tree;
   const tracked = listIndex(root, {});
   if (!tracked) throw new GitError("can't read the repository's index");
+  // The repository's index is the agent's to edit: a test it deletes and marks skip-worktree would
+  // pass for one the checkout keeps away. So a file goalposts' own index held as there at its last
+  // snapshot is kept, whatever the repository's index says now. A file outside the checkout's
+  // patterns was never there, or was held as kept away (a snapshot outside a session).
+  const cache = path.join(s.dir, 'index');
+  const seen = new Set((existsSync(cache) ? (listIndex(root, { store: 'own', index: cache }) ?? []) : []).filter((e) => e.tag.toUpperCase() !== 'S').map((e) => e.path));
   const folders = new Map<string, 'dir' | 'link' | null>();
-  const gone = new Set(tracked.filter((e) => e.stage === '0' && e.tag.toUpperCase() === 'S' && !onDisk(root, e.path, folders)).map((e) => e.path));
+  const gone = new Set(tracked.filter((e) => e.stage === '0' && e.tag.toUpperCase() === 'S' && !seen.has(e.path) && !onDisk(root, e.path, folders)).map((e) => e.path));
   if (!gone.size) return tree;
   // ls-tree's lines are what --index-info reads, each path as its own bytes.
   const kept = gitPaths(root, ['ls-tree', '-r', '-z', '--full-tree', tree], { store: storeFor(root, tree) })
@@ -1241,7 +1257,7 @@ export function diffBlobs(root: string, a: string, b: string): string {
 export function blobId(root: string, tree: string, filePath: string): string | null {
   const id = treeId(root, tree);
   if (!id) return null;
-  if (isLossy(filePath)) return treeEntry(root, id, filePath, storeFor(root, id)).entry?.blob ?? null;
+  if (notArgument(filePath)) return treeEntry(root, id, filePath, storeFor(root, id)).entry?.blob ?? null;
   const out = git(root, ['rev-parse', '--verify', '--quiet', `${id}:${filePath}`], { store: storeFor(root, id), allowFail: true }).trim();
   return out || null;
 }
@@ -1261,22 +1277,52 @@ type TreeEntry = NonNullable<ReturnType<typeof parseLong>>;
  * decodeLossless): it is found folder by folder in the tree's own listing instead.
  */
 function treeEntry(root: string, id: string, filePath: string, store: Store): { status: number | null; stderr: string; entry: TreeEntry | null } {
-  if (!isLossy(filePath)) {
+  if (!notArgument(filePath)) {
     const r = runPaths(root, ['ls-tree', '-l', '-z', '--full-tree', id, '--', filePath], { store });
     return { ...r, entry: r.status === 0 ? parseLong(r.stdout.split('\0')[0] ?? '', filePath) : null };
   }
   const parts = filePath.split('/');
   let at = id;
   for (let i = 0; i < parts.length; i++) {
-    const r = runPaths(root, ['ls-tree', '-l', '-z', at], { store });
+    const r = listFolder(root, store, at);
     if (r.status !== 0) return { ...r, entry: null };
-    const e = r.stdout.split('\0').map((l) => parseLong(l)).find((x) => x?.path === parts[i]) ?? null;
+    const e = r.entries.find((x) => x.path === parts[i]);
     if (!e) return { ...r, entry: null };
+    // Sized later, by sizeOf, for this entry alone.
     if (i === parts.length - 1) return { ...r, entry: { ...e, path: filePath } };
     if (e.type !== 'tree') return { ...r, entry: null };
     at = e.blob;
   }
   return { status: 0, stderr: '', entry: null };
+}
+
+/** The longest path given to git as an argument: a command line has room for 32,767 characters on Windows. */
+const MAX_ARG_PATH = 16_000;
+
+/**
+ * A path git can't be given as an argument: one that isn't UTF-8, since an argument goes out as
+ * UTF-8 (see decodeLossless), or one longer than a command line holds. It is found folder by folder.
+ */
+const notArgument = (p: string) => isLossy(p) || p.length > MAX_ARG_PATH;
+
+/**
+ * A folder's entries by its tree id, unsized: a tree never changes, and a lookup folder by folder
+ * lists the same folders again for each file near another (a tool's configs, both ends of a change).
+ */
+const folderListings = new Map<string, TreeEntry[]>();
+function listFolder(root: string, store: Store, tree: string): { status: number | null; stderr: string; entries: TreeEntry[] } {
+  const key = `${root}\0${store}\0${tree}`;
+  const known = folderListings.get(key);
+  if (known) return { status: 0, stderr: '', entries: known };
+  const r = runPaths(root, ['ls-tree', '-z', tree], { store });
+  if (r.status !== 0) return { status: r.status, stderr: r.stderr, entries: [] };
+  const entries = r.stdout.split('\0').flatMap((l): TreeEntry[] => {
+    const m = /^(\d+) (\w+) ([0-9a-f]+)\t(.*)$/s.exec(l);
+    return m ? [{ mode: m[1]!, type: m[2]!, blob: m[3]!, size: null, path: m[4]! }] : [];
+  });
+  if (folderListings.size >= 1024) folderListings.clear();
+  folderListings.set(key, entries);
+  return { status: 0, stderr: '', entries };
 }
 
 /**
@@ -1387,7 +1433,7 @@ export function filesIn(root: string, tree: string, dir: string): string[] {
   const id = treeId(root, tree);
   if (!id) return [];
   const store = storeFor(root, id);
-  if (dir && isLossy(dir)) {
+  if (dir && notArgument(dir)) {
     // Named by its own listing, as treeEntry finds it.
     const folder = treeEntry(root, id, dir, store).entry;
     if (folder?.type !== 'tree') return [];
@@ -1458,12 +1504,26 @@ export function pinPaths(root: string, tree: string, paths: string[]): string {
   const id = treeId(root, tree);
   if (!id) throw new GitError(`can't read ${tree}`);
   const store = storeFor(root, id);
-  const r = runPaths(root, ['ls-tree', '-l', '-z', '--full-tree', id, '--', ...paths], { store });
-  if (r.status !== 0) throw new GitError(`can't read ${shortId(id)}: ${r.stderr.trim() || `git exited with ${r.status}`}`);
+  const failed = (r: { status: number | null; stderr: string }) => new GitError(`can't read ${shortId(id)}: ${r.stderr.trim() || `git exited with ${r.status}`}`);
+  // Named to git where it can take them, else found folder by folder (see notArgument).
+  const named = paths.filter((p) => !notArgument(p));
+  const found: TreeEntry[] = [];
+  if (named.length) {
+    const r = runPaths(root, ['ls-tree', '-l', '-z', '--full-tree', id, '--', ...named], { store });
+    if (r.status !== 0) throw failed(r);
+    for (const line of r.stdout.split('\0')) {
+      const e = parseLong(line);
+      if (e) found.push(e);
+    }
+  }
+  for (const p of paths.filter(notArgument)) {
+    const r = treeEntry(root, id, p, store);
+    if (r.status !== 0) throw failed(r);
+    if (r.entry) found.push(r.entry);
+  }
   const entries: { mode: string; id: string; path: string }[] = [];
-  for (const line of r.stdout.split('\0')) {
-    const e = parseLong(line);
-    if (!e || e.type !== 'blob' || !paths.includes(e.path)) continue;
+  for (const e of found) {
+    if (e.type !== 'blob' || !paths.includes(e.path)) continue;
     // Only what readPolicyBlob would read: a link, or a blob too large to be text, reads as no
     // file there, as it does when left out, so it is neither read nor copied.
     if (isLinkMode(e.mode)) continue;

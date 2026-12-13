@@ -1,6 +1,6 @@
-import { GitError, headCommit, mergeBase, mergeBases, mergeOnto, mergeTree, resolveCommit, resolveTree, SESSION_SNAPSHOT, shortId, snapshotWorktree, stagedTree } from './git.js';
+import { GitError, headCommit, mergeBase, mergeBases, mergeOnto, mergeTree, resolveCommit, resolveTree, shortId, snapshotWorktree, stagedTree } from './git.js';
 import { buildChangeSet } from './changeset.js';
-import { pinPolicy } from './hooks/session.js';
+import { pinPolicy, sessionSnapshot } from './hooks/session.js';
 import { latestSession, loadSession, type Session } from './store.js';
 import type { ChangeSet } from './types.js';
 
@@ -31,7 +31,7 @@ export function resolveSelection(root: string, sel: Selection): Resolved {
     // the session's next hook pins with the rest (pinLater).
     const session = found.policyTree ? found : { ...found, policyTree: pinPolicy(root, resolveTree(root, 'HEAD')) };
     const notes = found.policyTree ? [] : ['this session started under an older goalposts, which kept no copy of its rules, so they are read from the last commit. Rules committed during the session count.'];
-    const head = snapshotWorktree(root, { ...SESSION_SNAPSHOT, baseline: session.baseTree });
+    const head = sessionSnapshot(root, session.policyTree, session.baseTree);
     return {
       mode: 'session',
       session,

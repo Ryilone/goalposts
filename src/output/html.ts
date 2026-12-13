@@ -17,10 +17,10 @@ const MAX_HUNK_LINES = 80;
 /**
  * A file's id in the page: readable, and unique by a hash of the path, since a-b.ts and a/b.ts read
  * the same once cleaned. Hashed as JSON, which keeps a byte that isn't UTF-8 (a lone surrogate) apart
- * from U+FFFD.
+ * from U+FFFD. The whole hash: the agent names the files, and a few hex digits can be made to match.
  */
 function anchor(file: string): string {
-  const hash = createHash('sha1').update(JSON.stringify(file)).digest('hex').slice(0, 8);
+  const hash = createHash('sha1').update(JSON.stringify(file)).digest('hex');
   return `f-${file.replace(/[^A-Za-z0-9]+/g, '-').replace(/^-|-$/g, '')}-${hash}`;
 }
 

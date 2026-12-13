@@ -3,7 +3,7 @@ import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, re
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseJsonText } from './rules/types.js';
-import { CONFIG_FILE, foldCase } from './config.js';
+import { CONFIG_FILE, foldLetters } from './config.js';
 import { foldsCase, hooksFolder } from './git.js';
 import { isWithin, privateStateHome, stateHome, writeInside } from './store.js';
 import { VERSION } from './version.js';
@@ -492,14 +492,16 @@ function sameFolder(root: string, a: string, b: string): boolean {
       const st = statSync(p);
       return st.isDirectory() ? `${st.dev}:${st.ino}` : 'other';
     } catch (e) {
-      return (e as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'other';
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return 'other';
+      // A link to nothing is there, and no folder git can use.
+      return lstatSync(p, { throwIfNoEntry: false }) ? 'other' : 'missing';
     }
   };
   const [ia, ib] = [id(a), id(b)];
   if (ia === 'other' || ib === 'other') return false;
   if (ia !== 'missing' || ib !== 'missing') return ia === ib;
   const [ra, rb] = [path.resolve(a), path.resolve(b)];
-  return ra === rb || (foldsCase(root) && foldCase(ra) === foldCase(rb));
+  return ra === rb || (foldsCase(root) && foldLetters(ra) === foldLetters(rb));
 }
 
 function installGitHook(root: string, cmd: string, husky: boolean, steps: InitStep[]) {

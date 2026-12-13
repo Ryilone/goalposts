@@ -1,6 +1,6 @@
 import { parse as parseJsonc, parseTree, type Node as JsonNode, type ParseError } from 'jsonc-parser';
 import { parse as parseTomlText } from 'smol-toml';
-import { CONFIG_FILE, CONFIG_UNREADABLE, DEFAULT_IGNORE, DEFAULT_PROTECTED, DEFAULT_TEST_GLOBS, defaultConfig, foldCase, isLefthookConfig, parseConfig, SHARED_ACCEPT_FILE } from '../config.js';
+import { CONFIG_FILE, CONFIG_UNREADABLE, DEFAULT_IGNORE, DEFAULT_PROTECTED, DEFAULT_TEST_GLOBS, defaultConfig, foldAscii, foldCase, isLefthookConfig, parseConfig, SHARED_ACCEPT_FILE } from '../config.js';
 import { CHECK_WORDS, clip, type Draft, nowLink, parseJsonText, parseYaml, renameViews, type RuleContext, type RuleGroup, stripBom } from './types.js';
 import { createHash } from 'node:crypto';
 import { blobId, filesIn, foldsCase } from '../git.js';
@@ -393,6 +393,15 @@ function isCodexFile(folded: string, name: string): boolean {
 export const LEFTHOOK_MAIN = ['yml', 'yaml', 'json', 'jsonc', 'toml'].flatMap((ext) => ['lefthook', '.lefthook', '.config/lefthook'].map((name) => `${name}.${ext}`));
 
 /**
+ * Where a path comes in the order lefthook looks for its main config, or -1 when lefthook doesn't
+ * read it as one: as spelled, or in another case of its ASCII letters where the file system folds
+ * case. Nothing else: on Linux LEFTHOOK.yml is no config of lefthook's, and nowhere is ｌefthook.yml.
+ */
+export function lefthookRank(folds: boolean): (p: string) => number {
+  return (p) => LEFTHOOK_MAIN.indexOf(folds ? foldAscii(p) : p);
+}
+
+/**
  * The main lefthook configs in a tree, in the order lefthook looks for them, in any letter case
  * (macOS and Windows open .Config/Lefthook.toml for .config/lefthook.toml), the folder included.
  */
@@ -402,7 +411,7 @@ export const LEFTHOOK_MAIN = ['yml', 'yaml', 'json', 'jsonc', 'toml'].flatMap((e
  */
 function mainsAfter(ctx: RuleContext, was: string[]): [string, string][] {
   const { root, baseTree, headTree } = ctx.cs;
-  const rank = (p: string) => LEFTHOOK_MAIN.indexOf(foldCase(p));
+  const rank = lefthookRank(foldsCase(root));
   if (headTree) return lefthookMains(root, headTree).map((p) => [p, blobId(root, headTree, p) ?? '']);
   // On disk now, with every edit made since the start, and only one file of it checked here.
   if (ctx.cs.lefthookNow) return ctx.cs.lefthookNow;
@@ -416,9 +425,10 @@ function mainsAfter(ctx: RuleContext, was: string[]): [string, string][] {
 }
 
 function lefthookMains(root: string, tree: string): string[] {
+  const folds = foldsCase(root);
   const top = filesIn(root, tree, '');
-  const all = [...top, ...top.filter((p) => foldCase(p) === '.config').flatMap((d) => filesIn(root, tree, d))];
-  const rank = (p: string) => LEFTHOOK_MAIN.indexOf(foldCase(p));
+  const all = [...top, ...top.filter((p) => (folds ? foldAscii(p) : p) === '.config').flatMap((d) => filesIn(root, tree, d))];
+  const rank = lefthookRank(folds);
   return all.filter((p) => rank(p) >= 0).sort((a, b) => rank(a) - rank(b));
 }
 
@@ -556,8 +566,7 @@ export const guardRules: RuleGroup = {
     // so it is compared as one file (the second-config check below sees whether one is left).
     // By a name lefthook finds it by: as spelled, or in any case where the file system folds it. On
     // one that doesn't, LEFTHOOK.yml is no config lefthook reads.
-    const folds = foldsCase(ctx.cs.root);
-    const isMain = (q: string) => LEFTHOOK_MAIN.includes(folds ? foldCase(q) : q);
+    const isMain = (q: string) => lefthookRank(foldsCase(ctx.cs.root))(q) >= 0;
     const whole = (change: FileChange) => change.oldPath !== undefined && isMain(change.oldPath) && isMain(change.path);
     // A move to another format is one main config deleted and another added, too big a change for
     // git to pair: one of each is the same move.
@@ -624,7 +633,7 @@ export const guardRules: RuleGroup = {
       } else if (isLefthookConfig(p)) {
         checkHookManager(f, out);
         checkLefthook(f, out);
-        if (LEFTHOOK_MAIN.includes(folded)) mainsChanged = true;
+        if (isMain(p)) mainsChanged = true;
       } else if (folded.startsWith('.husky/') || folded === '.pre-commit-config.yaml') {
         checkHookManager(f, out);
       }
@@ -639,7 +648,9 @@ export const guardRules: RuleGroup = {
         const [read, ...unread] = now;
         const all = `${now.slice(0, -1).join(', ')} and ${now[now.length - 1]} are ${now.length === 2 ? 'both' : 'all'}`;
         // Bound to what each of them holds: an accept of two configs side by side covers those two, not later versions.
-        out.push({ rule: 'config/guard-tampered', file: read!, line: 1, message: `${all} lefthook configs now. Lefthook reads only ${read}, so the git hooks in ${unread.length === 1 ? 'the other' : 'the others'} stop running.`, hint: 'Keep one main lefthook config, and change that one.', key: `lefthook-second:${nowAt.map(([q, blob]) => `${q}@${blob}`).join('|')}` });
+        // And to any main config the change deleted: the same two configs reached from another one are another change.
+        const deleted = gone.map((c) => `-${c.path}@${c.oldBlob ?? ''}`);
+        out.push({ rule: 'config/guard-tampered', file: read!, line: 1, message: `${all} lefthook configs now. Lefthook reads only ${read}, so the git hooks in ${unread.length === 1 ? 'the other' : 'the others'} stop running.`, hint: 'Keep one main lefthook config, and change that one.', key: `lefthook-second:${[...nowAt.map(([q, blob]) => `${q}@${blob}`), ...deleted].join('|')}` });
       }
     }
     return out;

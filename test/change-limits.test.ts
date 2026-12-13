@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { buildChangeSet, ChangeTooLargeError, singleFileChange } from '../src/changeset.js';
 import { callHook } from '../src/hooks/index.js';
 import { sessionStart, stop } from '../src/hooks/claude.js';
-import { diffRaw, git, pinPaths, readBlob, readPolicyBlob, resolveTree, stagedTree } from '../src/git.js';
+import { decodeLossless, diffRaw, encodeLossless, git, pinPaths, readBlob, readPolicyBlob, resolveTree, stagedTree } from '../src/git.js';
 import { runChecks } from '../src/engine.js';
 import { formatPretty } from '../src/output/text.js';
 import { formatSarif } from '../src/output/sarif.js';
@@ -157,6 +157,23 @@ describe('the limits, counted for every line and byte a change holds', () => {
     expect([long.additions, long.deletions]).toEqual([1, 1]);
     expect(Math.max(...spawned.argv.map((a) => a.join(' ').length))).toBeLessThan(32_000);
   });
+
+  it("reads the files next to one at such a path without naming it to git either", async () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const { blob, tree } = objects(r.root);
+    const PHPUNIT = '<?xml version="1.0"?>\n<phpunit>\n  <testsuites>\n    <testsuite name="Unit"><directory>tests/Unit</directory></testsuite>\n    <testsuite name="Feature"><directory>tests/Feature</directory></testsuite>\n  </testsuites>\n</phpunit>\n';
+    const dist = blob(PHPUNIT);
+    const deep = (files: [string, string, string][]) => Array.from({ length: 170 }).reduce<string>((inner, _, i) => tree([['040000', inner, `${String(i).padStart(3, '0')}${'f'.repeat(197)}`]]), tree(files));
+    // A new phpunit.xml beside the phpunit.xml.dist it hides, which the PHP rules read to compare.
+    const base = tree([['040000', deep([['100644', dist, 'phpunit.xml.dist']]), 'top']]);
+    const head = tree([['040000', deep([['100644', dist, 'phpunit.xml.dist'], ['100644', blob(PHPUNIT.replace(/\s*<testsuite name="Feature">.*<\/testsuite>/, '')), 'phpunit.xml']]), 'top']]);
+    spawned.argv.length = 0;
+    const { report } = await runChecks(build(r.root, base, head), {});
+    expect(report.findings.map((f) => f.rule)).toContain('config/test-config-weakened');
+    expect(Math.max(...spawned.argv.map((a) => a.join(' ').length))).toBeLessThan(32_000);
+    // Each of the 170 folders listed about once, not again for each file looked up in them.
+    expect(spawned.argv.filter((a) => a.includes('ls-tree')).length).toBeLessThan(400);
+  });
 });
 
 describe('one edited file, for the post-edit check', () => {
@@ -289,7 +306,12 @@ describe('a name that is not UTF-8', () => {
     const raw = Buffer.from([0x78, 0xff, 0x2e, 0x74, 0x65, 0x73, 0x74, 0x2e, 0x74, 0x73]); // x<FF>.test.ts
     const emoji = 'x\u{1F4A1}.test.ts';
     const side = (text: string) => tree([['100644', blob(text), raw], ['100644', blob(text), emoji]]);
-    const cs = buildChangeSet({ root: r.root, baseTree: side(TEST), headTree: side(SKIPPED), baseLabel: 'a', headLabel: 'b' });
+    const [before, after] = [side(TEST), side(SKIPPED)];
+    spawned.argv.length = 0;
+    const cs = buildChangeSet({ root: r.root, baseTree: before, headTree: after, baseLabel: 'a', headLabel: 'b' });
+    // The emoji named to git in a patch like any other name; the byte that isn't UTF-8 diffed by its blobs.
+    expect(spawned.argv.some((a) => a.includes('diff-tree') && a.includes(emoji))).toBe(true);
+    expect(spawned.argv.some((a) => a.includes('diff-tree') && a.some((x) => x.includes('\udcff') || x.includes('\uFFFD')))).toBe(false);
     const { report } = await runChecks(cs);
     const shown = formatPretty(report);
     expect(shown).toContain(emoji);
@@ -305,9 +327,10 @@ describe('a name that is not UTF-8', () => {
     const name = Buffer.concat([Buffer.from(`${r.root}${path.sep}x`), Buffer.from([0xff]), Buffer.from('.test.ts')]);
     try {
       writeFileSync(name, TEST);
-    } catch {
-      // macOS and Windows take only names that are UTF-8.
-      ctx.skip();
+    } catch (e) {
+      // macOS and Windows take only names that are UTF-8; anything else is a failure.
+      if ((e as NodeJS.ErrnoException).code === 'EILSEQ' || process.platform === 'win32') ctx.skip();
+      throw e;
     }
     git(r.root, ['add', '--force', '.']);
     r.commit('tracked though ignored');
@@ -339,3 +362,49 @@ describe('a name that is not UTF-8', () => {
     expect(added).toEqual(new Map([['x\udcff.ts', one], ['x\uFFFD.ts', two]]));
   });
 });
+
+describe('rules pinned from a folder whose name is not UTF-8', () => {
+  it('are copied like any other', () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const { blob, tree } = objects(r.root);
+    const hooks = '{ "version": 1, "hooks": {} }\n';
+    const folder = Buffer.from([0x70, 0x6b, 0x67, 0xff]); // pkg<FF>
+    const t = tree([['040000', tree([['040000', tree([['100644', blob(hooks), 'hooks.json']]), '.cursor']]), folder]]);
+    const name = 'pkg\udcff/.cursor/hooks.json';
+    const pinned = pinPaths(r.root, t, [name]);
+    expect(readPolicyBlob(r.root, pinned, name)).toBe(hooks);
+  });
+});
+
+describe('an edit to a file the host names with U+FFFD', () => {
+  it('is left to the stop check, which finds the file by its bytes', async () => {
+    const name = 'x\uFFFD.test.ts';
+    const r = repo({ [name]: TEST });
+    const input = (extra: object = {}) => JSON.stringify({ session_id: 'fffd', cwd: r.root, ...extra });
+    await sessionStart(input({ source: 'startup' }));
+    r.write({ [name]: SKIPPED });
+    expect((await callHook('claude-post-edit', input({ tool_name: 'Write', tool_input: { file_path: path.join(r.root, name) } }))).out).toBe('');
+    expect(JSON.parse(await stop(input())).decision).toBe('block');
+  });
+});
+
+describe('names read from git byte for byte', () => {
+  it('keep a byte order mark that begins a name', () => {
+    const name = '\uFEFFpkg/.codex/rules/r.rules';
+    expect(decodeLossless(Buffer.from(name))).toBe(name);
+    expect(decodeLossless(Buffer.concat([Buffer.from(name), Buffer.from([0, 0xff])]))).toBe(`${name}\u0000\udcff`);
+  });
+
+  it('come back as the same bytes, whatever the bytes', () => {
+    // Every byte, alone and in sequences that are UTF-8 or nearly: lead bytes cut short, overlong
+    // forms, surrogates, and code points past U+10FFFF, among valid text.
+    const pieces = [Buffer.from('plain/é/😀/'), Buffer.from([0xc0, 0xaf, 0xe0, 0x80, 0xaf, 0xed, 0xa0, 0x80, 0xf4, 0x90, 0x80, 0x80, 0xe2, 0x82, 0xf0, 0x9f, 0x98]), Buffer.from(Array.from({ length: 256 }, (_, i) => i))];
+    for (let seed = 1; seed <= 200; seed++) {
+      let x = seed;
+      const next = () => (x = (x * 1103515245 + 12345) % 2 ** 31);
+      const bytes = Buffer.concat(Array.from({ length: 6 }, () => pieces[next() % pieces.length]!.subarray(next() % 4)));
+      expect(encodeLossless(decodeLossless(bytes)).equals(bytes), bytes.toString('hex')).toBe(true);
+    }
+  });
+});
+

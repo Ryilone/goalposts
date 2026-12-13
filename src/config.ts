@@ -47,6 +47,20 @@ export function foldCase(p: string): string {
   return p.normalize('NFKC').toLowerCase();
 }
 
+/**
+ * A path in another letter case, as a file system that ignores case takes it (macOS, Windows), and
+ * no more: foldCase also takes look-alikes (a fullwidth ＿ or ｌ, by NFKC) for the letter, which no
+ * file system does. For names that have to be one exact file or folder, not for guarding.
+ */
+export function foldLetters(p: string): string {
+  return p.normalize('NFC').toLowerCase();
+}
+
+/** A name made of ASCII letters (lefthook's) in another case: A-Z as a-z and nothing else, which every file system that ignores case does too. */
+export function foldAscii(p: string): string {
+  return p.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
 /** Every file lefthook reads its config from, at the root or in .config/, its local overrides included. */
 const LEFTHOOK_GLOBS = ['?(.)lefthook?(-local).@(yml|yaml|toml|json|jsonc)', '.config/lefthook?(-local).@(yml|yaml|toml|json|jsonc)'];
 

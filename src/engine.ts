@@ -129,7 +129,9 @@ export async function runChecks(cs: ChangeSet, opts: CheckOptions = {}): Promise
   const scope = [...(opts.task?.scope ?? []), ...(opts.scope ?? [])];
   const m = new Matchers(cfg, scope);
   // A file moved into an ignored folder still counts: what matters is that it left where it was.
-  const files = cs.files.filter((f) => !m.isIgnored(f.path) || (f.oldPath !== undefined && !m.isIgnored(f.oldPath)));
+  // And a protected file counts wherever it is (an agent's rules under build/), for every rule and in the report.
+  const checked = (p: string) => !m.isIgnored(p) || m.isProtected(p);
+  const files = cs.files.filter((f) => checked(f.path) || (f.oldPath !== undefined && checked(f.oldPath)));
   const ruleDefaults = new Map(ALL_RULES.map((r) => [r.id, r.severity]));
   const ctx: RuleContext = { cs, cfg, m, files, online: opts.online ?? cfg.online, ruleDefaults };
 

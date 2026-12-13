@@ -29,6 +29,49 @@ describe('a lefthook config renamed to another letter case', () => {
   });
 
   it('is the same config where it folds case', async () => {
-    expect((await guard(true)).filter((m) => m.startsWith('Deleted'))).toEqual([]);
+    fs.folds = true;
+    const r = repo({ 'a.ts': 'a\n' });
+    const { blob, tree } = objects(r.root);
+    const config = blob(LEFTHOOK);
+    const cs = buildChangeSet({ root: r.root, baseTree: tree([['100644', config, 'lefthook.yml']]), headTree: tree([['100644', config, 'LEFTHOOK.yml']]), baseLabel: 'a', headLabel: 'b' });
+    expect(cs.files.map((f) => [f.status, f.oldPath, f.path])).toEqual([['renamed', 'lefthook.yml', 'LEFTHOOK.yml']]);
+    // Only that a protected file was touched: no deletion, and no guard that failed (which would say so in a finding too).
+    expect((await runChecks(cs)).report.findings.map((f) => f.rule)).toEqual(['scope/protected-file']);
+  });
+
+  it('is deleted when renamed to a look-alike no file system takes for it', async () => {
+    fs.folds = true;
+    const r = repo({ 'a.ts': 'a\n' });
+    const { blob, tree } = objects(r.root);
+    const config = blob(LEFTHOOK);
+    // A fullwidth l: NFKC makes it an l, the file system doesn't.
+    const cs = buildChangeSet({ root: r.root, baseTree: tree([['100644', config, 'lefthook.yml']]), headTree: tree([['100644', config, '\uff4cefthook.yml']]), baseLabel: 'a', headLabel: 'b' });
+    expect((await runChecks(cs)).report.findings.map((f) => f.message)).toContain('Deleted git hook config lefthook.yml, which ran: npm test.');
+  });
+});
+
+describe('lefthook configs side by side', () => {
+  const second = async (folds: boolean, base: [string, string][], head: [string, string][]) => {
+    fs.folds = folds;
+    const r = repo({ 'a.ts': 'a\n' });
+    const { blob, tree } = objects(r.root);
+    const t = (files: [string, string][]) => tree(files.map(([name, text]) => ['100644', blob(text), name]));
+    const { report } = await runChecks(buildChangeSet({ root: r.root, baseTree: t(base), headTree: t(head), baseLabel: 'a', headLabel: 'b' }));
+    return report.findings.filter((f) => /lefthook configs now/.test(f.message));
+  };
+
+  it('are only those lefthook reads: on a file system that keeps case, LEFTHOOK.yml is none', async () => {
+    expect(await second(false, [['LEFTHOOK.yml', LEFTHOOK]], [['LEFTHOOK.yml', LEFTHOOK], ['lefthook.toml', '[pre-commit]\n']])).toEqual([]);
+    expect(await second(true, [['LEFTHOOK.yml', LEFTHOOK]], [['LEFTHOOK.yml', LEFTHOOK], ['lefthook.toml', '[pre-commit]\n']])).toHaveLength(1);
+  });
+
+  it('are bound to the config the change deleted as well as to those left', async () => {
+    const yaml: [string, string] = ['lefthook.yaml', 'pre-push:\n  commands:\n    lint:\n      run: npm run lint\n'];
+    const head: [string, string][] = [['lefthook.toml', '[pre-commit]\n'], yaml];
+    const [a] = await second(false, [['lefthook.yml', LEFTHOOK], yaml], head);
+    const [b] = await second(false, [['lefthook.yml', LEFTHOOK.replace('npm test', 'npm run test:all')], yaml], head);
+    expect(a?.digest).toBeDefined();
+    expect(b?.digest).toBeDefined();
+    expect(a!.digest).not.toBe(b!.digest);
   });
 });
