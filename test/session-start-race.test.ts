@@ -40,7 +40,7 @@ const claude = await import('../src/hooks/claude.js');
 const cursor = await import('../src/hooks/cursor.js');
 const codex = await import('../src/hooks/codex.js');
 const { git, resolveTree } = await import('../src/git.js');
-const { addAccepted, loadSession } = await import('../src/store.js');
+const { addAccepted, loadSession, updateSession } = await import('../src/store.js');
 const { resolveSelection } = await import('../src/selection.js');
 const { runChecks } = await import('../src/engine.js');
 const { outsideTemp, PROJECT_IN_TEMP, repo } = await import('./helpers.js');
@@ -143,20 +143,25 @@ describe('hooks of one session that run at once', () => {
     expect(said.join('')).toContain('already at work while this session was starting');
   });
 
-  it('keep the later of two restarts, whichever writes its record first', async () => {
+  it.each([0, 5])('keep the later of two restarts begun %i ms apart, whichever writes first', async (apart) => {
     const r = repo({ 'a.test.ts': TEST });
     const input = (extra: object = {}) => JSON.stringify({ session_id: 'rs1', cwd: r.root, ...extra });
     await claude.sessionStart(input({ source: 'startup' }));
     let later: ReturnType<typeof loadSession> = null;
-    // A second /clear runs whole while the first is still getting ready.
-    race.before = () => {
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
-      void claude.sessionStart(input({ source: 'clear' }));
-      later = loadSession(r.root, 'rs1');
-    };
-    await claude.sessionStart(input({ source: 'clear' }));
-    expect(later).not.toBeNull();
-    expect(loadSession(r.root, 'rs1')!.generation).toBe(later!.generation);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      // A second /clear runs whole while the first is still getting ready.
+      race.before = () => {
+        vi.setSystemTime(Date.now() + apart);
+        void claude.sessionStart(input({ source: 'clear' }));
+        later = loadSession(r.root, 'rs1');
+      };
+      await claude.sessionStart(input({ source: 'clear' }));
+      expect(later).not.toBeNull();
+      expect(loadSession(r.root, 'rs1')!.generation).toBe(later!.generation);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('send the agent back once for one change, when two stops check it at once', async () => {
@@ -172,6 +177,34 @@ describe('hooks of one session that run at once', () => {
     const outs = [first, await second!].map((o) => (o ? (JSON.parse(o) as { decision?: string }) : {}));
     expect(outs.filter((o) => o.decision === 'block')).toHaveLength(1);
     expect(loadSession(r.root, 'two1')!.blocks).toBe(1);
+  });
+
+  it('start a fresh count after a stop sees the original working tree again', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    const input = JSON.stringify({ session_id: 'reset', cwd: r.root });
+    await claude.sessionStart(input);
+    r.write({ 'a.test.ts': SKIPPED });
+    expect(JSON.parse(await claude.stop(input)).decision).toBe('block');
+    r.write({ 'a.test.ts': TEST });
+    expect(await claude.stop(input)).toBe('');
+    expect(loadSession(r.root, 'reset')?.blocks).toBe(0);
+    expect(loadSession(r.root, 'reset')?.lastBlockedTree).toBeUndefined();
+    r.write({ 'a.test.ts': SKIPPED });
+    const again = JSON.parse(await claude.stop(input));
+    expect(again.decision).toBe('block');
+    expect(again.reason).toContain('check 1 of 3');
+  });
+
+  it('leave a concurrent block in place when the clean stop finishes last', async () => {
+    const r = repo({ 'a.test.ts': TEST });
+    const input = JSON.stringify({ session_id: 'overlap', cwd: r.root });
+    await claude.sessionStart(input);
+    // Another stop publishes its decision after the clean stop has read the record.
+    race.during = () => {
+      updateSession(r.root, 'overlap', (now) => now && { ...now, blocks: 1, lastBlockedTree: 'another-tree' });
+    };
+    expect(await claude.stop(input)).toBe('');
+    expect(loadSession(r.root, 'overlap')).toMatchObject({ blocks: 1, lastBlockedTree: 'another-tree' });
   });
 
   it('match findings against the accepts the user is told about, not one made during the check', async () => {

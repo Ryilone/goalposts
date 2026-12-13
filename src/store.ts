@@ -472,6 +472,8 @@ export interface Session {
    * from the earlier one must not write its counts into it. Missing in older records.
    */
   generation?: string;
+  /** A reading of this machine's monotonic clock to order restarts within one millisecond. */
+  startTick?: number;
   /** Notes for the user at the next stop, about how the session is checked. */
   pending?: string[];
   /**
@@ -631,12 +633,9 @@ function sessionRootFile(agent: string, id: string, hostDir: string): string {
 }
 
 export function recordSessionRoot(agent: string, id: string, hostDir: string, root: string): void {
-  try {
-    writeJson(sessionRootFile(agent, id, hostDir), { root, real: canonicalPath(root) });
-  } catch (e) {
-    // From inside a sandbox: the hooks run outside it, so this is a manual run, which has no record to keep.
-    if (!isReadOnlyError(e)) throw e;
-  }
+  // This record is part of starting a session. If it can't be saved, the next hook would have
+  // to guess which repository to check, so the start must report the error.
+  writeJson(sessionRootFile(agent, id, hostDir), { root, real: canonicalPath(root) });
 }
 
 /** The repository a session started in, and the real path it had then. */

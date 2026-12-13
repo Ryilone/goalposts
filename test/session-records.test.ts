@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { readdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -88,6 +88,22 @@ describe('session records', () => {
       vi.unstubAllEnvs();
     }
     expect(loadSession(r.root, 'old4')!.policyTree).toBeDefined();
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('reports when only the folder for recording session roots is read-only', async () => {
+    const r = repo({ 'a.ts': '1\n' });
+    const dir = path.join(privateStateHome(), 'session-roots');
+    mkdirSync(dir, { recursive: true });
+    chmodSync(dir, 0o500);
+    try {
+      const input = JSON.stringify({ session_id: 'readonly', cwd: r.root, source: 'startup' });
+      const result = await callHook('claude-session-start', input);
+      expect(result.err).toContain('session-roots');
+      expect(result.out).toBe('');
+      expect(loadSession(r.root, 'readonly')).toBeNull();
+    } finally {
+      chmodSync(dir, 0o700);
+    }
   });
 
   it("says when a session's start never finished its snapshot, once it can't still be running", async () => {

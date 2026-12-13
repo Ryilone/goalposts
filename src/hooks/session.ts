@@ -193,10 +193,11 @@ export function startSession(ref: SessionRef, opts: { restart?: boolean; fresh?:
   // hook, so a commit the agent makes during a slow snapshot must become neither the commit the
   // session's rules are read from nor, through a record rebuilt from HEAD, where it starts.
   const startedAt = new Date().toISOString();
+  const startTick = Number(process.hrtime.bigint());
   const { commit, tree: head } = headState(ref.root);
   const token = randomBytes(8).toString('hex');
   // Without the files a sparse checkout keeps off the disk, which the snapshots leave out as well.
-  const record: Session = { id: ref.id, baseTree: withoutSparse(ref.root, head), policyTree: pinPolicy(ref.root, head, ref.hostDir), startedAt, agent: ref.agent, blocks: 0, acceptedSeen: loadAccepted(ref.root).map(acceptKey), starting: token, generation: token };
+  const record: Session = { id: ref.id, baseTree: withoutSparse(ref.root, head), policyTree: pinPolicy(ref.root, head, ref.hostDir), startedAt, startTick, agent: ref.agent, blocks: 0, acceptedSeen: loadAccepted(ref.root).map(acceptKey), starting: token, generation: token };
   const made = updateSession(ref.root, ref.id, (now) => {
     if (!now) return record;
     // Rebuilt from HEAD by another hook while this start got ready (Cursor doesn't wait for it):
@@ -205,6 +206,7 @@ export function startSession(ref: SessionRef, opts: { restart?: boolean; fresh?:
     // Another start of this session made it meanwhile: that one is the start. With restart, the
     // later of two restarts is, whichever got here first.
     if (!over) return now;
+    if (now.startedAt === startedAt && now.startTick !== undefined && now.startTick > startTick) return now;
     return now.startedAt > startedAt ? now : record;
   });
   if (made?.starting !== token) return SESSION_NOTE;
@@ -331,8 +333,9 @@ export async function checkStop(ref: SessionRef, mode: string): Promise<StopResu
   const local = loadAccepted(root);
   const accepts = newAccepts(root, session, local);
   if (accepts) notes.push(accepts);
-  /** Ends the check: with block, sends the agent back if the record, as it is now, still allows it. */
-  const done = (block?: { text: (attempt: number) => string; max: number; tree: string }): StopResult => {
+  /** Only a clean check starts the count over. A repeated finding can go to the user without a block. */
+  const done = (result: 'clean' | 'reported' | { text: (attempt: number) => string; max: number; tree: string }): StopResult => {
+    const block = typeof result === 'object' ? result : undefined;
     let attempt = 0;
     // Into the record as it is now: a start may have swapped its snapshot in since it was read, and
     // a later start (/clear) made a record of its own, which this check's counts don't belong in.
@@ -349,7 +352,7 @@ export async function checkStop(ref: SessionRef, mode: string): Promise<StopResu
           next.blocks = attempt;
           next.lastBlockedTree = block.tree;
         }
-      } else if (session.blocks === 0 && counted === read.blocks && now.lastBlockedTree === read.lastBlockedTree) {
+      } else if (result === 'clean' && counted === read.blocks && now.lastBlockedTree === read.lastBlockedTree) {
         // Clean: the count starts over, unless another stop has counted since this one read it.
         next.blocks = 0;
         delete next.lastBlockedTree;
@@ -367,9 +370,9 @@ export async function checkStop(ref: SessionRef, mode: string): Promise<StopResu
 
   // Taken like the start of the session, so ignored configs and sparse entries count alike at both ends.
   const head = sessionSnapshot(root, session.policyTree, session.baseTree);
-  if (head === session.baseTree) return done();
+  if (head === session.baseTree) return done('clean');
   const cs = buildChangeSet({ root, baseTree: session.baseTree, headTree: head, policyTree: session.policyTree, baseLabel: `session start (${session.startedAt.slice(0, 16).replace('T', ' ')})`, headLabel: 'working tree' });
-  if (!cs.files.length) return done();
+  if (!cs.files.length) return done('clean');
   const { report, config } = await runChecks(cs, { task: loadTask(root), accepted: loadAccepted(root, cs.readPolicy, local) });
   saveLastReport(root, report);
   const blockers = blocking(report, config);
@@ -388,17 +391,15 @@ export async function checkStop(ref: SessionRef, mode: string): Promise<StopResu
   appendHistory(root, report, mode, { session: session.id, blocked: false });
   if (unchanged) {
     notes.push(`goalposts: the agent was sent back about ${blockers.length === 1 ? 'a weakened check' : `${blockers.length} weakened checks`} and left ${blockers.length === 1 ? 'it' : 'them'} as ${blockers.length === 1 ? 'it was' : 'they were'}; its last message should say why. Run \`goalposts report --session\` to review, and \`goalposts accept <id>\` if the change is intended.`);
-    return done();
+    return done('reported');
   }
   if (blockers.length) {
     notes.push(`goalposts: ${blockers.length} weakened check${blockers.length === 1 ? '' : 's'} still in this session after ${session.blocks} attempt${session.blocks === 1 ? '' : 's'}. Run \`goalposts report --session\` to review.`);
-    return done();
+    return done('reported');
   }
-  session.blocks = 0;
-  session.lastBlockedTree = undefined;
   const warnings = report.counts.warning;
   if (warnings) notes.push(`goalposts: ${warnings} warning${warnings === 1 ? '' : 's'} in this session's changes. Run \`goalposts report --session\` to review.`);
-  return done();
+  return done('clean');
 }
 
 /**
