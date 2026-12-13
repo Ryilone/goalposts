@@ -254,6 +254,9 @@ export function readSource(text: string, syn: Syntax): Source {
     let paren = 0;
     let blocks: Block[] = [];
     let headFrom = -1;
+    // The first part of this statement still to check for annotations. A declaration or
+    // expression in any earlier part makes the whole statement more than annotations.
+    let annotationFrom = -1;
     let last = '';
     const finish = (end: number) => {
       if (start < 0) return;
@@ -284,8 +287,19 @@ export function readSource(text: string, syn: Syntax): Source {
           const next = maskText[nx] ?? '';
           const rest = maskText.slice(nx, nx + 8);
           const joins = next === '.' || next === '?' || next === ')' || next === ']' || next === '{' || (/^(else|catch|finally|where)\b/.test(rest) || /^(&&|\|\|)/.test(rest));
-          const ends = syn.newlineEnds ? !CONTINUES.has(last) && !onlyAnnotations(maskText.slice(start, k)) : last === '}';
+          let ends = last === '}';
+          if (syn.newlineEnds) {
+            ends = !CONTINUES.has(last);
+            if (ends && annotationFrom >= 0) {
+              const annotations = onlyAnnotations(maskText.slice(annotationFrom, k));
+              annotationFrom = annotations ? nx : -1;
+              ends = !annotations;
+            }
+          }
           if (ends && !joins) finish(k);
+          // Every other newline in this run would look ahead to the same character.
+          k = nx;
+          continue;
         }
         k++;
         continue;
@@ -293,6 +307,7 @@ export function readSource(text: string, syn: Syntax): Source {
       if (start < 0) {
         start = k;
         headFrom = k;
+        annotationFrom = k;
       }
       if (OPEN.includes(ch)) paren++;
       else if (CLOSE.includes(ch)) paren = Math.max(0, paren - 1);
