@@ -446,9 +446,6 @@ function callStatement(mask: string): string {
   return mask.replace(/^(?:[A-Za-z_]\w*(?:\s*:\s*[^=]+)?\s*=\s*)+/, '');
 }
 
-type PythonAssertion = Assertion & { conditional?: boolean; unreachable?: boolean };
-type PythonTestCase = TestCase & { conditional?: boolean; unreachable?: boolean };
-
 /** A direct call or SkipTest raise that executes while importing a module or setting up a class. */
 function skipMods(stmts: PyStmt[], nested = false): string[] {
   const mods: string[] = [];
@@ -529,13 +526,33 @@ interface Collected {
   earlyReturns: number[];
 }
 
+// A try or with block is entered as part of the ordinary execution path. Only a branch,
+// an exception handler or an iteration can make the enclosed check optional here.
+function conditionState(s: PyStmt): 'false' | 'true' | 'unknown' {
+  let start = 0;
+  if (s.keyword === 'if' || s.keyword === 'elif' || s.keyword === 'while') {
+    start = /^(?:if|elif|while)\s*/.exec(s.mask)?.[0].length ?? 0;
+  } else if (s.keyword === 'for') {
+    const at = topLevel(s.mask, (i) => (keywordAt(s.mask, i, 'in') ? 2 : 0))[0]?.[0];
+    if (at === undefined) return 'unknown';
+    start = at + 2;
+  } else {
+    return ['else', 'except', 'except*', 'case', 'match'].includes(s.keyword) ? 'unknown' : 'true';
+  }
+  const end = s.mask.trimEnd().length - 1;
+  const value = ex(s.code.slice(start, end), s.mask.slice(start, end));
+  if (!isLiteral(value)) return 'unknown';
+  if (!isTruthyLiteral(value)) return 'false';
+  return s.keyword === 'elif' ? 'unknown' : 'true';
+}
+
 function collectBody(body: PyStmt[]): Collected {
   const assertions: Assertion[] = [];
   const swallowingTry: number[] = [];
   const earlyReturns: number[] = [];
-  const push = (s: PyStmt, checks: Check[], text = s.code, conditional = false, unreachable = false) => {
+  const push = (s: PyStmt, checks: Check[], text = s.code, conditional = false) => {
     for (const c of checks) {
-      const a: PythonAssertion = {
+      const a: Assertion = {
         line: s.line,
         subject: c.subject,
         matcher: c.matcher,
@@ -546,22 +563,8 @@ function collectBody(body: PyStmt[]): Collected {
         text: text.replace(/\s+/g, ' ').slice(0, 200),
       };
       if (conditional) a.conditional = true;
-      if (unreachable) a.unreachable = true;
       assertions.push(a);
     }
-  };
-
-  const conditionState = (s: PyStmt): 'false' | 'true' | 'unknown' => {
-    let tail = '';
-    if (s.keyword === 'if' || s.keyword === 'elif' || s.keyword === 'while') tail = s.mask.replace(/^(?:async\s+)?(?:if|elif|while)\s+/, '').replace(/:\s*$/, '').trim();
-    else if (s.keyword === 'for') {
-      const at = topLevel(s.mask, (i) => (keywordAt(s.mask, i, 'in') ? 2 : 0))[0]?.[0];
-      if (at === undefined) return 'unknown';
-      tail = s.mask.slice(at + 2).replace(/:\s*$/, '').trim();
-    } else return 'unknown';
-    const value = ex(tail, tail);
-    if (!isLiteral(value)) return 'unknown';
-    return isTruthyLiteral(value) ? 'true' : 'false';
   };
 
   const visitBlock = (stmts: PyStmt[], conditional = false, nested = false) => {
@@ -608,7 +611,7 @@ function collectBody(body: PyStmt[]): Collected {
       if (s.compound) {
         const state = conditionState(s);
         if (state !== 'false') {
-          const childConditional = conditional || state === 'unknown' || ['while', 'for', 'except', 'except*', 'case', 'match'].includes(s.keyword);
+          const childConditional = conditional || state === 'unknown';
           visitBlock(s.body, childConditional, nested);
         }
       }
@@ -648,7 +651,7 @@ function readTests(mod: PyModule, text: string): TestFileModel {
   };
 
   const fileMods = [...new Set([...pytestmarkMods(mod.body), ...moduleSetupMods(mod.body)])];
-  const fileSuite: PythonTestCase = { key: FILE_SUITE, name: FILE_SUITE, suitePath: [], kind: 'suite', line: 1, endLine: mod.lineAt(text.length), modifiers: fileMods, assertions: [], bodyHash: '', swallowingTry: [], earlyReturns: [] };
+  const fileSuite: TestCase = { key: FILE_SUITE, name: FILE_SUITE, suitePath: [], kind: 'suite', line: 1, endLine: mod.lineAt(text.length), modifiers: fileMods, assertions: [], bodyHash: '', swallowingTry: [], earlyReturns: [] };
   suites.push(fileSuite);
 
   /** Python keeps the last definition of a name, so an earlier one with the same key never runs. */
@@ -699,19 +702,6 @@ function readTests(mod: PyModule, text: string): TestFileModel {
     return [...new Set(out)];
   };
 
-  const conditionState = (s: PyStmt): 'false' | 'true' | 'unknown' => {
-    let tail = '';
-    if (s.keyword === 'if' || s.keyword === 'elif' || s.keyword === 'while') tail = s.mask.replace(/^(?:async\s+)?(?:if|elif|while)\s+/, '').replace(/:\s*$/, '').trim();
-    else if (s.keyword === 'for') {
-      const at = topLevel(s.mask, (i) => (keywordAt(s.mask, i, 'in') ? 2 : 0))[0]?.[0];
-      if (at === undefined) return 'unknown';
-      tail = s.mask.slice(at + 2).replace(/:\s*$/, '').trim();
-    } else return 'unknown';
-    const value = ex(tail, tail);
-    if (!isLiteral(value)) return 'unknown';
-    return isTruthyLiteral(value) ? 'true' : 'false';
-  };
-
   const hasTestDef = (stmts: PyStmt[]): boolean => {
     for (const s of stmts) {
       if (s.keyword === 'def' && /^(?:async\s+)?def\s+test/.test(s.mask)) return true;
@@ -745,7 +735,7 @@ function readTests(mod: PyModule, text: string): TestFileModel {
         const name = /^(?:async\s+)?def\s+([A-Za-z_]\w*)/.exec(s.mask)?.[1];
         if (!name || !/^test/.test(name)) continue;
         const mods = [...new Set([...inherited, ...decoratorMods(decs), ...inBodySkips(s.body)])];
-        const tc: PythonTestCase = {
+        const tc: TestCase = {
           key: [...suitePath, name].join(' › '),
           name,
           suitePath,
@@ -760,7 +750,7 @@ function readTests(mod: PyModule, text: string): TestFileModel {
         };
         if (conditional) tc.conditional = true;
         Object.assign(tc, collectBody(s.body));
-        if (conditional) for (const assertion of tc.assertions as PythonAssertion[]) assertion.conditional = true;
+        if (conditional) for (const assertion of tc.assertions) assertion.conditional = true;
         add(tc);
       } else if (s.keyword === 'class') {
         const m = /^class\s+([A-Za-z_]\w*)\s*(\()?/.exec(s.mask);
@@ -777,7 +767,7 @@ function readTests(mod: PyModule, text: string): TestFileModel {
         testClasses.add(name);
         const mods = [...new Set([...inherited, ...decoratorMods(decs), ...pytestmarkMods(s.body), ...setupMods(s.body)])];
         const path = [...suitePath, name];
-        const suite: PythonTestCase = { key: path.join(' › '), name, suitePath, kind: 'suite', line: s.line, endLine: s.endLine, modifiers: mods, assertions: [], bodyHash: bodyHash(s.body), swallowingTry: [], earlyReturns: [] };
+        const suite: TestCase = { key: path.join(' › '), name, suitePath, kind: 'suite', line: s.line, endLine: s.endLine, modifiers: mods, assertions: [], bodyHash: bodyHash(s.body), swallowingTry: [], earlyReturns: [] };
         if (conditional) suite.conditional = true;
         add(suite);
         walk(s.body, path, mods, true, conditional);
@@ -787,7 +777,7 @@ function readTests(mod: PyModule, text: string): TestFileModel {
         // Tests under an unknown module-level condition are collected but retain execution context
         // so the comparison can flag a newly conditional definition. Constant-false blocks are
         // never collected by pytest.
-        const childConditional = conditional || state === 'unknown' || ['try', 'except', 'finally', 'for', 'while'].includes(s.keyword);
+        const childConditional = conditional || state === 'unknown';
         const condition = ['if', 'elif', 'else', 'for', 'while'].includes(s.keyword) && state === 'unknown';
         // Version guards are an established reader convention: retain their conditional field for
         // comparison, while keeping the legacy modifier output stable for supported-version code.

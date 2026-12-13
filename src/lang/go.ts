@@ -387,9 +387,6 @@ const reader: Reader = {
     return /^\w+\s*:?=\s*func\b/.test(s.mask) || /^\w+\.Cleanup\s*\(/.test(s.mask);
   },
 
-  fileMods(src) {
-    return goSourceMods(src);
-  },
 };
 
 const GOOS = new Set(['aix', 'android', 'darwin', 'dragonfly', 'freebsd', 'hurd', 'illumos', 'ios', 'js', 'linux', 'netbsd', 'openbsd', 'plan9', 'solaris', 'wasip1', 'windows', 'zos']);
@@ -421,20 +418,26 @@ function buildConstraint(src: Source): 'skip' | 'skipIf' | null {
   return null;
 }
 
-function testMainDisablesTests(src: Source): boolean {
-  for (const s of src.body) {
-    for (const b of s.blocks) {
-      if (!/^func\s+TestMain\s*\(/.test(b.head.slice(-1024))) continue;
-      const body = src.mask.slice(b.open + 1, b.close);
-      const run = body.search(/\bm\.Run\s*\(/);
-      if (run < 0) return true;
-      const exit = body.search(/\bos\.Exit\s*\(/);
-      const ret = body.search(/\breturn\b/);
-      const exitsWithRun = /\bos\.Exit\s*\(\s*m\.Run\s*\(/.test(body);
-      if ((exit >= 0 && exit < run && !exitsWithRun) || (ret >= 0 && ret < run)) return true;
+// TestMain controls every test in a package, including tests declared in unchanged files.
+// A function named TestMain that takes *testing.T is an ordinary test.
+function disabledTestMain(src: Source): number | undefined {
+  for (const statement of src.body) {
+    for (const block of statement.blocks) {
+      const match = /^func\s+TestMain\s*\(\s*(?:(\w+)\s*)?\*\s*(?:\w+\s*\.\s*)?M\s*,?\s*\)/.exec(block.head);
+      if (!match) continue;
+      const parameter = match[1];
+      if (!parameter || parameter === '_') return statement.line;
+      const body = src.mask.slice(block.open + 1, block.close);
+      const run = new RegExp('\\b' + parameter + '\\s*\\.\\s*Run\\s*\\(').exec(body);
+      if (!run) return statement.line;
+      const prefix = body.slice(0, run.index);
+      const exit = /\bos\s*\.\s*Exit\s*\(/.exec(prefix);
+      // Calling os.Exit with the result of Run is the usual way to propagate its exit status.
+      if (exit && prefix.slice(exit.index + exit[0].length).trim()) return statement.line;
+      if (/\breturn\b/.test(prefix)) return statement.line;
     }
   }
-  return false;
+  return undefined;
 }
 
 function implicitFileConstraint(file: string): boolean {
@@ -443,27 +446,22 @@ function implicitFileConstraint(file: string): boolean {
   const base = parts.at(-1) ?? '';
   if (!/_test\.go$/.test(base)) return false;
   const stem = base.slice(0, -'_test.go'.length);
-  const suffix = stem.split('_').slice(1);
-  return suffix.some((x) => GOOS.has(x) || GOARCH.has(x)) || (suffix.length >= 2 && GOOS.has(suffix.at(-2)!) && GOARCH.has(suffix.at(-1)!));
-}
-
-function goSourceMods(src: Source): string[] {
-  const mods: string[] = [];
-  const constraint = buildConstraint(src);
-  if (constraint) mods.push(constraint);
-  if (testMainDisablesTests(src)) mods.push('skip');
-  return [...new Set(mods)];
-}
-
-function goFileMods(file: string, src: Source): string[] {
-  const mods = goSourceMods(src);
-  if (implicitFileConstraint(file)) mods.push('skipIf');
-  return [...new Set(mods)];
+  const underscore = stem.lastIndexOf('_');
+  if (underscore < 0) return false;
+  const suffix = stem.slice(underscore + 1);
+  return GOOS.has(suffix) || GOARCH.has(suffix);
 }
 
 export function analyzeGoTestFile(file: string, text: string): TestFileModel {
   const src = readSource(text, GO_SYNTAX);
-  const model = buildModel(src, { ...reader, fileMods: (s) => goFileMods(file, s) });
+  const disabled = disabledTestMain(src);
+  const mods = new Set<string>();
+  const constraint = buildConstraint(src);
+  if (constraint) mods.add(constraint);
+  if (disabled !== undefined) mods.add('skip');
+  if (implicitFileConstraint(file)) mods.add('skipIf');
+  const model = buildModel(src, { ...reader, fileMods: () => [...mods] });
+  if (disabled !== undefined) model.packageSkip = { line: disabled, cause: 'TestMain' };
   // Examples: the output comment is the assertion.
   for (const t of model.tests) {
     if (!/^Example/.test(t.name) || t.suitePath.length) continue;

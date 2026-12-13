@@ -53,17 +53,64 @@ export interface Reader {
   returns?(s: Stmt): boolean;
   /** Blocks of `s` that a helper defines, so failures caught there are the helper's, not the test's. */
   isHelper?(s: Stmt): boolean;
+  /** A setup/before hook whose skip applies to the enclosing suite. */
+  isSetup?(s: Stmt): boolean;
   /** Modifiers on the whole file, such as a Go build tag that keeps it out of `go test`. */
   fileMods?(src: Source): string[];
 }
 
 const hash = (text: string) => createHash('sha1').update(text.replace(/\s+/g, ' ').trim()).digest('hex').slice(0, 12);
 
+class BuildBudgetExceeded extends Error {}
+
+class BuildBudget {
+  private used = 0;
+  readonly limit: number;
+  constructor(inputLength: number) {
+    this.limit = Math.max(50_000, Math.min(1_500_000, inputLength * 12));
+  }
+  step(n = 1): void {
+    this.used += n;
+    if (this.used > this.limit) throw new BuildBudgetExceeded('brace-language model work budget exceeded');
+  }
+}
+
+/** A condition that is known not to execute in the default test run. */
+function staticallyFalseHead(head: string): boolean {
+  const t = norm(head);
+  const m = /^(?:else)?if\(([^()]*)\)/.exec(t) ?? /^(?:else)?if([^\s{]+)/.exec(t);
+  if (!m) return false;
+  return /^(?:false|0|nil|null|None|!true|nottrue)$/.test(m[1]!);
+}
+
+/** A closure block is live only when its containing statement invokes it immediately. */
+function uncalledClosure(s: Stmt, b: Block): boolean {
+  const h = b.head.trim();
+  if (/^(?:if|else|for|while|switch|catch|try|finally|do|when|unless|case|on)\b/.test(h)) return false;
+  // `Enum.each(xs, fn x -> ... end)` and `foo(function () { ... })` execute the closure as part
+  // of the eager call. It is not an uncalled helper merely because the parser gives it a block.
+  if (/(?:^|[,([])\s*(?:fn|function|lambda|proc)\b/.test(h)) return false;
+  // Language runners invoke conventional entry points. Dart `void main()` and Quick's
+  // `override class func spec()` may contain test declarations, so they remain reachable even
+  // though they have function syntax.
+  if (/(?:^|\s)(?:main|spec)\s*\(/.test(h)) return false;
+  // A returned/called closure is an expression, not a declaration. In particular Dart's
+  // `return fakeAsync((async) { ... })` must be traversed so its assertions remain visible.
+  if (/^(?:return|throw|await|yield|new)\b/.test(h)) return false;
+  const closure = /(?:=>\s*$|\b(?:function|fn|lambda|proc)\b|^(?:[\w<>?\[\],.*&:]+\s+)+\w+\s*\([^)]*\)\s*$|^\([^)]*\)\s*(?:async\s*)?(?:\{|$)|\b(?:var|let|const|final|auto)\s+\w+\s*=\s*(?:\[[^\]]*\]\s*)?(?:\([^)]*\)|\w+)\s*$)/.test(h);
+  if (!closure) return false;
+  const after = s.mask.slice(Math.max(0, b.close - s.start + 1)).trim();
+  return !/^(?:\(|\.|\?|\[)/.test(after);
+}
+
+const SETUP_NAME = /\b(?:setUp|setup|setUpBeforeClass|setUpAfterClass|before|beforeEach|beforeAll|around|after|afterEach|afterAll|invokeTest)\b/;
+
 export function buildModel(src: Source, reader: Reader): TestFileModel {
   const tests: TestCase[] = [];
   const suites: TestCase[] = [];
   const byKey = new Map<string, TestCase>();
   const fileMods = reader.fileMods?.(src) ?? [];
+  const budget = new BuildBudget(src.src.length);
   if (fileMods.length) suites.push(newCase(FILE_SUITE, [], 'suite', 1, src.lineAt(src.src.length), fileMods, ''));
 
   const add = (tc: TestCase) => {
@@ -77,9 +124,26 @@ export function buildModel(src: Source, reader: Reader): TestFileModel {
 
   const bodyText = (b: Block) => src.code.slice(b.open + 1, b.close);
 
+  const setupSkip = (s: Stmt): 'skip' | 'skipIf' | 'fails' | null => {
+    const visit = (stmts: Stmt[], nested: boolean): 'skip' | 'skipIf' | 'fails' | null => {
+      for (const child of stmts) {
+        budget.step();
+        const found = reader.skip?.(child);
+        if (found) return nested || /^\s*(?:if|unless|when)\b/.test(child.mask) ? (found === 'fails' ? 'fails' : 'skipIf') : found;
+        for (const b of child.blocks) {
+          const hit = visit(b.body, true);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    };
+    return visit(s.blocks.flatMap((b) => b.body), false);
+  };
+
   const collect = (stmts: Stmt[], tc: TestCase, top: boolean, inHelper: boolean) => {
     const where: Where = { suitePath: tc.suitePath, test: tc, src };
     for (const s of stmts) {
+      budget.step();
       const subs = reader.declares(s, where);
       if (subs.length) {
         for (const f of subs) {
@@ -103,6 +167,8 @@ export function buildModel(src: Source, reader: Reader): TestFileModel {
       else if (skip === 'fails') tc.modifiers.push('fails');
       const helper = inHelper || !!reader.isHelper?.(s);
       s.blocks.forEach((b, i) => {
+        budget.step();
+        if (staticallyFalseHead(b.head) || uncalledClosure(s, b)) return;
         if (!helper && reader.swallows?.(s, b, i)) tc.swallowingTry.push(s.line);
         collect(b.body, tc, false, helper);
       });
@@ -113,20 +179,41 @@ export function buildModel(src: Source, reader: Reader): TestFileModel {
     }
   };
 
-  const visit = (stmts: Stmt[], suitePath: string[], inherited: string[]) => {
+  const visit = (stmts: Stmt[], suitePath: string[], inherited: string[], topLevel = false) => {
     const where: Where = { suitePath, test: null, src };
     for (const s of stmts) {
+      budget.step();
+      // A bare top-level return ends a PHP/Ruby file before later test declarations are loaded.
+      // Nested function and method bodies are visited with topLevel=false.
+      if (topLevel && suitePath.length === 0 && /^\s*return\b/.test(s.mask)) break;
       const found = reader.declares(s, where);
       if (!found.length) {
+        const setup = reader.isSetup?.(s) ?? SETUP_NAME.test(s.mask);
+        if (setup) {
+          const skip = setupSkip(s);
+          if (skip) {
+            const mod = skip === 'fails' ? 'fails' : skip === 'skip' ? 'skip' : 'skipIf';
+            const owner = suitePath.length ? byKey.get(suitePath.join(' › ')) : byKey.get(FILE_SUITE);
+            if (owner) owner.modifiers.push(mod);
+            else if (!suitePath.length) {
+              const file = suites.find((x) => x.key === FILE_SUITE);
+              if (file) file.modifiers.push(mod);
+              else suites.push(newCase(FILE_SUITE, [], 'suite', s.line, src.lineAt(src.src.length), [mod], ''));
+            }
+          }
+        }
         // Namespaces, impl blocks, modules that aren't suites: their members still count.
-        for (const b of s.blocks) visit(b.body, suitePath, inherited);
+        for (const b of s.blocks) {
+          if (staticallyFalseHead(b.head) || uncalledClosure(s, b)) continue;
+          visit(b.body, suitePath, inherited, false);
+        }
         continue;
       }
       for (const f of found) {
         const mods = [...new Set([...inherited, ...f.mods])];
         if (f.kind === 'suite') {
           add(newCase(f.name, suitePath, 'suite', s.line, s.endLine, mods, hash(bodyText(f.body))));
-          visit(f.body.body, [...suitePath, f.name], mods);
+          visit(f.body.body, [...suitePath, f.name], mods, false);
         } else {
           const tc = newCase(f.name, suitePath, 'test', s.line, s.endLine, mods, hash(bodyText(f.body)));
           collect(f.body.body, tc, true, false);
@@ -135,8 +222,14 @@ export function buildModel(src: Source, reader: Reader): TestFileModel {
       }
     }
   };
-  visit(src.body, [], fileMods);
+  try {
+    visit(src.body, [], fileMods, true);
+  } catch (e) {
+    if (e instanceof BuildBudgetExceeded) return { ok: false, tests: [], suites: [], mocks: [] };
+    throw e;
+  }
   for (const t of tests) t.modifiers = [...new Set(t.modifiers)];
+  for (const s of suites) s.modifiers = [...new Set(s.modifiers)];
   return { ok: src.ok, tests, suites, mocks: [] };
 }
 
@@ -248,24 +341,24 @@ export function splitLogical(mask: string, op: '&&' | '||'): Array<[number, numb
 export function unwrap(code: string, mask: string): { code: string; mask: string } {
   let c = code.trim();
   let m = mask.trim();
-  while (m.startsWith('(') && m.endsWith(')')) {
-    let depth = 0;
-    let closesAtEnd = true;
-    for (let k = 0; k < m.length; k++) {
-      if (m[k] === '(') depth++;
-      else if (m[k] === ')') {
-        depth--;
-        if (depth === 0 && k < m.length - 1) {
-          closesAtEnd = false;
-          break;
-        }
-      }
-    }
-    if (!closesAtEnd) break;
-    c = c.slice(1, -1).trim();
-    m = m.slice(1, -1).trim();
+  // Compute every parenthesis match once. Repeatedly scanning and slicing one layer at a time was
+  // quadratic for `((((...x...))))`, which is a cheap way to hold a hook open.
+  const match = new Int32Array(m.length);
+  match.fill(-1);
+  const stack: number[] = [];
+  for (let k = 0; k < m.length; k++) {
+    if (m[k] === '(') stack.push(k);
+    else if (m[k] === ')' && stack.length) match[stack.pop()!] = k;
   }
-  return { code: c, mask: m };
+  let left = 0;
+  let right = m.length;
+  while (left < right && m[left] === '(' && match[left] === right - 1) {
+    left++;
+    right--;
+    while (left < right && /\s/.test(m[left]!)) left++;
+    while (right > left && /\s/.test(m[right - 1]!)) right--;
+  }
+  return { code: c.slice(left, right).trim(), mask: m.slice(left, right).trim() };
 }
 
 /** Reads a call in a condition that compares values, such as `reflect.DeepEqual(a, b)`. */

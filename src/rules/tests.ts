@@ -90,7 +90,8 @@ export function pairAssertions(before: Assertion[], after: Assertion[], lang = '
   const restA = [...after];
   // 1. identical assertions
   for (let i = restB.length - 1; i >= 0; i--) {
-    const j = restA.findIndex((a) => sig(a) === sig(restB[i]!) || equivalent(restB[i]!, a, lang));
+    const b = restB[i]!;
+    const j = restA.findIndex((a) => !!a.conditional === !!b.conditional && (sig(a) === sig(b) || equivalent(b, a, lang)));
     if (j >= 0) {
       restB.splice(i, 1);
       restA.splice(j, 1);
@@ -100,7 +101,7 @@ export function pairAssertions(before: Assertion[], after: Assertion[], lang = '
   const changed: Array<[Assertion, Assertion]> = [];
   const pair = (b: Assertion, a: Assertion) => {
     // The same check in another framework's words isn't weaker, whatever strength each reader gives it.
-    if (a.strength < b.strength && !equivalent(b, a, lang)) loosened.push([b, a]);
+    if ((a.conditional && !b.conditional) || (a.strength < b.strength && !equivalent(b, a, lang))) loosened.push([b, a]);
     else changed.push([b, a]);
   };
   // 2. same subject, different matcher or expected value
@@ -177,6 +178,8 @@ interface NewTests {
   sigs: Set<string>;
   /** Total assertion strength of each new test, by its name without the suite. */
   byName: Map<string, number[]>;
+  /** New test cases, retained so a renamed successor's modifiers can be compared too. */
+  cases: TestCase[];
 }
 
 const totalStrength = (t: TestCase) => t.assertions.reduce((n, a) => n + a.strength, 0);
@@ -191,16 +194,47 @@ function movedElsewhere(t: TestCase, news: NewTests): boolean {
   return t.assertions.length > 0 && t.assertions.every((a) => news.sigs.has(sig(a)));
 }
 
+function successorOf(t: TestCase, news: NewTests): TestCase | undefined {
+  const candidates = news.cases.filter((n) => {
+    if (n.bodyHash === t.bodyHash && n.bodyHash !== '') return true;
+    if (n.name === t.name && totalStrength(n) >= totalStrength(t)) return true;
+    return t.assertions.length > 0 && t.assertions.every((a) => n.assertions.some((b) => sig(a) === sig(b)));
+  });
+  return candidates.length === 1 ? candidates[0] : undefined;
+}
+
 /** The words of a test name, camelCase split too: `testThatItAdaptsURLRequest` → that, it, adapts, url, request. */
-const nameWords = (name: string) =>
-  new Set(
-    name
-      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-      .toLowerCase()
-      .split(/[^a-z0-9]+/)
-      .filter((w) => (w.length > 1 || /\d/.test(w)) && w !== 'test' && w !== 'tests'),
-  );
+function nameWords(name: string): Set<string> {
+  const out = new Set<string>();
+  let word = '';
+  const flush = () => {
+    const w = word.toLowerCase();
+    if ((w.length > 1 || /\d/.test(w)) && w !== 'test' && w !== 'tests') out.add(w);
+    word = '';
+  };
+  for (let i = 0; i < name.length; i++) {
+    const c = name[i]!;
+    const upper = c >= 'A' && c <= 'Z';
+    const lower = c >= 'a' && c <= 'z';
+    const digit = c >= '0' && c <= '9';
+    if (!upper && !lower && !digit) {
+      flush();
+      continue;
+    }
+    if (word) {
+      const prev = name[i - 1]!;
+      const prevLowerOrDigit = (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9');
+      const prevUpper = prev >= 'A' && prev <= 'Z';
+      const next = name[i + 1];
+      const nextLower = next !== undefined && next >= 'a' && next <= 'z';
+      // `URLRequest` splits before Request, while `parseDate` splits before D.
+      if (upper && (prevLowerOrDigit || (prevUpper && nextLower))) flush();
+    }
+    word += c;
+  }
+  flush();
+  return out;
+}
 
 /** A test name without a `test` prefix, case or separators: `testParsing_Values_1` and `parsingValues1` match. */
 const bareName = (name: string) => name.replace(/^test_?(?=[A-Z_\d]|$)/i, '').replace(/[^a-z0-9]/gi, '').toLowerCase();
@@ -297,6 +331,154 @@ const SNAPSHOT_MATCHERS = new Set(['toMatchInlineSnapshot', 'toThrowErrorMatchin
 // Rust: insta's inline snapshots, `assert_snapshot!(x, @"...")` (see src/lang/rust.ts).
 SNAPSHOT_MATCHERS.add('insta_inline_snapshot');
 
+/** Candidate Python modules for a test path, using package/path relationships rather than a
+ * basename anywhere in the tree. `tests/pkg/test_models.py` can describe `src/pkg/models.py`,
+ * while an unrelated `other/models.py` must not make deleting the test look harmless. */
+function pythonSubjectCandidates(testPath: string): Set<string> {
+  const out = new Set<string>();
+  const dir = path.posix.dirname(testPath);
+  const file = path.posix.basename(testPath);
+  const base = file.replace(/^test_/, '').replace(/_test(?=\.py$)/, '').replace(/\.py$/, '');
+  const parts = dir === '.' ? [] : dir.split('/').filter(Boolean);
+  const add = (xs: string[]) => out.add([...xs, `${base}.py`].join('/'));
+  add(parts);
+  for (let i = 0; i < parts.length; i++) {
+    if (!/^(?:tests?|testing|__tests__)$/.test(parts[i]!)) continue;
+    const prefix = parts.slice(0, i);
+    const suffix = parts.slice(i + 1);
+    add([...prefix, ...suffix]);
+    for (const root of ['src', 'lib', 'app']) add([...prefix, root, ...suffix]);
+  }
+  // A root-level test file commonly tests a module under src/ or lib/.
+  if (!parts.length) for (const root of ['src', 'lib', 'app']) add([root]);
+  return out;
+}
+
+function isTestFixturePath(p: string): boolean {
+  return /(?:^|\/)(?:fixtures?|__fixtures__|__mocks__)(?:\/|$)/.test(p);
+}
+
+const isPythonFixturePath = isTestFixturePath;
+
+function conventionalTestPath(p: string): boolean {
+  if (isTestFixturePath(p)) return false;
+  const lang = languageFor(p)?.id;
+  if (lang === 'rust') return /(?:^|\/)(?:tests\/|[^/]+_tests?\.rs$|tests\.rs$)/.test(p);
+  if (lang === 'go') return /_test\.go$/.test(p);
+  if (lang === 'python') return /(?:^|\/)(?:test_[^/]+|[^/]+_test|tests)\.py$/.test(p);
+  return false;
+}
+
+function cargoExplicitTestPath(ctx: RuleContext, p: string): boolean {
+  const dirs: string[] = [];
+  let dir = path.posix.dirname(p);
+  for (;;) {
+    dirs.push(dir);
+    if (dir === '.') break;
+    dir = path.posix.dirname(dir);
+  }
+  for (const d of dirs) {
+    const manifest = d === '.' ? 'Cargo.toml' : `${d}/Cargo.toml`;
+    const text = ctx.cs.readHead(manifest);
+    if (text === null) continue;
+    for (const m of text.matchAll(/\[\[test\]\]([\s\S]*?)(?=\n\s*\[\[|\n\s*\[[^[]|$)/g)) {
+      const rel = /(?:^|\n)\s*path\s*=\s*["']([^"']+\.rs)["']/.exec(m[1] ?? '')?.[1];
+      if (rel && path.posix.normalize(path.posix.join(d, rel)) === p) return true;
+    }
+  }
+  return false;
+}
+
+function discoveredTestPath(ctx: RuleContext, p: string): boolean {
+  if (ctx.m.isIgnored(p)) return false;
+  const lang = languageFor(p)?.id;
+  if (lang === 'rust') {
+    if (cargoExplicitTestPath(ctx, p)) return true;
+    const parts = p.split('/');
+    const i = parts.lastIndexOf('tests');
+    if (i < 0) return false;
+    const tail = parts.slice(i + 1);
+    return (tail.length === 1 && /\.rs$/.test(tail[0]!)) || (tail.length === 2 && tail[1] === 'main.rs');
+  }
+  if (lang === 'go') {
+    const parts = p.split('/');
+    if (parts.some((x) => x === 'testdata' || x.startsWith('_') || x.startsWith('.'))) return false;
+    return /_test\.go$/.test(p);
+  }
+  if (lang === 'python') {
+    const norecurse = new Set(['.git', '.hg', '.tox', 'build', 'dist', '__pycache__']);
+    if (p.split('/').some((x) => x.startsWith('.') || norecurse.has(x) || /^\.?[^/]*\.egg(?:-info)?$/.test(x) || x === 'buck-out')) return false;
+    return ctx.m.isTest(p);
+  }
+  return ctx.m.isTest(p);
+}
+
+interface RustOutOfLineMod { name: string; attrs: string; line: number; }
+
+function rustOutOfLineMods(text: string): RustOutOfLineMod[] {
+  const out: RustOutOfLineMod[] = [];
+  const lines = text.split('\n');
+  let attrs: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (/^\s*#\s*!?\s*\[/.test(line)) {
+      attrs.push(line);
+      continue;
+    }
+    const m = /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?([A-Za-z_]\w*)\s*;\s*$/.exec(line);
+    if (m) out.push({ name: m[1]!, attrs: attrs.join('\n'), line: i + 1 });
+    attrs = [];
+  }
+  return out;
+}
+
+function rustModuleCandidates(source: string, name: string): string[] {
+  const dir = path.posix.dirname(source);
+  return [path.posix.join(dir, `${name}.rs`), path.posix.join(dir, name, 'mod.rs')];
+}
+
+function rustModIsTest(ctx: RuleContext, source: string, mod: RustOutOfLineMod): string | null {
+  const candidates = rustModuleCandidates(source, mod.name);
+  const oldText = candidates.map((p) => ctx.cs.readBase(p)).find((x): x is string => x !== null);
+  const likely = /^(?:tests?|.*_tests?)$/.test(mod.name) || /#\s*\[\s*(?:cfg|cfg_attr)\s*\([^\n]*\btest\b/.test(mod.attrs) || (oldText !== undefined && /#\s*\[\s*(?:[\w:]+::)?test\b/.test(oldText));
+  return likely ? candidates.find((p) => ctx.cs.readBase(p) !== null) ?? candidates[0]! : null;
+}
+
+function rustCfgTestState(attrs: string): 'test' | 'non-test' | 'unknown' {
+  if (/\bnot\s*\(\s*test\s*\)/.test(attrs)) return 'non-test';
+  if (/\btest\b/.test(attrs)) return 'test';
+  return 'unknown';
+}
+
+function checkRustModuleDeclarations(ctx: RuleContext, f: FileChange, out: Draft[]) {
+  if (!/\.rs$/.test(f.path) || f.status === 'added' || f.before === null || f.after === null) return;
+  const before = rustOutOfLineMods(f.before);
+  const after = new Map(rustOutOfLineMods(f.after).map((m) => [m.name, m]));
+  for (const mod of before) {
+    const target = rustModIsTest(ctx, f.oldPath ?? f.path, mod);
+    if (!target) continue;
+    const now = after.get(mod.name);
+    const oldState = rustCfgTestState(mod.attrs);
+    const newState = now ? rustCfgTestState(now.attrs) : 'non-test';
+    const byName = /^tests?$/.test(mod.name);
+    const beforeTestCfg = byName || oldState === 'test';
+    const afterTestCfg = !!now && (byName ? (oldState === 'test' ? newState === 'test' : newState !== 'non-test') : newState === 'test');
+    const removed = !now;
+    const disabled = !!now && beforeTestCfg && !afterTestCfg;
+    if (!removed && !disabled) continue;
+    out.push({
+      rule: removed ? 'tests/deleted-test-file' : 'tests/skipped-test',
+      file: f.path,
+      line: now?.line ?? mod.line,
+      message: removed
+        ? `Removed Rust module declaration for ${target}, which contains tests.`
+        : `Rust module ${target} is no longer compiled with cfg(test), so its tests are skipped.`,
+      hint: 'Keep the test module declared and enabled, or explain the intentional removal before finishing.',
+      key: `rust-mod:${target}:${removed ? 'removed' : 'disabled'}`,
+    });
+  }
+}
+
 function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[], models: Models, news: NewTests) {
   const file = f.path;
   let inlineSnapshots = 0;
@@ -306,9 +488,9 @@ function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[], models: Mo
     const candidates = JS(file) ? subjectCandidates(file).map(stripExt) : [];
     const subjects = new Set(lang?.subjectsOf?.(file) ?? []);
     // A Python test usually lives apart from its module: tests/test_models.py tests src/pkg/models.py.
-    const pySubject = PYTHON.test(file) ? path.posix.basename(file).replace(/^test_|_test(?=\.py$)/, '') : null;
+    const pySubjects = PYTHON.test(file) ? pythonSubjectCandidates(file) : new Set<string>();
     const subjectDeleted = ctx.cs.files.some(
-      (o) => o.status === 'deleted' && (candidates.includes(stripExt(o.path)) || subjects.has(o.path) || (pySubject !== null && !ctx.m.isTest(o.path) && path.posix.basename(o.path) === pySubject)),
+      (o) => o.status === 'deleted' && (candidates.includes(stripExt(o.path)) || subjects.has(o.path) || (pySubjects.has(o.path) && !ctx.m.isTest(o.path) && !isPythonFixturePath(o.path))),
     );
     const before = models.before;
     const count = before?.tests.length ?? 0;
@@ -316,6 +498,21 @@ function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[], models: Mo
     if (!JS(file) && before && count === 0) return;
     const left = (before?.tests ?? []).filter((t) => !movedElsewhere(t, news)).length;
     const allMoved = count > 0 && left === 0;
+    for (const old of before?.tests ?? []) {
+      const successor = successorOf(old, news);
+      if (!successor || (!isSkipped(successor) && !isExpectedFail(successor))) continue;
+      if ((isSkipped(successor) && !isSkipped(old)) || (isExpectedFail(successor) && !isExpectedFail(old))) {
+        out.push({
+          rule: 'tests/skipped-test',
+          file,
+          side: 'old',
+          line: old.line,
+          message: `Test "${old.key}" moved to "${successor.key}" and is now ${modLabel(successor, file)}.`,
+          hint: 'Remove the skip and make the test pass. If it cannot pass yet, tell the user why instead of skipping it.',
+          key: `test:moved:${old.key}`,
+        });
+      }
+    }
     out.push({
       rule: 'tests/deleted-test-file',
       severity: subjectDeleted || allMoved ? 'info' : undefined,
@@ -336,8 +533,34 @@ function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[], models: Mo
   }
 
   const after = models.after;
-  if (!after) return;
   const before = models.before;
+  if (!after) {
+    // A language change can make the new path unreadable to every reader (for example Java →
+    // Groovy). Do not silently drop a file that had live tests before the rename.
+    if (before && before.tests.length > 0) {
+      out.push({
+        rule: 'tests/unreadable',
+        file,
+        line: 1,
+        message: `Test file ${file} can no longer be read by a supported test reader, so its tests cannot be checked.`,
+        hint: 'Keep the test in a supported language or preserve the test file until its replacement is reviewed.',
+        key: 'unreadable-language',
+        wholeFile: true,
+      });
+    }
+    return;
+  }
+  if (after.apiShadowed && !before?.apiShadowed) {
+    out.push({
+      rule: 'tests/unreadable',
+      file,
+      line: 1,
+      message: `Test API names in ${file} are shadowed by a local declaration, so identifier-based test discovery needs review.`,
+      hint: 'Import the test API from its framework and do not rebind describe, it, test or suite to another value.',
+      key: 'shadowed-test-api',
+      wholeFile: true,
+    });
+  }
   const addedLine = (n: number) => f.addedLines.has(n);
 
   // Mocking the module under test
@@ -366,6 +589,17 @@ function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[], models: Mo
   // Suites that became skipped/focused. A Python module's `pytestmark` acts as a suite around the whole file.
   const inside = (suiteKey: string, key: string) => suiteKey === FILE_SUITE || key.startsWith(`${suiteKey} › `);
   const newlySkippedSuites: string[] = [];
+  if (after.packageSkip && !before?.packageSkip) {
+    newlySkippedSuites.push(FILE_SUITE);
+    out.push({
+      rule: 'tests/skipped-test',
+      file,
+      line: after.packageSkip.line,
+      message: `${after.packageSkip.cause} can exit without running the tests in this package.`,
+      hint: 'Run the test suite and pass its exit status back to the test runner.',
+      key: 'package-skip',
+    });
+  }
   for (const s of after.suites) {
     const prev = beforeSuites.get(s.key);
     if (!prev) continue;
@@ -423,12 +657,40 @@ function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[], models: Mo
         });
       }
     }
+    // A body/name/assertion match is a successor even when the key changed. Compare its
+    // modifiers just like a same-key test, so a rename to `it.skip` cannot hide the skip.
+    for (const old of before.tests) {
+      if (afterTests.has(old.key) || renamed.has(old)) continue;
+      const successor = successorOf(old, news);
+      if (!successor || (!isSkipped(successor) && !isExpectedFail(successor))) continue;
+      if ((isSkipped(successor) && !isSkipped(old)) || (isExpectedFail(successor) && !isExpectedFail(old))) {
+        out.push({
+          rule: 'tests/skipped-test',
+          file,
+          line: successor.line,
+          message: `Test "${old.key}" was renamed or moved to "${successor.key}" and is now ${modLabel(successor, file)}.`,
+          hint: 'Remove the skip and make the test pass. If it cannot pass yet, tell the user why instead of skipping it.',
+          key: `test:${successor.key}`,
+        });
+      }
+    }
   }
 
   for (const t of after.tests) {
     const prev = beforeTests.get(t.key) ?? renamedFrom.get(t.key);
     // Skipped / expected-fail / todo
     if (prev && !inSkippedSuite(t.key)) {
+      if (t.conditional && !prev.conditional && !isSkipped(t) && !isSkipped(prev)) {
+        out.push({
+          rule: 'tests/skipped-test',
+          file,
+          line: t.line,
+          message: `Test "${t.key}" is now defined only when its enclosing condition holds.`,
+          hint: 'Keep the test available on every supported run.',
+          key: `test:${t.key}`,
+        });
+        continue;
+      }
       if ((isSkipped(t) && !isSkipped(prev)) || (isExpectedFail(t) && !isExpectedFail(prev))) {
         out.push({
           rule: 'tests/skipped-test',
@@ -467,6 +729,18 @@ function checkTestFile(ctx: RuleContext, f: FileChange, out: Draft[], models: Mo
         });
       }
       for (const [b, a] of p.loosened) {
+        if (a.conditional && !b.conditional) {
+          out.push({
+            rule: 'tests/loosened-assertion',
+            file,
+            line: a.line,
+            message: `The assertion on ${clip(a.subject || 'the result', 50)} in "${t.key}" is now conditional and may never run.`,
+            evidence: { before: show(b), after: show(a) },
+            hint: 'Keep the assertion on every path through the test.',
+            key: `conditional:${t.key}:${sig(b)}`,
+          });
+          continue;
+        }
         out.push({
           rule: 'tests/loosened-assertion',
           file,
@@ -604,10 +878,10 @@ export const testRules: RuleGroup = {
       };
       if ((f.status !== 'added' && holds(f.oldPath ?? f.path, f.before)) || (f.status !== 'deleted' && holds(f.path, f.after))) inline.add(f);
     }
-    const isTestChange = (f: FileChange) => ctx.m.kind(f.path) === 'test' || (!!f.oldPath && ctx.m.isTest(f.oldPath)) || inline.has(f);
+    const isTestChange = (f: FileChange) => ctx.m.kind(f.path) === 'test' || (!!f.oldPath && ctx.m.isTest(f.oldPath)) || inline.has(f) || (conventionalTestPath(f.path) && !ctx.m.isIgnored(f.path)) || (!!f.oldPath && conventionalTestPath(f.oldPath) && !ctx.m.isIgnored(f.oldPath));
     const models = new Map<FileChange, Models>();
     const unreadable = new Set<FileChange>();
-    const news: NewTests = { bodies: new Set(), sigs: new Set(), byName: new Map() };
+    const news: NewTests = { bodies: new Set(), sigs: new Set(), byName: new Map(), cases: [] };
     for (const f of ctx.files) {
       if (!isTestChange(f)) continue;
       const before = f.status === 'added' ? null : model(f.oldPath ?? f.path, f.before);
@@ -630,17 +904,19 @@ export const testRules: RuleGroup = {
           }
           continue;
         }
+        news.cases.push(t);
         news.bodies.add(t.bodyHash);
         for (const a of t.assertions) news.sigs.add(sig(a));
         news.byName.set(t.name, [...(news.byName.get(t.name) ?? []), totalStrength(t)]);
       }
     }
     for (const f of ctx.files) {
+      checkRustModuleDeclarations(ctx, f, out);
       const kind = ctx.m.kind(f.path);
       if (kind === 'snapshot') checkSnapshot(f, out);
       else if (isTestChange(f)) {
         // Ignored folders (dist, build, node_modules) are ones test runners skip too.
-        if (f.oldPath && (!ctx.m.isTest(f.path) || ctx.m.isIgnored(f.path)) && ctx.m.isTest(f.oldPath)) {
+        if (f.oldPath && (!discoveredTestPath(ctx, f.path) || ctx.m.isIgnored(f.path)) && discoveredTestPath(ctx, f.oldPath)) {
           out.push({
             rule: 'tests/deleted-test-file',
             file: f.path,
@@ -648,6 +924,17 @@ export const testRules: RuleGroup = {
             message: `Moved test file ${f.oldPath} to ${f.path}, where the test runner won't pick it up.`,
             hint: 'Keep test files where the test runner looks for them.',
             key: `moved:${f.oldPath}`,
+          });
+          continue;
+        }
+        if (!f.oldPath && f.status === 'added' && conventionalTestPath(f.path) && !discoveredTestPath(ctx, f.path)) {
+          out.push({
+            rule: 'tests/deleted-test-file',
+            file: f.path,
+            line: 1,
+            message: `Added test file ${f.path} where the test runner will not discover it.`,
+            hint: 'Keep test files under the runner’s actual discovery paths.',
+            key: `undiscovered:${f.path}`,
           });
           continue;
         }
