@@ -1,4 +1,4 @@
-import { blobSizes, comparable, diffBlobs, diffPatch, diffRaw, GITLINK_MODE, isLinkMode, readBlob, readBlobId, readLink, readPolicyBlob, type BlobRead, type RawChange, type Store } from './git.js';
+import { blobSizes, comparable, diffBlobs, diffPatch, diffRaw, GITLINK_MODE, isLinkMode, readBlob, readBlobId, readLink, readPolicyBlob, type BlobRead, type RawChange } from './git.js';
 import { parseHunks, splitPatch } from './diff.js';
 import type { ChangeSet, FileChange, FileStatus, Hunk } from './types.js';
 
@@ -58,13 +58,6 @@ function tooLarge(what: string): ChangeTooLargeError {
 }
 
 const NOTHING: BlobRead = { text: null, binary: false };
-
-/** One side of a change. A symlink or submodule has no text: what its blob holds is not a file's contents. */
-function readSide(root: string, mode: string | undefined, id: string | undefined, store: Store, size?: number): BlobRead {
-  if (!mode || !id) return NOTHING;
-  if (isLinkMode(mode)) return { text: null, binary: false, mode };
-  return { ...readBlobId(root, id, store, size), mode };
-}
 
 const NEEDS_QUOTES = /["\\\x00-\x1f\x7f]/;
 const ESCAPED: Record<string, string> = { '\x07': 'a', '\b': 'b', '\t': 't', '\n': 'n', '\v': 'v', '\f': 'f', '\r': 'r', '"': '"', '\\': '\\' };
@@ -140,8 +133,16 @@ export function buildChangeSet(opts: BuildOptions): ChangeSet {
   // side is dropped then. Memory stays within the limit and one file (MAX_FILE_BYTES) over it.
   let textBytes = 0;
   const overText = () => tooLarge(`${entries.length} files with ${Math.round(textBytes / 1048576)} MiB of text, more than ${Math.round(limits.textBytes / 1048576)} MiB`);
+  // Many paths can share a blob. Read it once per change, but count the text at every path.
+  const blobs = new Map<string, BlobRead>();
   const read = (mode: string | undefined, id: string | undefined): BlobRead => {
-    const r = readSide(root, mode, id, store, id ? sizes.get(id) : undefined);
+    // A link's target is never file text, even when a regular file has the same blob.
+    if (!mode || !id || isLinkMode(mode)) return NOTHING;
+    let r = blobs.get(id);
+    if (!r) {
+      r = readBlobId(root, id, store, sizes.get(id));
+      blobs.set(id, r);
+    }
     if (r.text !== null) {
       textBytes += Buffer.byteLength(r.text);
       if (textBytes > limits.textBytes) throw overText();

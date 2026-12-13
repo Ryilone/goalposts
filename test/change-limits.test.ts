@@ -68,6 +68,25 @@ describe('the limits, counted for every line and byte a change holds', () => {
     expect(() => build(r.root, base, tree([['100644', blob(lines(200)), 'a.ts']]), { textBytes: 1000 })).toThrow(/MiB of text/);
   });
 
+  it('reads a shared blob once but counts its bytes for every path', () => {
+    const r = repo({ 'a.ts': 'a\n' });
+    const { blob, tree } = objects(r.root);
+    const text = 'café';
+    const id = blob(text);
+    const base = tree([]);
+    const head = tree([['100644', id, 'a'], ['100755', id, 'b']]);
+    const bytes = Buffer.byteLength(text);
+    spawned.argv.length = 0;
+    const cs = build(r.root, base, head, { textBytes: 2 * bytes });
+    expect(cs.files.map((f) => [f.path, f.newMode, f.after])).toEqual([['a', '100644', text], ['b', '100755', text]]);
+    expect(spawned.argv.filter((a) => a.includes('cat-file') && a.includes('blob') && a.includes(id))).toHaveLength(1);
+    expect(() => build(r.root, base, head, { textBytes: 2 * bytes - 1 })).toThrow(ChangeTooLargeError);
+    // The same bytes as a link target stay out of the text count, whichever comes first.
+    const links = tree([['120000', id, 'a'], ['100644', id, 'b'], ['120000', id, 'c']]);
+    const mixed = build(r.root, base, links, { textBytes: bytes });
+    expect(mixed.files.map((f) => [f.after, f.linkTarget])).toEqual([[null, text], [text, undefined], [null, text]]);
+  });
+
   it('counts the lines of a file that replaced a link, and of a whole file read by its blob', () => {
     const r = repo({ 'a.ts': 'a\n' });
     const { blob, tree } = objects(r.root);
