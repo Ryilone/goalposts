@@ -539,7 +539,7 @@ describe('Codex hooks', () => {
   });
 
   it('reports a crashed stop check to the user in a key Codex accepts', () => {
-    const out = JSON.parse(HOOKS['codex-stop']!.failed!('boom'));
+    const out = JSON.parse(HOOKS['codex-stop']!.failed!('boom', '{}'));
     expect(Object.keys(out)).toEqual(['systemMessage']);
     expect(out.systemMessage).toContain('could not check this session (boom)');
   });

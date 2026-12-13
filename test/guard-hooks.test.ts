@@ -19,7 +19,7 @@ function installed(): Repo {
 
 const read = (r: Repo, file: string) => JSON.parse(readFileSync(path.join(r.root, file), 'utf8'));
 const json = (v: unknown) => JSON.stringify(v, null, 2);
-const guard = async (r: Repo) => only(await r.check(), 'config/guard-tampered').map((f) => [f.severity, f.message]);
+const guard = async (r: Repo) => only(await r.check(), 'config/guard-tampered').map((f) => [f.severity, f.message] as const);
 
 describe('guard files moved away', () => {
   it('flags the goalposts config renamed', async () => {

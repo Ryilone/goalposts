@@ -312,7 +312,7 @@ describe.skipIf(process.platform === 'win32' || PROJECT_IN_TEMP)('a bare program
     const r = repo({ 'a.ts': '1\n' });
     const later = path.join(outsideTemp(), 'later', 'temp');
     vi.stubEnv('TEMP', later);
-    onTestFinished(() => vi.unstubAllEnvs());
+    onTestFinished(() => { vi.unstubAllEnvs(); });
     expect(tempFolders()).toContain(later);
     expect(outsidePath(`${path.join(later, 'bin')}:/usr/bin`, r.root, false)).toBe('/usr/bin');
   });

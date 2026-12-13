@@ -9,13 +9,13 @@ import { describe, expect, it, vi } from 'vitest';
 const race = vi.hoisted(() => ({ target: '', text: '', fired: false }));
 vi.mock('node:fs', async (importOriginal) => {
   const real = await importOriginal<typeof import('node:fs')>();
-  const openSync = ((file: fs.PathLike, flags?: fs.OpenMode, mode?: fs.Mode) => {
+  const openSync: typeof fs.openSync = (file, flags, mode) => {
     if (!race.fired && race.target && path.basename(String(file)) === path.basename(race.target) && typeof flags === 'number' && flags & real.constants.O_EXCL) {
       race.fired = true;
       real.writeFileSync(String(file), race.text);
     }
     return real.openSync(file, flags, mode);
-  }) as typeof fs.openSync;
+  };
   return { ...real, default: { ...real, openSync }, openSync };
 });
 
