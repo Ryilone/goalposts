@@ -1,6 +1,7 @@
 import path from 'node:path';
 import type { Strength, TestFileModel } from '../testModel.js';
 import { buildModel, check, conditionChecks, FILE_SUITE, isLiteral, type Check, type Found, type Reader } from './build.js';
+import { unknownConditionalLines } from './directives.js';
 import { callsIn, lastCall, methodCall, ordered, splitText, type Call } from './macros.js';
 import { argsOf, chain, lastName, matching, norm, quoted, readSource, sliceEx, splitTop, walk, type Block, type Ex, type Lit, type Source, type Stmt, type Syntax } from './source.js';
 
@@ -35,9 +36,15 @@ function skipQuoted(src: string, i: number, q: string): number {
 
 /** A `'` inside a number is a C++14 digit separator (`1'000'000`, `0xFF'FF`), not a character literal. */
 function digitSeparator(src: string, i: number): boolean {
-  let k = i - 1;
-  while (k >= 0 && (/\w/.test(src[k]!) || (src[k] === "'" && k > 0 && /\w/.test(src[k - 1]!)))) k--;
-  return k + 1 < i && /\d/.test(src[k + 1]!) || (src[k] === '.' && k + 1 < i && /\d/.test(src[k + 1]!));
+  // A separator is only valid between two characters belonging to a number.
+  // Looking back to the beginning of the token made a long run of separators
+  // quadratic because the reader asks this predicate at every quote.
+  const before = src[i - 1];
+  const after = src[i + 1];
+  // The `8` in the UTF-8 character prefix `u8'a'` is adjacent to the quote,
+  // but that quote starts a character literal rather than separating digits.
+  if (before === '8' && src[i - 2] === 'u' && (i < 3 || !/\w/.test(src[i - 3]!))) return false;
+  return !!before && !!after && /[\w.]/.test(before) && /[\w.]/.test(after) && (/[\da-fA-F]/.test(before) || before === '.') && /[\da-fA-F]/.test(after);
 }
 
 /** Index of the newline that ends the directive at `i` (backslash continuations and comments included), or the end. */
@@ -69,7 +76,68 @@ const keyword = (src: string, i: number, end: number) => /^#\s*(\w+)/.exec(src.s
  * Where a skipped conditional region that starts at `from` ends: past its `#endif`, or at a
  * `#else` / `#elif` that starts the branch to read instead (with `stopAtElse`).
  */
-function regionEnd(src: string, from: number, stopAtElse: boolean, live: Set<number>): number {
+interface ConditionalExtent {
+  end: number;
+  branch: number;
+}
+
+/** Finds every conditional extent in one pass for constant-time fallback lookups. */
+function conditionalExtents(src: string): Map<number, ConditionalExtent> {
+  const out = new Map<number, ConditionalExtent>();
+  const stack: Array<{ from: number; branch: number }> = [];
+  let k = 0;
+  let lineStart = true;
+  while (k < src.length) {
+    const c = src[k]!;
+    if (c === '\n') {
+      lineStart = true;
+      k++;
+      continue;
+    }
+    if (c === ' ' || c === '\t' || c === '\r' || c === '\f' || c === '\v') {
+      k++;
+      continue;
+    }
+    if (c === '#' && lineStart) {
+      const e = directiveEnd(src, k);
+      const kw = keyword(src, k, e);
+      if (kw === 'if' || kw === 'ifdef' || kw === 'ifndef') stack.push({ from: e, branch: -1 });
+      else if (/^(?:else|elif|elifdef|elifndef)$/.test(kw) && stack.length) {
+        const frame = stack[stack.length - 1]!;
+        if (frame.branch < 0) frame.branch = k;
+      } else if (kw === 'endif' && stack.length) {
+        const frame = stack.pop()!;
+        out.set(frame.from, { end: e, branch: frame.branch });
+      }
+      k = e;
+      lineStart = false;
+      continue;
+    }
+    lineStart = false;
+    if (c === '/' && src[k + 1] === '*') {
+      const e = src.indexOf('*/', k + 2);
+      if (e < 0) break;
+      k = e + 2;
+    } else if (c === '/' && src[k + 1] === '/') {
+      const e = src.indexOf('\n', k);
+      if (e < 0) break;
+      k = e;
+    } else if (c === '"' || c === "'") k = skipQuoted(src, k, c);
+    else k++;
+  }
+  for (const frame of stack) out.set(frame.from, { end: src.length, branch: frame.branch });
+  return out;
+}
+
+function regionEnd(src: string, from: number, stopAtElse: boolean, live: Set<number>, extents?: Map<number, ConditionalExtent>): number {
+  const known = extents?.get(from);
+  if (known) {
+    if (stopAtElse && known.branch >= 0) {
+      live.add(known.branch);
+      return known.branch;
+    }
+    return known.end;
+  }
   const n = src.length;
   let depth = 0;
   let k = from;
@@ -129,21 +197,97 @@ function rawString(src: string, at: number): Lit | null {
   return { end: close + delim.length + 2, from: at + 2, to: close + delim.length + 1 };
 }
 
-const CPLUSPLUS_GUARD = /^#\s*(?:ifdef\s+__cplusplus|if\s+defined\s*\(?\s*__cplusplus\s*\)?)\s*(?:\/\/[^]*|\/\*[^]*)?$/;
+/** Removes C comments from a directive or a small linkage body in one pass. */
+function stripCComments(text: string): string {
+  const out: string[] = [];
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === '/' && text[i + 1] === '*') {
+      const close = text.indexOf('*/', i + 2);
+      if (close < 0) break;
+      out.push(' ');
+      i = close + 2;
+      continue;
+    }
+    if (text[i] === '/' && text[i + 1] === '/') {
+      const end = text.indexOf('\n', i + 2);
+      out.push(' ');
+      i = end < 0 ? text.length : end;
+      continue;
+    }
+    if (text[i] === '"' || text[i] === "'") {
+      const end = skipQuoted(text, i, text[i]!);
+      out.push(text.slice(i, end));
+      i = end;
+      continue;
+    }
+    out.push(text[i]!);
+    i++;
+  }
+  return out.join('');
+}
+
+function isCPlusPlusGuard(text: string): boolean {
+  const clean = stripCComments(text).trim();
+  if (!clean.startsWith('#')) return false;
+  let k = 1;
+  while (k < clean.length && /\s/.test(clean[k]!)) k++;
+  if (clean.startsWith('ifdef', k)) return clean.slice(k + 5).trim() === '__cplusplus';
+  if (!clean.startsWith('if', k) || /\w/.test(clean[k + 2] ?? '')) return false;
+  let rest = clean.slice(k + 2).trim();
+  if (!rest.startsWith('defined')) return false;
+  rest = rest.slice('defined'.length).trim();
+  if (rest.startsWith('(')) {
+    const close = rest.indexOf(')');
+    if (close < 0) return false;
+    return rest.slice(1, close).trim() === '__cplusplus' && rest.slice(close + 1).trim() === '';
+  }
+  return rest === '__cplusplus';
+}
+
+function isDeadIf(text: string): boolean {
+  const clean = stripCComments(text).trim();
+  if (!clean.startsWith('#')) return false;
+  let k = 1;
+  while (k < clean.length && /\s/.test(clean[k]!)) k++;
+  if (!clean.startsWith('if', k) || /\w/.test(clean[k + 2] ?? '')) return false;
+  const condition = clean.slice(k + 2).replace(/\s/g, '');
+  return condition === '0' || condition === '(0)';
+}
 
 /**
  * `#ifdef __cplusplus` around nothing but `extern "C" {` or its `}`: the two halves are often in
  * different files, so the region is read as a comment.
  */
-function linkageGuard(src: string, end: number, live: Set<number>): number {
-  const e = regionEnd(src, end, false, live);
-  const body = src.slice(end, e).replace(/#\s*endif[^\n]*$/, '');
-  if (/^[ \t]*#\s*(?:else|elif)/m.test(body)) return -1;
-  const rest = body
-    .replace(/\/\*[^]*?\*\//g, ' ')
-    .replace(/\/\/[^\n]*/g, ' ')
-    .replace(/^[ \t]*#[^\n]*/gm, ' ');
-  return /^(?:\s|extern\s*"C(?:\+\+)?"|[{}])*$/.test(rest) ? e : -1;
+function linkageGuard(src: string, end: number, live: Set<number>, extents?: Map<number, ConditionalExtent>): number {
+  const e = regionEnd(src, end, false, live, extents);
+  const rawBody = src.slice(end, e);
+  const lastLine = rawBody.lastIndexOf('\n') + 1;
+  const tail = rawBody.slice(lastLine);
+  // `regionEnd` ends at the end of the #endif directive.  Slice that whole
+  // line instead of asking a trailing `$` expression to backtrack over it.
+  const body = /^[ \t]*#\s*endif\b/.test(tail) ? rawBody.slice(0, lastLine) : rawBody;
+  if (body.split('\n').some((line) => /^[ \t]*#\s*(?:else|elif)\b/.test(line))) return -1;
+  const rest = stripCComments(body)
+    .split('\n')
+    .map((line) => /^[ \t]*#/.test(line) ? ' ' : line)
+    .join('\n');
+  let compact = rest.trim();
+  // The linkage wrapper may contain only whitespace, braces and an extern
+  // string. Check tokens without a nested repetition-heavy expression.
+  while (compact) {
+    if (compact[0] === '{' || compact[0] === '}') {
+      compact = compact.slice(1).trimStart();
+      continue;
+    }
+    const m = /^extern\s*"C(?:\+\+)?"/.exec(compact);
+    if (m) {
+      compact = compact.slice(m[0].length).trimStart();
+      continue;
+    }
+    return -1;
+  }
+  return e;
 }
 
 /**
@@ -154,6 +298,15 @@ function linkageGuard(src: string, end: number, live: Set<number>): number {
 export function cppSyntax(mode: { elseBranch?: boolean; linkage?: boolean } = {}): Syntax {
   const { elseBranch = false, linkage = false } = mode;
   const live = new Set<number>();
+  let extentSource = '';
+  let extents: Map<number, ConditionalExtent> | undefined;
+  const regions = (src: string, from: number, stopAtElse: boolean) => {
+    if (src !== extentSource) {
+      extentSource = src;
+      extents = conditionalExtents(src);
+    }
+    return regionEnd(src, from, stopAtElse, live, extents);
+  };
   return {
     lineComments: ['//'],
     blockComments: true,
@@ -164,24 +317,32 @@ export function cppSyntax(mode: { elseBranch?: boolean; linkage?: boolean } = {}
         const end = directiveEnd(src, i);
         const kw = keyword(src, i, end);
         const text = src.slice(i, end);
-        if (kw === 'if' && /^#\s*if\s*\(?\s*0\s*\)?\s*(?:\/\/[^]*|\/\*[^]*)?$/.test(text)) {
-          const e = regionEnd(src, end, true, live);
+        if (kw === 'if' && isDeadIf(text)) {
+          const e = regions(src, end, true);
           return { end: e, from: i, to: e };
         }
-        if (linkage && CPLUSPLUS_GUARD.test(text)) {
-          const e = linkageGuard(src, end, live);
+        if (linkage && isCPlusPlusGuard(text)) {
+          if (src !== extentSource) {
+            extentSource = src;
+            extents = conditionalExtents(src);
+          }
+          const e = linkageGuard(src, end, live, extents);
           if (e >= 0) return { end: e, from: i, to: e };
         }
         if (elseBranch && (kw === 'if' || kw === 'ifdef' || kw === 'ifndef')) {
           const found = new Set<number>();
-          const e = regionEnd(src, end, true, found);
+          if (src !== extentSource) {
+            extentSource = src;
+            extents = conditionalExtents(src);
+          }
+          const e = regionEnd(src, end, true, found, extents);
           if (found.size) {
             for (const k of found) live.add(k);
             return { end: e, from: i, to: e };
           }
         }
         if (/^(else|elif|elifdef|elifndef)$/.test(kw) && !live.has(i)) {
-          const e = regionEnd(src, end, false, live);
+          const e = regions(src, end, false);
           return { end: e, from: i, to: e };
         }
         return { end, from: i, to: end };
@@ -260,6 +421,59 @@ Object.setPrototypeOf(MATCHER_STRENGTH, null);
 /** An expression without a leading `::` (`::testing::Eq(1)`), which `chain` doesn't read. */
 const dropRoot = (e: Ex): Ex => (e.mask.startsWith('::') ? { code: `  ${e.code.slice(2)}`, mask: `  ${e.mask.slice(2)}` } : e);
 
+/** Peels a leading `Not(...)` chain without reparsing every nested suffix. */
+function peelNotLayers(e: Ex): { expression: Ex; negated: boolean } {
+  const mask = e.mask;
+  let k = 0;
+  let layers = 0;
+  const skipSpace = () => {
+    while (k < mask.length && /\s/.test(mask[k]!)) k++;
+  };
+  for (;;) {
+    skipSpace();
+    let p = k;
+    // Match the optional `::testing::`/`testing::` path by hand.  This keeps
+    // the work proportional to the input instead of repeatedly slicing it.
+    let name = '';
+    while (p < mask.length) {
+      if (mask[p] === ':' && mask[p + 1] === ':') {
+        p += 2;
+        continue;
+      }
+      const start = p;
+      while (p < mask.length && /[\w$@#]/.test(mask[p]!)) p++;
+      if (p === start) break;
+      name = mask.slice(start, p);
+      while (p < mask.length && /\s/.test(mask[p]!)) p++;
+      if (mask[p] === ':' && mask[p + 1] === ':') {
+        p += 2;
+        continue;
+      }
+      if (mask[p] === '.') {
+        p++;
+        continue;
+      }
+      break;
+    }
+    if (name !== 'Not') break;
+    while (p < mask.length && /\s/.test(mask[p]!)) p++;
+    if (mask[p] !== '(') break;
+    layers++;
+    k = p + 1;
+  }
+  if (!layers) return { expression: e, negated: false };
+  skipSpace();
+  let end = mask.length;
+  while (end > k && /\s/.test(mask[end - 1]!)) end--;
+  let closing = layers;
+  while (closing && end > k && mask[end - 1] === ')') {
+    end--;
+    closing--;
+  }
+  if (closing) return { expression: e, negated: false };
+  return { expression: sliceEx(e, k, end), negated: (layers & 1) === 1 };
+}
+
 /** One matcher expression (`ElementsAre(1, _, 3)`, `Not(IsEmpty())`, `HasSubstr("a") && EndsWith("z")`). */
 function matcherCheck(subject: Ex, m: Ex): Check {
   const text = m.code;
@@ -271,12 +485,10 @@ function matcherCheck(subject: Ex, m: Ex): Check {
     negated = true;
     e = sliceEx(e, 1);
   }
-  let c = chain(dropRoot(e)).links[0];
-  while (c && lastName(c.name) === 'Not' && c.args[0]) {
-    negated = !negated;
-    e = c.args[0];
-    c = chain(dropRoot(e)).links[0];
-  }
+  const peeled = peelNotLayers(dropRoot(e));
+  negated = negated !== peeled.negated;
+  e = peeled.expression;
+  const c = chain(dropRoot(e)).links[0];
   const name = c ? lastName(c.name) : '';
   if (!c || (!c.args.length && !/\(/.test(e.mask))) {
     // A bare value is Eq(value); a bare name is a matcher defined elsewhere, or `_`.
@@ -427,12 +639,22 @@ function assertChecks(call: Call, s: Stmt): Check[] {
 
 const CALL = /(?<![\w.$])(?<!->)(?<!::)()([A-Za-z_]\w*)\s*\(/g;
 
+/** Calls whose status is known to fail the process, versus calls that leave it early. */
+const EXIT_CALL = /^(?:(?:std::)?exit|_exit|_Exit|(?:std::)?quick_exit)\s*\(/;
+const isFailingExit = (text: string): boolean => {
+  if (!EXIT_CALL.test(text)) return false;
+  const open = text.indexOf('(');
+  const arg = open < 0 ? '' : text.slice(open + 1).replace(/\s*\).*$/, '').trim();
+  return /^(?:1|-1|EXIT_FAILURE)$/.test(arg);
+};
+const isEarlyExit = (text: string): boolean => EXIT_CALL.test(text) && !isFailingExit(text);
 /** Statements that fail the test, so an `if` around one asserts the opposite of its condition. */
 const FAIL =
-  /^(?:(?:GTEST_)?FAIL|ADD_FAILURE|ADD_FAILURE_AT|GTEST_FAIL_AT|FAIL_CHECK|CATCH_FAIL|CATCH_FAIL_CHECK|DOCTEST_FAIL|DOCTEST_FAIL_CHECK|BOOST_FAIL|BOOST_ERROR|BOOST_TEST_FAIL|TEST_FAIL|TEST_FAIL_MESSAGE|fail|fail_msg|ck_abort|ck_abort_msg|(?:std::)?abort|(?:std::)?exit|(?:std::)?terminate)\s*\(|^throw\b|^return\s+(?:1|-1|EXIT_FAILURE)\s*;|^(?:assert|CHECK|REQUIRE)\s*\(\s*(?:false|0|!\s*")/;
-const failsIn = (b: Block | undefined) => !!b && b.body.some((x) => FAIL.test(x.mask) && !/^(?:std::)?exit\s*\(\s*(?:0|EXIT_SUCCESS)\s*\)/.test(x.mask));
+  /^(?:(?:GTEST_)?FAIL|ADD_FAILURE|ADD_FAILURE_AT|GTEST_FAIL_AT|FAIL_CHECK|CATCH_FAIL|CATCH_FAIL_CHECK|DOCTEST_FAIL|DOCTEST_FAIL_CHECK|BOOST_FAIL|BOOST_ERROR|BOOST_TEST_FAIL|TEST_FAIL|TEST_FAIL_MESSAGE|fail|fail_msg|ck_abort|ck_abort_msg|(?:std::)?abort|(?:std::)?terminate)\s*\(|^throw\b|^return\s+(?:1|-1|EXIT_FAILURE)\s*;|^(?:assert|CHECK|REQUIRE)\s*\(\s*(?:false|0|!\s*")/;
+const failsIn = (b: Block | undefined) => !!b && b.body.some((x) => FAIL.test(x.mask) || isFailingExit(x.mask));
 const SKIP = /^(?:GTEST_SKIP|SKIP|CATCH_SKIP|TEST_IGNORE|TEST_IGNORE_MESSAGE)\s*\(/;
 const PASS_RETURN = /^(?:co_)?return\b(?!\s+(?:1|-1|EXIT_FAILURE)\s*;)/;
+const EARLY_CONTROL = /^(?:goto\b|longjmp\s*\()/;
 
 function headOf(s: Stmt, i: number): Ex {
   const from = i === 0 ? 0 : s.blocks[i - 1]!.close + 1 - s.start;
@@ -453,16 +675,98 @@ function ifCondition(h: Ex): { cond: Ex; end: number } | null {
 /** The text of a string literal, or null when `code` isn't one. */
 function stringValue(code: string): string | null {
   const t = code.trim();
-  const m = /^(?:u8|u|U|L)?"((?:[^"\\]|\\.)*)"$/s.exec(t);
-  if (m) return m[1]!;
-  const r = /^(?:u8|u|U|L)?R"([^(\s]*)\(([^]*)\)\1"$/.exec(t);
-  return r ? r[2]! : null;
+  const decode = (raw: string): string | null => {
+    const out: string[] = [];
+    for (let k = 0; k < raw.length; k++) {
+      if (raw[k] !== '\\') {
+        out.push(raw[k]!);
+        continue;
+      }
+      if (++k >= raw.length) return null;
+      const c = raw[k]!;
+      const simple: Record<string, string> = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', a: '\x07', '\\': '\\', '"': '"', "'": "'", '?': '?' };
+      if (simple[c] !== undefined) {
+        out.push(simple[c]!);
+        continue;
+      }
+      if (c === 'x') {
+        const h = /^[\da-fA-F]{1,2}/.exec(raw.slice(k + 1));
+        if (!h) return null;
+        out.push(String.fromCharCode(parseInt(h[0], 16)));
+        k += h[0].length;
+        continue;
+      }
+      if (c === 'u' || c === 'U') {
+        const count = c === 'u' ? 4 : 8;
+        const h = new RegExp(`^[\\da-fA-F]{${count}}`).exec(raw.slice(k + 1));
+        if (!h) return null;
+        const point = parseInt(h[0], 16);
+        if (point > 0x10ffff) return null;
+        out.push(String.fromCodePoint(point));
+        k += h[0].length;
+        continue;
+      }
+      if (/[0-7]/.test(c)) {
+        const oct = /^[0-7]{0,2}/.exec(raw.slice(k + 1))?.[0] ?? '';
+        out.push(String.fromCharCode(parseInt(c + oct, 8)));
+        k += oct.length;
+        continue;
+      }
+      out.push(c);
+    }
+    return out.join('');
+  };
+  let i = 0;
+  let value = '';
+  let count = 0;
+  while (i < t.length) {
+    while (i < t.length && /\s/.test(t[i]!)) i++;
+    const start = i;
+    while (i < t.length && /[uUL8]/.test(t[i]!)) i++;
+    const prefix = t.slice(start, i);
+    if (t[i] === 'R' && t[i + 1] === '"') {
+      i += 2;
+      const open = t.indexOf('(', i);
+      if (open < 0 || open - i > 16) return null;
+      const delimiter = t.slice(i, open);
+      if (/[\s()\\"]/.test(delimiter)) return null;
+      const closeText = `)${delimiter}"`;
+      const close = t.indexOf(closeText, open + 1);
+      if (close < 0) return null;
+      value += t.slice(open + 1, close);
+      i = close + closeText.length;
+      count++;
+      continue;
+    }
+    if (t[i] !== '"') return null;
+    i++;
+    let raw = '';
+    let closed = false;
+    while (i < t.length) {
+      if (t[i] === '\\') {
+        raw += t[i]!;
+        i++;
+        if (i < t.length) raw += t[i++]!;
+      } else if (t[i] === '"') {
+        i++;
+        closed = true;
+        break;
+      } else raw += t[i++]!;
+    }
+    if (!closed) return null;
+    const decoded = decode(raw);
+    if (decoded === null) return null;
+    value += decoded;
+    count++;
+  }
+  return count ? value : null;
 }
 
 const named = (e: Ex | undefined): string => (e ? (stringValue(e.code) ?? norm(e.code)) : '');
 
 /** Modifiers from Catch2 tags: `[.]`, `[.slow]` and `[!hide]` hide a test, `[!mayfail]` and `[!shouldfail]` expect it to fail. */
-function tagMods(tags: string): string[] {
+function tagMods(tags: string | null): string[] {
+  if (tags === null) return ['skipIf'];
   const mods: string[] = [];
   for (const m of tags.matchAll(/\[([^\]]*)\]/g)) {
     const t = m[1]!.trim();
@@ -488,6 +792,27 @@ function decoratorMods(parts: Ex[]): string[] {
     else if (name === 'may_fail' || name === 'should_fail' || name === 'expected_failures') mods.push('fails');
   }
   return mods.filter(Boolean);
+}
+
+/** Boost.Test decorators written as a macro immediately before a declaration. */
+function boostDecoratorMods(e: Ex): string[] {
+  const marker = e.mask.lastIndexOf('BOOST_TEST_DECORATOR');
+  if (marker < 0) return [];
+  const open = e.mask.indexOf('(', marker);
+  if (open < 0) return [];
+  const close = matching(e.mask, open);
+  if (close < 0 || e.mask.slice(close + 1).trim()) return [];
+  return decoratorMods(argsOf(sliceEx(e, open + 1, close)));
+}
+
+function boostDecoratorModsBefore(src: Source, at: number): string[] {
+  const marker = src.mask.lastIndexOf('BOOST_TEST_DECORATOR', at);
+  if (marker < 0) return [];
+  const open = src.mask.indexOf('(', marker);
+  if (open < 0 || open >= at) return [];
+  const close = matching(src.mask, open);
+  if (close < 0 || close > at || src.mask.slice(close + 1, at).trim()) return [];
+  return decoratorMods(argsOf(sliceEx(src, open + 1, close)));
 }
 
 /** `"name" * doctest::skip()`: the name and the decorators. */
@@ -533,10 +858,10 @@ function flatSuites(src: Source): FlatSuite[] {
       if (/TEST_SUITE_BEGIN$/.test(m[1]!)) {
         const nd = nameAndDecorators(args[0]);
         path.push(nd.name);
-        mods.push(decoratorMods(nd.decorators));
+        mods.push([...decoratorMods(nd.decorators), ...boostDecoratorModsBefore(src, m.index)]);
       } else {
         path.push(named(args[0]));
-        mods.push(decoratorMods(args.slice(m[1] === 'BOOST_FIXTURE_TEST_SUITE' ? 2 : 1)));
+        mods.push([...decoratorMods(args.slice(m[1] === 'BOOST_FIXTURE_TEST_SUITE' ? 2 : 1)), ...boostDecoratorModsBefore(src, m.index)]);
       }
     }
     out.push({ at: m.index, path: [...path], mods: mods.map((x) => [...x]) });
@@ -577,7 +902,8 @@ function makeReader(src: Source, mainTests: Set<string>): Reader {
     if (CATCH.test(name) || CATCH_METHOD.test(name)) {
       const at = CATCH_METHOD.test(name) ? 1 : 0;
       const nd = nameAndDecorators(args[at]);
-      const tags = stringValue(args[at + 1]?.code ?? '') ?? '';
+      const tagArg = args[at + 1];
+      const tags = tagArg ? stringValue(tagArg.code) : '';
       const title = /^SCENARIO/.test(name) ? `Scenario: ${nd.name}` : nd.name;
       return { kind: 'test', name: prefix(title), mods: [...new Set([...inherited, ...tagMods(tags), ...decoratorMods(nd.decorators)])], body: b };
     }
@@ -588,9 +914,10 @@ function makeReader(src: Source, mainTests: Set<string>): Reader {
     if (BOOST_CASE.test(name)) {
       const first = name === 'BOOST_DATA_TEST_CASE_F' ? 1 : 0;
       const decorators = name === 'BOOST_AUTO_TEST_CASE' ? args.slice(1) : name === 'BOOST_FIXTURE_TEST_CASE' ? args.slice(2) : [];
+      const beforeDecorators = boostDecoratorMods(call.before);
       // BOOST_AUTO_TEST_CASE_EXPECTED_FAILURES(name, n) sits just before the case, with no semicolon.
       const expectFail = /\bBOOST_AUTO_TEST_CASE_EXPECTED_FAILURES\s*\(/.test(call.before.mask) ? ['fails'] : [];
-      return { kind: 'test', name: prefix(named(args[first])), mods: [...new Set([...inherited, ...decoratorMods(decorators), ...expectFail])], body: b };
+      return { kind: 'test', name: prefix(named(args[first])), mods: [...new Set([...inherited, ...decoratorMods(decorators), ...beforeDecorators, ...expectFail])], body: b };
     }
     if (name === 'START_TEST') return { kind: 'test', name: named(args[0]), mods: [], body: b };
     // Unity and CMocka: `void test_x(void)` in a file that declares no tests with macros.
@@ -623,7 +950,10 @@ function makeReader(src: Source, mainTests: Set<string>): Reader {
       });
       if (!s.blocks.length) {
         const c = ifCondition(s);
-        if (c && FAIL.test(s.mask.slice(c.end).trim())) out.push(...cond(c.cond, true));
+        if (c) {
+          const tail = s.mask.slice(c.end).trim();
+          if (FAIL.test(tail) || isFailingExit(tail)) out.push(...cond(c.cond, true));
+        }
       }
       for (const call of callsIn(s, CALL, isAssert)) out.push(...assertChecks(call, s));
       return out;
@@ -632,7 +962,9 @@ function makeReader(src: Source, mainTests: Set<string>): Reader {
     skip(s) {
       if (SKIP.test(s.mask)) return 'skip';
       const c = ifCondition(s);
-      return c && !s.blocks.length && SKIP.test(s.mask.slice(c.end).trim()) ? 'skip' : null;
+      const tail = c && !s.blocks.length ? s.mask.slice(c.end).trim() : '';
+      if (isEarlyExit(s.mask.trim()) || EARLY_CONTROL.test(s.mask.trim()) || isEarlyExit(tail) || EARLY_CONTROL.test(tail)) return c ? 'skipIf' : 'skip';
+      return c && !s.blocks.length && SKIP.test(tail) ? 'skip' : null;
     },
 
     swallows(s, b) {
@@ -645,11 +977,15 @@ function makeReader(src: Source, mainTests: Set<string>): Reader {
 
     returns(s) {
       if (PASS_RETURN.test(s.mask)) return true;
+      if (isEarlyExit(s.mask.trim()) || EARLY_CONTROL.test(s.mask.trim())) return true;
       const c = ifCondition(s.blocks.length ? headOf(s, 0) : s);
       if (!c) return false;
-      if (!s.blocks.length) return PASS_RETURN.test(s.mask.slice(c.end).trim());
+      if (!s.blocks.length) {
+        const tail = s.mask.slice(c.end).trim();
+        return PASS_RETURN.test(tail) || isEarlyExit(tail) || EARLY_CONTROL.test(tail);
+      }
       const b = s.blocks[0]!;
-      return !failsIn(b) && b.body.some((x) => PASS_RETURN.test(x.mask));
+      return !failsIn(b) && b.body.some((x) => PASS_RETURN.test(x.mask) || isEarlyExit(x.mask) || EARLY_CONTROL.test(x.mask));
     },
 
     isHelper(s) {
@@ -671,6 +1007,9 @@ export function analyzeCppTestFile(_file: string, text: string): TestFileModel {
   }
   const mains = new Set<string>();
   const model = buildModel(src, makeReader(src, mains));
+  const unknownLines = unknownConditionalLines(full, full, true);
+  const hasTestDirective = full.split('\n').some((line) => /^\s*#\s*(?:define|undef)\s+(?:ASSERT_[A-Z0-9_]*|EXPECT_[A-Z0-9_]*|GTEST\w*|CATCH\w*|DOCTEST_CONFIG_DISABLE|CATCH_CONFIG_DISABLE)\b/.test(line));
+  for (const t of model.tests) if (unknownLines.has(t.line - 1)) t.modifiers.push('skipIf');
   // main() is a test only in a file of plain assert() checks: one with test cases, or no checks in main, just runs them.
   if (mains.size) {
     const main = model.tests.find((t) => t.key === 'main');
@@ -684,6 +1023,12 @@ export function analyzeCppTestFile(_file: string, text: string): TestFileModel {
     if (parent && parent !== t) t.modifiers = t.modifiers.filter((m) => !parent.modifiers.includes(m));
   }
   if (!model.suites.some((s) => s.key === FILE_SUITE)) model.suites.unshift({ key: FILE_SUITE, name: FILE_SUITE, suitePath: [], kind: 'suite', line: 1, endLine: src.lineAt(text.length), modifiers: [], assertions: [], bodyHash: '', swallowingTry: [], earlyReturns: [] });
+  if (hasTestDirective) {
+    const suite = model.suites.find((s) => s.key === FILE_SUITE);
+    if (suite) suite.modifiers.push('skipIf');
+  }
+  for (const t of model.tests) t.modifiers = [...new Set(t.modifiers)];
+  for (const s of model.suites) s.modifiers = [...new Set(s.modifiers)];
   return model;
 }
 

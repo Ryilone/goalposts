@@ -35,7 +35,10 @@ export function callsIn(s: Stmt, re: RegExp, keep: (name: string, path: string) 
     if (at < after || inBlock(at) || !keep(m[2]!, m[1] ?? '')) continue;
     const open = at + m[0].length - 1;
     const close = matching(s.mask, open);
-    if (close < 0) continue;
+    // An unclosed call makes the rest of this statement ambiguous.  Continuing
+    // would ask `matching` to scan the same suffix for every later macro name.
+    // Stop once, and let the source reader's unreadable result fail closed.
+    if (close < 0) break;
     const argText = sliceEx(s, open + 1, close);
     out.push({ path: m[1] ?? '', name: m[2]!, at, args: argsOf(argText), argText, end: close + 1 });
     after = close + 1;

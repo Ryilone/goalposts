@@ -1,6 +1,6 @@
 import type { Strength, TestFileModel } from '../testModel.js';
 import { buildModel, check, type Check, type Reader } from './build.js';
-import { blankDirectives } from './directives.js';
+import { blankDirectives, unknownConditionalLines } from './directives.js';
 import { afterWord, chain, matching, quoted, raw, readSource, walk, type Block, type Ex, type Lit, type Source, type Stmt, type Syntax } from './source.js';
 import { truth, xctestCheck } from './xctest.js';
 
@@ -55,7 +55,7 @@ export function readObjC(text: string): Source {
     if (tok.word === 'protocol') {
       // `@protocol Foo;` declares a name ahead; it has no @end.
       const line = mask.slice(tok.at, mask.indexOf('\n', tok.at) < 0 ? mask.length : mask.indexOf('\n', tok.at));
-      if (/^@protocol\s+[\w\s,]+;/.test(line) || /^@protocol\s*\(/.test(line)) continue;
+      if (isProtocolForwardDeclaration(line)) continue;
     }
     if (!endTok) break;
     if (tok.word === 'implementation') {
@@ -67,6 +67,30 @@ export function readObjC(text: string): Source {
     t = tokens.indexOf(endTok);
   }
   return readSource(blanked.join(''), OBJC_SYNTAX);
+}
+
+function isProtocolForwardDeclaration(line: string): boolean {
+  if (!line.startsWith('@protocol')) return false;
+  let k = '@protocol'.length;
+  while (k < line.length && /\s/.test(line[k]!)) k++;
+  if (line[k] === '(') return true;
+  let names = 0;
+  while (k < line.length) {
+    while (k < line.length && /\s/.test(line[k]!)) k++;
+    const start = k;
+    while (k < line.length && /[\w$]/.test(line[k]!)) k++;
+    if (k > start) {
+      names++;
+      continue;
+    }
+    if (line[k] === ',') {
+      k++;
+      continue;
+    }
+    while (k < line.length && /\s/.test(line[k]!)) k++;
+    return names > 0 && line[k] === ';' && !line.slice(k + 1).trim();
+  }
+  return false;
 }
 
 // ------------------------------------------------------------------ the reader
@@ -110,8 +134,10 @@ const failsIn = (b: Block) => b.body.some((s) => FAIL.test(peel(s).e.mask));
 
 /** `[a isEqual:b]` and `[a isEqualToString:b]` compare values; `[a containsObject:b]` constrains one. */
 function objcPredicate(code: string, mask: string): Check | null {
-  if (!mask.startsWith('[') || matching(mask, 0) !== mask.length - 1) return null;
-  const m = /^\[\s*([^]+?)\s+(isEqual\w*|containsObject|containsString|hasPrefix|hasSuffix)\s*:\s*([^]+)\]$/.exec(code);
+  if (mask.length > 1_000_000 || !mask.startsWith('[') || matching(mask, 0) !== mask.length - 1) return null;
+  // The receiver is a token here (`self`, `value`, ...); keeping it as a
+  // non-whitespace run avoids the two overlapping `[^]+`/`\s+` searches.
+  const m = /^\[\s*(\S+)\s+(isEqual\w*|containsObject|containsString|hasPrefix|hasSuffix)\s*:\s*([^]+)\]$/.exec(code);
   if (!m) return null;
   return check(m[1]!, m[2]!, m[3]!, /^isEqual/.test(m[2]!) ? 2 : 1);
 }
@@ -125,7 +151,25 @@ function ifCondition(head: string, headCode: string): Ex | null {
 }
 
 const TEST_METHOD = /^-\s*\(\s*void\s*\)\s*(test\w*)\s*$/;
-const CATCH_ALL = /^@catch\s*\(\s*(?:NSException\s*\*\s*\w*|id\s+\w*|\.\.\.)\s*\)$|^catch\s*\(\s*(?:\.\.\.|(?:const\s+)?std::exception\s*&?\s*\w*)\s*\)$/;
+function isCatchAll(head: string): boolean {
+  if (head.length > 1_000_000) return false;
+  const compact = head.replace(/\s+/g, ' ').trim();
+  return /^@catch \((?:NSException \* ?\w*|id ?\w*|\.\.\.)\)$/.test(compact) || /^catch \((?:\.\.\.|(?:const )?std::exception ?&? ?\w*)\)$/.test(compact);
+}
+
+function isBlockHelper(head: string): boolean {
+  const compact = head.replace(/\s+/g, ' ').trim();
+  const equals = compact.indexOf('=');
+  if (equals < 0 || compact.slice(equals + 1).trimStart()[0] !== '^') return false;
+  let rest = compact.slice(equals + 1).trimStart().slice(1).trimStart();
+  if (/^\w+\b/.test(rest)) rest = rest.replace(/^\w+\b/, '').trimStart();
+  if (rest.startsWith('(')) {
+    const close = rest.indexOf(')');
+    if (close < 0) return false;
+    rest = rest.slice(close + 1).trimStart();
+  }
+  return rest === '';
+}
 
 /** Expecta matchers (`expect(x).to.equal(y)`), by strength when not negated. */
 const EXPECTA: Record<string, Strength> = {
@@ -168,14 +212,18 @@ function statementChecks(s: Ex): Check[] {
   return [];
 }
 
-function makeReader(prev: Map<Stmt, Stmt>): Reader {
+function makeReader(prev: Map<Stmt, Stmt>, testClasses: Set<string>, declaredClasses: Set<string>): Reader {
   return {
     declares(s, at) {
       if (at.test) return [];
       const b = s.blocks[0];
       if (!b) return [];
       const suite = /^@i\s+(\w+)$/.exec(b.head);
-      if (suite) return [{ kind: 'suite', name: suite[1]!, mods: [], body: b }];
+      if (suite) {
+        const discoveryOverride = [...walk(b.body)].some((x) => /\b(?:testInvocations|defaultTestSuite)\b/.test(x.mask));
+        const declaredNonTest = declaredClasses.has(suite[1]!) && !testClasses.has(suite[1]!);
+        return [{ kind: 'suite', name: suite[1]!, mods: declaredNonTest || discoveryOverride ? ['skip'] : [], body: b }];
+      }
       const t = TEST_METHOD.exec(b.head);
       return t && at.suitePath.length ? [{ kind: 'test', name: t[1]!, mods: [], body: b }] : [];
     },
@@ -203,7 +251,7 @@ function makeReader(prev: Map<Stmt, Stmt>): Reader {
     },
 
     swallows(s, b, i) {
-      if (!CATCH_ALL.test(b.head)) return false;
+      if (!isCatchAll(b.head)) return false;
       // `@try { ... }` and `@catch` on separate lines are separate statements.
       const before = s.blocks.slice(0, i).find((x) => /^@?try$/.test(x.head)) ?? prev.get(s)?.blocks.find((x) => /^@?try$/.test(x.head));
       if (before && [...walk(before.body)].some((x) => FAIL.test(peel(x).e.mask))) return false;
@@ -225,12 +273,27 @@ function makeReader(prev: Map<Stmt, Stmt>): Reader {
     isHelper(s) {
       // A block kept in a variable: `void (^check)(id) = ^(id x) { ... };`.
       const b = s.blocks[0];
-      return !!b && /=\s*\^\s*(?:\w+\s*)?(?:\([^)]*\))?\s*$/.test(b.head);
+      return !!b && isBlockHelper(b.head);
     },
   };
 }
 
 export function analyzeObjCTestFile(_file: string, text: string): TestFileModel {
+  const first = readSource(text, OBJC_SYNTAX);
+  const unknownLines = unknownConditionalLines(text, first.mask, true);
+  const interfaces = new Map<string, string>();
+  for (const m of first.mask.matchAll(/@interface\s+(\w+)(?:\s*:\s*(\w+))?/g)) interfaces.set(m[1]!, m[2] ?? '');
+  const testClasses = new Set<string>();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [name, base] of interfaces) if (base === 'XCTestCase' || testClasses.has(base)) {
+      if (!testClasses.has(name)) {
+        testClasses.add(name);
+        changed = true;
+      }
+    }
+  }
   const src = readObjC(text);
   const prev = new Map<Stmt, Stmt>();
   const link = (stmts: Stmt[]) => {
@@ -240,7 +303,10 @@ export function analyzeObjCTestFile(_file: string, text: string): TestFileModel 
     });
   };
   link(src.body);
-  return buildModel(src, makeReader(prev));
+  const model = buildModel(src, makeReader(prev, testClasses, new Set(interfaces.keys())));
+  for (const t of model.tests) if (unknownLines.has(t.line - 1)) t.modifiers.push('skipIf');
+  for (const t of model.tests) t.modifiers = [...new Set(t.modifiers)];
+  return model;
 }
 
 /** `FooTests.m` tests `Foo.m` beside it. */
